@@ -1,0 +1,9 @@
+## Interface: 11509, 16001
+## Title: LibNavMesh
+## Author: Erunehtar
+## Notes: Navigation library for calculating paths through terrain and object meshes.
+## Version: 1
+## Dependencies:
+## OptionalDeps:
+
+LibNavMesh.lua
