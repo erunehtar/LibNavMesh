@@ -59,9 +59,7 @@ export/
   and version. For example, `--out "...\LibNavMesh\export"` for `wowf`
   `1.60.1.71309` produces `export/wowf/1.60.1.71309/`; the `maps/`, `models/`,
   and `world/` directories go inside that version folder.
-- `maps/` contains tile geometry and per-tile placements. The map directory
-  name is the exporter's map name (for example, `azeroth`). Tile names encode
-  the ADT grid row and column as `Y_X`.
+- `maps/` contains tile geometry and per-tile placements. The map directory name is the exporter's map name (for example, `azeroth`). Filenames use the exporter's internal `Y_X` order, while wow.export displays tile coordinates as `(X,Y)`; viewer `(X,Y)` corresponds to filename `adt_<X>_<Y>.obj` because the axes are transposed during conversion.
 - `world/` preserves known game asset paths. A WMO exported for a particular
   doodad set is named with a `_set<number>` suffix.
 - `models/unknown/` is used when the exporter cannot resolve a useful asset
