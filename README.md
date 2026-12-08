@@ -16,6 +16,10 @@ Include `LibNavMesh.lua` in your addon and load it before code that uses the lib
 local LibNavMesh = LibStub("LibNavMesh")
 ```
 
+## Technical documentation
+
+See [AGENTS.md](AGENTS.md) for repository-specific guidance for coding agents and [docs/README.md](docs/README.md) for the project map and technical documentation outline.
+
 ## License
 
 LibNavMesh is released under the MIT License. See the [LICENSE](LICENSE) file for details.
