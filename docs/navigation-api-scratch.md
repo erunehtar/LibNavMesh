@@ -43,7 +43,7 @@ local path, err = LibNavMesh.FindPath(origin, destination)
 
 - `origin` and `destination` are tables with an integer `mapID` and numeric planar world coordinates: `{ mapID = 0, worldX = number, worldY = number }`. Each endpoint carries its own `mapID` because a route may begin and end on different world maps. `worldX` is the vertical-on-map axis and `worldY` is the horizontal-on-map axis; neither is elevation. Their units, origin, and orientation must match the coordinate frame for that world map.
 
-The prototype resolves each endpoint to a nearby walkable triangle centroid with a maximum planar distance of 25 world units. The endpoint-to-centroid connection is not validated. The tolerance still needs validation with representative terrain and coordinate data.
+The prototype resolves each endpoint to a containing terrain triangle and checks the direction of each segment through shared-edge midpoints and intermediate triangle centroids. Boundary selection and midpoint or centroid routing can exclude otherwise viable routes.
 
 On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` exposes the actual mutable array of planar points:
 
@@ -55,7 +55,7 @@ On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` expose
 }
 ```
 
-Every returned point includes its numeric `mapID`. The current query uses the compiler's walkability mask, but does not use or return elevation; slope checks happen during compilation. Cross-map and cross-tile routes are not implemented. Exported terrain uses `X, height, Z`; the in-game `worldX` axis corresponds to exported horizontal `Z`, and `worldY` corresponds to exported horizontal `X`. Neither public coordinate is elevation.
+Every returned point includes its numeric `mapID`. The current query uses the compiler's triangle-presence mask and quantized heights to reject uphill movement on surfaces steeper than 50 degrees; it does not return elevation. Cross-map and cross-tile routes are not implemented. Exported terrain uses `X, height, Z`; the in-game `worldX` axis corresponds to exported horizontal `Z`, and `worldY` corresponds to exported horizontal `X`. Neither public coordinate is elevation.
 
 Do not assign a different `mapID` to each vertical layer at the same planar location; `mapID` remains the actual exported `Map.db2` coordinate-space ID. Handling ambiguous overlapping surfaces is a future requirement, not a feature of the current terrain-only implementation.
 
@@ -87,13 +87,13 @@ On failure, return `nil`, a stable error code, and optionally a diagnostic messa
 | --- | --- |
 | `INVALID_ARGUMENT` | A required argument is malformed or out of range. |
 | `NO_COVERAGE` | The compiled navigation data does not cover an endpoint or region required by the query. |
-| `NO_PATH` | Relevant navigation data is available, but no route can be produced, including when an endpoint cannot be matched to walkable terrain, its surface is ambiguous, or the navigation graph has no connection. |
+| `NO_PATH` | Relevant navigation data is available, but no route can be produced, including when an endpoint is not on present terrain, a height sample is missing, or no permitted walking route connects the endpoints. |
 
 `FindPath` is synchronous: it returns a route or failure immediately and does not wait for or trigger a data load. Most callers only need to check whether `path` is present. Callers that need to react differently can branch on the three stable error codes; the optional diagnostic message may explain endpoint matching failures, but is not a stable value to parse. The library reports failures as return values rather than throwing errors for ordinary query outcomes. It does not own UI or decide how a consumer should display failures.
 
 ## Compiled Heightfield Data
 
-The first C++ converter prototype is documented in [heightfield-compiler.md](./heightfield-compiler.md). It emits one Lua data chunk per terrain tile, registered through `LibNavMesh.RegisterTile`. The schema stores 33,025 quantized terrain heights plus a 65,536-slot triangle walkability mask, with fixed triangle topology and neighbor relationships inferred rather than serialized. The compiler calculates slope and stores only the passability bit; the slope threshold is an explicit build argument.
+The C++ converter prototype is documented in [heightfield-compiler.md](./heightfield-compiler.md). It emits one Lua data chunk per terrain tile, registered through `LibNavMesh.RegisterTile`. The schema stores 33,025 quantized terrain heights plus a 65,536-slot triangle presence mask, with fixed triangle topology and neighbor relationships inferred rather than serialized. The compiler does not classify slope or encode movement rules.
 
 The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It does not implement step-height filtering, clearance, or cross-tile traversal. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
 
@@ -102,6 +102,6 @@ The runtime implements A* over triangle centroids and bounded nearest-centroid e
 - Validate the converter on both steep terrain and a tile with missing triangles before choosing a route-test fixture.
 - Cross-map paths require explicit navigation links between map datasets. The initial single-tile terrain slice can only route within its available map coverage; different endpoint `mapID` values do not become connected merely because both datasets exist.
 - Confirm whether the terrain-only fixture has overlapping walkable surfaces. Do not overload `mapID` to distinguish vertical layers; if the planar inputs cannot distinguish the surface, follow the documented `NO_PATH` behavior.
-- Select the internal endpoint tolerance, quantization precision, slope/step/clearance thresholds, and spatial-index cell size from measurable tests.
+- Validate the current 50-degree walking rule, quantization precision, and future step/clearance thresholds against measurable in-game tests.
 - Choose whether generated tile chunks are loaded in the main addon or in dependent, region-specific data addons.
 - Check route behavior at the single tile's boundary before specifying cross-tile connectivity in detail.

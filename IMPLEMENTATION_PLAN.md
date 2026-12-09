@@ -18,24 +18,23 @@ Build a World of Warcraft addon library that finds routes over compiled navigati
 
 ### 1. Define the vertical slice
 
-- Define the initial public contract as `LibNavMesh.FindPath(origin, destination)`, with each endpoint carrying its own numeric `mapID` and planar `worldX, worldY` coordinates plus stable failure codes. The library owns a bounded endpoint-matching tolerance; the proposed contract and its open validation items are in [docs/navigation-api-scratch.md](docs/navigation-api-scratch.md).
+- Define the initial public contract as `LibNavMesh.FindPath(origin, destination)`, with each endpoint carrying its own numeric `mapID` and planar `worldX, worldY` coordinates plus stable failure codes. The proposed contract and its open validation items are in [docs/navigation-api-scratch.md](docs/navigation-api-scratch.md).
 - Apply the repository-wide dot/colon rule to public and private functions: use dot access when no receiver is needed, and colon only when behavior meaningfully depends on `self`. LibStub shares one library table among addons, so keep query scratch and consumer-specific state out of shared fields.
-- Require the offline output to provide versioned tile metadata, quantized terrain heights, and a per-triangle walkability mask. Use the verified regular tile topology to derive triangle positions and neighbors rather than serializing full geometry or adjacency.
+- Require the offline output to provide versioned tile metadata, quantized terrain heights, and a per-triangle presence mask. Use the verified regular tile topology to derive triangle positions and neighbors rather than serializing full geometry or adjacency.
 - Record the current source snapshot as `wowf` `1.60.1.71309`. Treat `adt_25_56.obj` as a candidate only; select the fixture after checking that its terrain is representative and usable for routing.
 - Before implementation, use `C_Map.GetBestMapForUnit`, `C_Map.GetPlayerMapPosition`, and `C_Map.GetWorldPosFromMapPos` to verify that the returned `continentID` matches the exporter's `Map.db2` `mapID`, that `worldX` aligns with exported `Z` and `worldY` with exported `X`, and that the viewer-to-filename tile-index formula holds at boundaries. WoW coordinate APIs do not provide terrain elevation, so the runtime must derive height from compiled terrain.
-- Once the fixture is selected, record its source size and use it to create repeatable compiler and in-game route tests. Choose snapping, quantization, walkability, and spatial-index thresholds from those tests rather than hard-coding unmeasured assumptions.
+- Once the fixture is selected, record its source size and use it to create repeatable compiler and in-game route tests. Validate movement rules, quantization, and spatial-index thresholds against those tests.
 
 ### 2. Build the terrain-only compiler
 
 - Parse terrain OBJ vertices and triangle faces; reject malformed or unsupported geometry explicitly.
-- Build walkable polygons using initial slope, step-height, and clearance settings.
-- Emit compact tile-local Lua data with quantized heights and walkability bits; calculate slope offline but do not serialize per-triangle slope values. Do not copy source meshes into the addon.
+- Emit compact tile-local Lua data with quantized heights and triangle-presence bits; keep movement rules out of the compiler. Do not copy source meshes into the addon.
 - Validate the generated data and report counts, output size, and build metadata.
 
 ### 3. Implement the Lua navigation runtime
 
 - Load/register the generated tile chunk.
-- Implement nearest-walkable-point lookup, polygon A* search, and path straightening.
+- Implement endpoint-to-terrain lookup, directional triangle A* search, and path straightening.
 - Expose a small, documented LibStub API that returns route points or an explicit failure.
 - Keep query logic independent of map widgets and debug UI.
 
@@ -66,7 +65,7 @@ Build a World of Warcraft addon library that finds routes over compiled navigati
 - A repeatable build converts the chosen terrain OBJ into valid, compact Lua data.
 - The Lua API finds a route between testable reachable coordinates and reports failure for unreachable ones.
 - The in-game debug addon displays the route in the expected World Map location.
-- Tested steep terrain is excluded according to the configured walkability rules.
+- Tested uphill movement on surfaces steeper than 50 degrees is excluded while downhill movement remains available.
 - The output contains no placement/doodad geometry, and size/load measurements are recorded.
 
 ## Known limitations and risks

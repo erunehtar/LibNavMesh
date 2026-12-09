@@ -27,7 +27,7 @@ constexpr int kTrianglesPerType = kCellsPerAxis * kCellsPerAxis;
 constexpr int kTriangleSlotCount = kTriangleTypeCount * kTrianglesPerType;
 constexpr int kHeightSampleCount = 33025;
 constexpr int kHeightByteCount = kHeightSampleCount * 2;
-constexpr int kWalkableByteCount = kTriangleSlotCount / 8;
+constexpr int kPresenceByteCount = kTriangleSlotCount / 8;
 constexpr double kTileSize = 533.3333333333333;
 constexpr double kGridStep = kTileSize / 256.0;
 constexpr double kGridTolerance = 0.01;
@@ -57,15 +57,6 @@ struct Pattern
 	double centerZ;
 };
 
-struct Triangle
-{
-	int type;
-	int cellX;
-	int cellZ;
-	int id;
-	double slopeDegrees;
-};
-
 struct EdgeOwner
 {
 	int type;
@@ -87,7 +78,6 @@ struct Options
 	int mapID = -1;
 	std::string sourceProduct;
 	std::string sourceBuild;
-	double maxSlopeDegrees = -1.0;
 };
 
 const std::array<Pattern, kTriangleTypeCount> kPatterns = {{
@@ -113,7 +103,7 @@ std::string Usage()
 		"Usage:\n"
 		"  navmesh_compile --input <tile.obj> --output <tile.lua>\n"
 		"                  --map-id <id> --source-product <product>\n"
-		"                  --source-build <build> --max-slope-degrees <0..90>\n";
+		"                  --source-build <build>\n";
 }
 
 Options ParseArguments(int argc, char** argv)
@@ -160,15 +150,6 @@ Options ParseArguments(int argc, char** argv)
 			{
 				options.sourceBuild = value;
 			}
-			else if (argument == "--max-slope-degrees")
-			{
-				std::size_t consumed = 0;
-				options.maxSlopeDegrees = std::stod(value, &consumed);
-				if (consumed != value.size())
-				{
-					Fail("invalid number for --max-slope-degrees: " + value);
-				}
-			}
 			else
 			{
 				Fail("unknown argument: " + argument + "\n" + Usage());
@@ -185,11 +166,9 @@ Options ParseArguments(int argc, char** argv)
 	}
 
 	if (options.input.empty() || options.output.empty() || options.mapID < 0
-		|| options.sourceProduct.empty() || options.sourceBuild.empty()
-		|| !IsFinite(options.maxSlopeDegrees)
-		|| options.maxSlopeDegrees < 0.0 || options.maxSlopeDegrees > 90.0)
+		|| options.sourceProduct.empty() || options.sourceBuild.empty())
 	{
-		Fail("all arguments are required and max slope must be between 0 and 90 degrees\n" + Usage());
+		Fail("all arguments are required\n" + Usage());
 	}
 	if (fs::absolute(options.input) == fs::absolute(options.output))
 	{
@@ -373,21 +352,6 @@ EdgeKey MakeEdgeKey(Point2 a, Point2 b)
 	return {a.first, a.second, b.first, b.second};
 }
 
-double CalculateSlopeDegrees(const Vec3& a, const Vec3& b, const Vec3& c)
-{
-	const Vec3 u{b.x - a.x, b.y - a.y, b.z - a.z};
-	const Vec3 v{c.x - a.x, c.y - a.y, c.z - a.z};
-	const double nx = u.y * v.z - u.z * v.y;
-	const double ny = u.z * v.x - u.x * v.z;
-	const double nz = u.x * v.y - u.y * v.x;
-	const double normalLength = std::sqrt(nx * nx + ny * ny + nz * nz);
-	if (normalLength <= std::numeric_limits<double>::epsilon())
-	{
-		Fail("degenerate terrain triangle found");
-	}
-	return std::atan2(std::hypot(nx, nz), std::abs(ny)) * 180.0 / std::acos(-1.0);
-}
-
 std::string LuaQuote(const std::string& value)
 {
 	std::ostringstream output;
@@ -478,9 +442,8 @@ void WriteLuaFile(
 	double heightScale,
 	double maximumGridError,
 	std::size_t faceCount,
-	std::size_t walkableCount,
 	const std::vector<std::uint8_t>& heightBytes,
-	const std::vector<std::uint8_t>& walkableMask)
+	const std::vector<std::uint8_t>& trianglePresenceMask)
 {
 	const fs::path outputDirectory = options.output.parent_path();
 	if (!outputDirectory.empty())
@@ -511,8 +474,6 @@ void WriteLuaFile(
 		<< "    gridSide = " << kGridSide << ",\n"
 		<< "    triangleSlots = " << kTriangleSlotCount << ",\n"
 		<< "    triangleCount = " << faceCount << ",\n"
-		<< "    walkableCount = " << walkableCount << ",\n"
-		<< "    maxSlopeDegrees = " << FormatNumber(options.maxSlopeDegrees) << ",\n"
 		<< "    originX = " << FormatNumber(originX) << ",\n"
 		<< "    originZ = " << FormatNumber(originZ) << ",\n"
 		<< "    gridStep = " << FormatNumber(kGridStep) << ",\n"
@@ -520,7 +481,10 @@ void WriteLuaFile(
 		<< "    heightScale = " << FormatNumber(heightScale) << ",\n"
 		<< "    maxGridError = " << FormatNumber(maximumGridError) << ",\n";
 	WriteByteString(output, "heightSamples", heightBytes);
-	WriteByteString(output, "walkableMask", walkableMask);
+	if (faceCount < kTriangleSlotCount)
+	{
+		WriteByteString(output, "trianglePresenceMask", trianglePresenceMask);
+	}
 	output << "})\n"
 		<< "if not success then\n"
 		<< "    error(\"LibNavMesh tile registration failed: \" .. tostring(errorCode) .. \": \" .. tostring(errorMessage))\n"
@@ -609,20 +573,13 @@ void Compile(const Options& options)
 	const std::vector<std::uint8_t> heightBytes =
 		EncodeHeights(samples, minimumHeight, heightScale, maximumHeightError);
 
-	std::vector<std::uint8_t> walkableMask(kWalkableByteCount, 0);
+	std::vector<std::uint8_t> trianglePresenceMask(kPresenceByteCount, 0);
 	std::vector<bool> occupiedSlots(kTriangleSlotCount, false);
 	std::map<EdgeKey, std::vector<EdgeOwner>> edgeOwners;
-	std::vector<double> slopes;
-	slopes.reserve(faces.size());
 	std::array<std::size_t, kTriangleTypeCount> typeCounts{};
-	std::size_t walkableCount = 0;
-	double maximumSlope = 0.0;
 
 	for (const Face& face : faces)
 	{
-		const Vec3& a = vertices[face.indices[0]];
-		const Vec3& b = vertices[face.indices[1]];
-		const Vec3& c = vertices[face.indices[2]];
 		const std::array<Point2, 3> absolutePoints = {
 			vertexGrid[face.indices[0]],
 			vertexGrid[face.indices[1]],
@@ -654,14 +611,7 @@ void Compile(const Options& options)
 		occupiedSlots[triangleID] = true;
 		++typeCounts[type];
 
-		const double slope = CalculateSlopeDegrees(a, b, c);
-		slopes.push_back(slope);
-		maximumSlope = std::max(maximumSlope, slope);
-		if (slope <= options.maxSlopeDegrees)
-		{
-			walkableMask[triangleID / 8] |= static_cast<std::uint8_t>(1u << (triangleID % 8));
-			++walkableCount;
-		}
+		trianglePresenceMask[triangleID / 8] |= static_cast<std::uint8_t>(1u << (triangleID % 8));
 
 		const int anchorX = std::min({
 			absolutePoints[0].first, absolutePoints[1].first, absolutePoints[2].first});
@@ -735,14 +685,6 @@ void Compile(const Options& options)
 		}
 	}
 
-	std::vector<double> sortedSlopes = slopes;
-	std::sort(sortedSlopes.begin(), sortedSlopes.end());
-	const auto percentile = [&sortedSlopes](double fraction)
-	{
-		const std::size_t index = static_cast<std::size_t>(
-			fraction * static_cast<double>(sortedSlopes.size() - 1));
-		return sortedSlopes[index];
-	};
 	const std::size_t holeCount = kTriangleSlotCount - faces.size();
 	WriteLuaFile(
 		options,
@@ -754,9 +696,8 @@ void Compile(const Options& options)
 		heightScale,
 		maximumGridError,
 		faces.size(),
-		walkableCount,
 		heightBytes,
-		walkableMask);
+		trianglePresenceMask);
 
 	const std::uintmax_t outputBytes = fs::file_size(options.output);
 	std::cout << "Tile: adt_" << tileY << "_" << tileX << '\n'
@@ -768,15 +709,10 @@ void Compile(const Options& options)
 			return sample.count > 0;
 		}) << '/' << kHeightSampleCount << ")\n"
 		<< "Triangles: " << faces.size() << " (missing slots: " << holeCount << ")\n"
-		<< "Slope degrees: min=" << *std::min_element(slopes.begin(), slopes.end())
-		<< " median=" << percentile(0.50)
-		<< " p90=" << percentile(0.90)
-		<< " max=" << maximumSlope << '\n'
-		<< "Walkable at " << options.maxSlopeDegrees << " degrees: "
-		<< walkableCount << '/' << faces.size() << '\n'
 		<< "Maximum height quantization error: " << maximumHeightError << '\n'
 		<< "Maximum horizontal grid reconstruction error: " << maximumGridError << '\n'
-		<< "Packed payload bytes: " << heightBytes.size() + walkableMask.size() << '\n'
+		<< "Packed payload bytes: " << heightBytes.size()
+			+ (faces.size() < kTriangleSlotCount ? trianglePresenceMask.size() : 0) << '\n'
 		<< "Lua output bytes: " << outputBytes << '\n'
 		<< "Output: " << options.output.string() << '\n';
 }

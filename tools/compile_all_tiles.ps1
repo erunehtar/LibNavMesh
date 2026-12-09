@@ -107,7 +107,7 @@ foreach ($map in $maps) {
         try {
             $ErrorActionPreference = 'Continue'
             $result = @(& $compiler --input $tile.FullName --output $temporary --map-id $map.MapID `
-                --source-product $map.Product --source-build $map.Version --max-slope-degrees 50 2>&1)
+                --source-product $map.Product --source-build $map.Version 2>&1)
             $exitCode = $LASTEXITCODE
             $ErrorActionPreference = 'Stop'
             if ($exitCode -ne 0) {

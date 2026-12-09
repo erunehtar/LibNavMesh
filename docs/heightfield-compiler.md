@@ -1,6 +1,6 @@
 # Terrain Heightfield Compiler
 
-`tools/navmesh_compile.cpp` converts one exported terrain tile OBJ into a Lua data chunk that registers with LibNavMesh. The current schema is a compact heightfield and a per-triangle slope-threshold mask (`walkableMask` in the current schema); it does not contain a pathfinder or object collision data.
+`tools/navmesh_compile.cpp` converts one exported terrain tile OBJ into a Lua data chunk that registers with LibNavMesh. The current schema stores a compact heightfield and a per-triangle presence mask; it does not classify slopes, encode movement rules, or include object collision data.
 
 ## Build and Run
 
@@ -16,7 +16,7 @@ In VS Code, run **Tasks: Run Task**, then **Compile all exported terrain tiles**
 
 The task uses map IDs 0 for Azeroth and 1 for Kalimdor and fails on unknown map directories rather than guessing an ID. Add verified world map IDs to `tools/compile_all_tiles.ps1` before compiling other maps. Exports with neither vertices nor faces are reported and omitted; malformed or unsupported geometry stops the task. Existing Lua files not represented by the current exports are not deleted or included in the newly generated manifests.
 
-Convert a tile with explicit source metadata and an explicit slope limit:
+Convert a tile with explicit source metadata:
 
 ```powershell
 & "$build\Release\navmesh_compile.exe" `
@@ -24,11 +24,10 @@ Convert a tile with explicit source metadata and an explicit slope limit:
   --output ".\data\wowf\1.60.1.71309\azeroth\tile_33_41.lua" `
   --map-id 0 `
   --source-product wowf `
-  --source-build 1.60.1.71309 `
-  --max-slope-degrees 50
+  --source-build 1.60.1.71309
 ```
 
-`--max-slope-degrees` is required. The task uses 50 degrees, based on user-reported reverse-engineering of the Classic 1.12.1 client; it is a useful diagnostic threshold, not a complete movement rule or a verified threshold for every client build. The tool writes one Lua file per tile. Keep compiled chunks under `data/<product>/<version>/<map>/` inside the LibNavMesh addon, using the source product, build, and map. The root XML loads the generated tile manifest after `LibNavMesh.lua`; separate load-on-demand data addons are deferred until load time is addressed.
+The tool writes one Lua file per tile. Keep compiled chunks under `data/<product>/<version>/<map>/` inside the LibNavMesh addon, using the source product, build, and map. The root XML loads the generated tile manifest after `LibNavMesh.lua`; separate load-on-demand data addons are deferred until load time is addressed. Older generated tiles containing `walkableMask` are incompatible with this pre-release format and must be regenerated.
 
 ## Current Tile Schema
 
@@ -39,16 +38,18 @@ Each tile file calls `LibNavMesh.RegisterTile` with:
 - Source product/build, exported map ID, and tile `Y_X` identity.
 - The exported `X,Z` grid origin and spacing. WoW planar `worldX` maps to exported `Z`; `worldY` maps to exported `X`.
 - 33,025 little-endian uint16 height samples in checkerboard-grid order. Code `65535` means that sample is absent; the remaining codes are decoded with `heightMinimum` and `heightScale`.
-- An 8,192-byte, least-significant-bit-first slope-threshold mask indexed by canonical triangle ID. A bit is set only when the source triangle exists and its calculated slope is at or below the requested limit. A clear bit alone does not distinguish a missing triangle from a steeper-than-threshold triangle, and must not be used as an undirected pathfinding obstacle.
+- When `triangleCount` is less than 65,536, an 8,192-byte, least-significant-bit-first `trianglePresenceMask` indexed by canonical triangle ID. A bit is set exactly when the source triangle exists, regardless of slope; a clear bit marks a missing triangle. When `triangleCount` is 65,536, the mask may be omitted and every triangle is present. For compatibility, the runtime also accepts a full all-ones mask.
 
 The height sample grid uses lattice coordinates `gridX,gridZ` from 0 through 256, with samples where `(gridX + gridZ) % 2 == 0`. Its zero-based sample index is `(gridZ / 2) * 257 + gridX / 2` for even `gridZ`, and `(gridZ / 2) * 257 + 129 + (gridX - 1) / 2` for odd `gridZ`.
 
-The canonical triangle ID is `type * 16,384 + cellZ * 128 + cellX`, with four fixed triangle types in each 128-by-128 cell grid. Neighbor relationships are implicit in that topology and are verified during compilation rather than repeated in each tile file. Slope values themselves are not stored. Step-height, clearance, water, hazards, and placed-object collision are not yet handled.
+The canonical triangle ID is `type * 16,384 + cellZ * 128 + cellX`, with four fixed triangle types in each 128-by-128 cell grid. Neighbor relationships are implicit in that topology and are verified during compilation rather than repeated in each tile file. Slope values are not stored; the runtime derives them from quantized heights. Step-height, clearance, water, hazards, and placed-object collision are not yet handled.
 
-The packed height and mask payload is 74,242 bytes per full tile before Lua source escaping. Each byte is emitted as a three-digit decimal Lua escape inside short string literals joined with `table.concat`; this avoids deeply nested concatenation expressions that exceed the WoW Lua parser's syntax-depth limit. A generated source file is about 305 KB in the current prototype. This is a measurement for the current encoding, not a final package-size target.
+The packed height payload is 66,050 bytes per tile, with an additional 8,192 bytes for the mask on partial tiles, before Lua source escaping. Each byte is emitted as a three-digit decimal Lua escape inside short string literals joined with `table.concat`; this avoids deeply nested concatenation expressions that exceed the WoW Lua parser's syntax-depth limit.
 
 ## Testing Compiled Tiles
 
-The task's 50-degree slope limit is a diagnostic classification threshold; downhill movement on steeper faces and the current Classic Era client's behavior still need separate validation. Identical repeated tile registrations succeed so multiple embedded copies can coexist; conflicting data for the same map and tile is rejected.
+Identical repeated tile registrations succeed so multiple embedded copies can coexist; conflicting data for the same map and tile is rejected. Embedded copies containing older generated tile data must be updated before they can register tiles with the current runtime.
 
-After reloading the addon in game with debugging enabled, run `/libnavmesh sample` to see the candidate tile and whether its data registered, interpolate terrain height, and report the triangle's unsigned steepest surface angle. The displayed mask indicates whether the triangle passes the configured symmetric slope test; it is not by itself a gameplay movement result. This diagnostic does not test pathfinding or confirm that any movement threshold matches gameplay.
+With Lua 5.1 available, run `lua tests\directional-pathfinding.lua` from the repository root to test walking constraints and holes. Run `lua tests\compiler-output.lua <generated-tile.lua> [expected-triangle-count]` to check a generated tile's presence mask.
+
+After reloading the addon in game with debugging enabled, run `/libnavmesh sample` to see the candidate tile and whether its data registered, interpolate terrain height, and report triangle presence and the unsigned steepest surface angle. This diagnostic does not test pathfinding or confirm that a movement threshold matches gameplay.
