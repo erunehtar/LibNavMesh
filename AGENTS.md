@@ -15,8 +15,12 @@
 
 - In Markdown files, keep each prose paragraph on one source line; do not hard-wrap to a visual width. Let editors soft-wrap prose, while preserving required structure in lists, tables, and code blocks.
 - Follow the existing Lua style.
-- In Lua, keep `if` and its `then` on the same line, and never put `return` on the same line as `if`.
+- Wrap Lua lines only when the unwrapped line would exceed 180 characters; tables and chains of logical or bitwise operators may use multi-line layouts regardless of length.
+- In Lua, keep `if` and its `then` on the same line, and put the block body and `end` on separate lines.
+- Put a blank line before a code block when code precedes it, but not at the start of a function or enclosing block. Treat local declarations and comments immediately above the block as part of it.
 - Do not remove unused local aliases; they are harmless and may be kept for consistency.
+- Add a short, single-line comment describing a code block only when its behavior is not obvious from reading the code.
+- Place a comment about an entire block above its local declarations and code; place a comment specific to one statement or declaration on the same line as it.
 - Use Lua Language Server annotations for public APIs and nontrivial internal functions and objects. Define classes or aliases for structured data, annotate parameters, returns, and fields, and reuse WoW API types for Blizzard-provided objects.
 - Choose `.` or `:` deliberately for every public and private Lua function. Use `.` when the function does not need its receiver; use `:` only when it meaningfully reads or writes state through `self`. Do not use `:` just because a function is attached to the library table.
 
