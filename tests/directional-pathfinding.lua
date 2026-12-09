@@ -101,6 +101,38 @@ assert(library.RegisterTile(makeTile(3, 0, { 0, 32768 })))
 expectPath(point(3, 1 / 3, 1), point(3, 5 / 3, 1), false)
 expectPath(point(3, 1 / 3, 1), point(3, 1, 5 / 3), false)
 
+local centroidOffsets = { { 5 / 3, 1 }, { 1, 5 / 3 }, { 1 / 3, 1 }, { 1, 1 / 3 } }
+local function triangleID(triangleType, cellX, cellZ)
+    return triangleType * 16384 + cellZ * 128 + cellX
+end
+local function trianglePoint(mapID, triangleType, cellX, cellZ)
+    local offset = centroidOffsets[triangleType + 1]
+    return point(mapID, cellX * 2 + offset[1], cellZ * 2 + offset[2])
+end
+for index, fixture in ipairs({
+    { 0, 1, 5, 5, 1.5, 1.5 },
+    { 0, 3, 5, 5, 1.5, 0.5 },
+    { 1, 2, 5, 5, 0.5, 1.5 },
+    { 2, 3, 5, 5, 0.5, 0.5 },
+    { 0, 2, 6, 5, 2, 1 },
+    { 1, 3, 5, 6, 1, 2 },
+}) do
+    local mapID = 30 + index
+    local firstType, secondType, secondX, secondZ, edgeX, edgeZ = (unpack or table.unpack)(fixture)
+    assert(library.RegisterTile(makeTile(mapID, 0, {
+        triangleID(firstType, 5, 5), triangleID(secondType, secondX, secondZ),
+    })))
+    local first = trianglePoint(mapID, firstType, 5, 5)
+    local second = trianglePoint(mapID, secondType, secondX, secondZ)
+    for _, endpoints in ipairs({ { first, second }, { second, first } }) do
+        local path = assert(library.FindPath(endpoints[1], endpoints[2]))
+        local waypoints = assert(library.GetPathWaypoints(path))
+        assert(#waypoints == 3)
+        assert(math.abs(waypoints[2].worldY - (10 + edgeX) * gridStep) < 0.000001)
+        assert(math.abs(waypoints[2].worldX - (10 + edgeZ) * gridStep) < 0.000001)
+    end
+end
+
 assert(library.RegisterTile(makeTile(4, 0, { 32768 }, true)))
 local path, code, message = library.FindPath(point(4, 0.3, 0.9), point(4, 0.4, 1))
 assert(path == nil and code == "NO_PATH" and message:find("missing height", 1, true))
@@ -256,6 +288,33 @@ expectPath(crossPoint(tileSpan + 3, 100), crossPoint(tileSpan - 3, 100), true)
 expectPath(crossPoint(100, tileSpan - 3), crossPoint(100, tileSpan + 3), true)
 expectPath(crossPoint(100, tileSpan + 3), crossPoint(100, tileSpan - 3), true)
 expectPath(crossPoint(tileSpan + 3, 100), crossPoint(100, tileSpan + 3), true)
+
+local update
+CreateFrame = function()
+    return { SetScript = function(_, _, handler) update = handler end }
+end
+local clock = 0
+debugprofilestop = function()
+    clock = clock + 5
+    return clock
+end
+local asyncOrigin, asyncDestination = crossPoint(100, 100), crossPoint(tileSpan + 3, 100)
+local syncWaypoints = assert(library.GetPathWaypoints(assert(library.FindPath(asyncOrigin, asyncDestination))))
+local asyncWaypoints
+library.FindPathAsync(asyncOrigin, asyncDestination, nil, function(result, errorCode, message)
+    assert(result, tostring(errorCode) .. ": " .. tostring(message))
+    asyncWaypoints = assert(library.GetPathWaypoints(result))
+end)
+local frames = 0
+while update do
+    frames = frames + 1
+    assert(frames < 1000)
+    update()
+end
+assert(frames > 1 and asyncWaypoints and #asyncWaypoints == #syncWaypoints)
+for index, waypoint in ipairs(asyncWaypoints) do
+    assert(waypoint.worldX == syncWaypoints[index].worldX and waypoint.worldY == syncWaypoints[index].worldY)
+end
 
 -- The tile beyond the gap is not loaded.
 local uncovered, uncoveredCode = library.FindPath(crossPoint(100, 100), crossPoint(100, 2 * tileSpan + 10))

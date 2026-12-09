@@ -42,7 +42,9 @@ Each tile file calls `LibNavMesh.RegisterTile` with:
 
 The height sample grid uses lattice coordinates `gridX,gridZ` from 0 through 256, with samples where `(gridX + gridZ) % 2 == 0`. Its zero-based sample index is `(gridZ / 2) * 257 + gridX / 2` for even `gridZ`, and `(gridZ / 2) * 257 + 129 + (gridX - 1) / 2` for odd `gridZ`.
 
-The canonical triangle ID is `type * 16,384 + cellZ * 128 + cellX`, with four fixed triangle types in each 128-by-128 cell grid. Neighbor relationships are implicit in that topology and are verified during compilation rather than repeated in each tile file. Slope values are not stored; the runtime derives them from quantized heights. Step-height, clearance, water, hazards, and placed-object collision are not yet handled.
+The canonical triangle ID is `type * 16,384 + cellZ * 128 + cellX`, with four fixed triangle types in each 128-by-128 cell grid. Neighbor relationships are implicit in that topology and are verified during compilation rather than repeated in each tile file. The runtime uses fixed neighbor offsets and checks the presence mask and tile boundaries during each search; no per-triangle adjacency data needs to be baked or allocated. Slope values are not stored; the runtime derives them from quantized heights. Step-height, clearance, water, hazards, and placed-object collision are not yet handled.
+
+The search uses straight-line distance and lower bounds derived from the fixed triangle topology. The topology bounds conservatively account for grid-spacing tolerance, tile seams, and the destination's offset from its triangle centroid; they remain lower bounds for both planar distance and distance plus ascent. For maps with exceptionally large tile origins, the search falls back to straight-line distance to avoid precision loss. These bounds need no additional compiled data.
 
 The packed height payload is 66,050 bytes per tile, with an additional 8,192 bytes for the mask on partial tiles, before Lua source escaping. Each byte is emitted as a three-digit decimal Lua escape inside short string literals joined with `table.concat`; this avoids deeply nested concatenation expressions that exceed the WoW Lua parser's syntax-depth limit.
 
@@ -50,7 +52,7 @@ The packed height payload is 66,050 bytes per tile, with an additional 8,192 byt
 
 Identical repeated tile registrations succeed so multiple embedded copies can coexist; conflicting data for the same map and tile is rejected. Embedded copies containing older generated tile data must be updated before they can register tiles with the current runtime.
 
-With Lua 5.1 available, run `lua tests\directional-pathfinding.lua` from the repository root to test walking constraints and holes, and `lua tests\debug-route.lua` to test debug route argument handling. Run `lua tests\compiler-output.lua <generated-tile.lua> [expected-triangle-count]` to check a generated tile's presence mask.
+With Lua 5.1 available, run `lua tests\directional-pathfinding.lua` from the repository root to test walking constraints and holes, `lua tests\heuristic.lua` to check topology-bound consistency, and `lua tests\debug-route.lua` to test debug route argument handling. Run `lua tests\compiler-output.lua <generated-tile.lua> [expected-triangle-count]` to check a generated tile's presence mask.
 
 After reloading the addon in game with debugging enabled, run `/libnavmesh sample` to see the candidate tile and whether its data registered, interpolate terrain height, and report triangle presence and the unsigned steepest surface angle. This diagnostic does not test pathfinding or confirm that a movement threshold matches gameplay.
 

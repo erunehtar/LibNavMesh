@@ -74,6 +74,7 @@ local TILE_PRESENCE_BYTE_COUNT = TILE_TRIANGLE_SLOTS / 8
 local FULL_TILE_PRESENCE_MASK = string.rep("\255", TILE_PRESENCE_BYTE_COUNT)
 local TILE_SIZE = 533 + (1 / 3)
 local TILE_GRID_STEP = TILE_SIZE / 256
+local TILE_GRID_STEP_TOLERANCE = 0.000001
 local MAX_UPHILL_GRADIENT_SQUARED = tan(rad(50)) ^ 2
 local TEXTURE_DIR = "Interface\\AddOns\\" .. addonName .. (addonName == MAJOR and "\\textures\\" or "\\Libs\\LibNavMesh\\textures\\")
 local PATH_LINE_TEXTURE = TEXTURE_DIR .. "path-line.png"
@@ -86,6 +87,23 @@ local FIND_PATH_PATTERNS = {
     { { 0, 0 }, { 0, 2 }, { 1, 1 } },
     { { 0, 0 }, { 1, 1 }, { 2, 0 } },
 }
+local FIND_PATH_CENTROID_X_SUM = { 5, 3, 1, 3 }
+local FIND_PATH_CENTROID_Z_SUM = { 3, 5, 3, 1 }
+-- Neighbor type, cell X/Z offset, and twice the shared-edge midpoint in cell coordinates.
+local FIND_PATH_NEIGHBORS = {
+    { { 1, 0, 0, 3, 3 }, { 3, 0, 0, 3, 1 }, { 2, 1, 0, 4, 2 } },
+    { { 0, 0, 0, 3, 3 }, { 2, 0, 0, 1, 3 }, { 3, 0, 1, 2, 4 } },
+    { { 0, -1, 0, 0, 2 }, { 1, 0, 0, 1, 3 }, { 3, 0, 0, 1, 1 } },
+    { { 1, 0, -1, 2, 0 }, { 0, 0, 0, 3, 1 }, { 2, 0, 0, 1, 1 } },
+}
+-- Leave a rounding margin; larger origins use the straight-line heuristic instead.
+local FIND_PATH_HEURISTIC_STEP = TILE_GRID_STEP - TILE_GRID_STEP_TOLERANCE - 0.0000001
+local FIND_PATH_HEURISTIC_MAX_ORIGIN = 2 ^ 20
+local FIND_PATH_HEURISTIC_INNER = sqrt(10) / 3 * FIND_PATH_HEURISTIC_STEP
+local FIND_PATH_HEURISTIC_X = { 1, 0, -1, 0 }
+local FIND_PATH_HEURISTIC_Z = { 0, 1, 0, -1 }
+local FIND_PATH_HEURISTIC_DIAGONAL = { 1, 1, 0, 0 }
+local FIND_PATH_HEURISTIC_OTHER_DIAGONAL = { 1, 0, 0, 1 }
 
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
 LibNavMesh.DEBUG = false
@@ -118,6 +136,7 @@ LibNavMesh.DEBUG = false
 --- Registered tiles indexed by map ID, then tile key.
 --- @type table<integer, table<string, LibNavMesh.CompiledHeightfieldTile>>
 local compiledTiles = {}
+local findPathTopologyDisabled = {} --- @type table<integer, boolean>
 
 --- Check whether a value is a finite number.
 --- @param value any Number value to check.
@@ -221,7 +240,7 @@ function LibNavMesh.RegisterTile(tile)
         or not IsFiniteNumber(tile.originX)
         or not IsFiniteNumber(tile.originZ)
         or not IsFiniteNumber(tile.gridStep)
-        or abs(tile.gridStep - TILE_GRID_STEP) > 0.000001
+        or abs(tile.gridStep - TILE_GRID_STEP) > TILE_GRID_STEP_TOLERANCE
         or not IsFiniteNumber(tile.heightMinimum)
         or not IsFiniteNumber(tile.heightScale)
         or tile.heightScale < 0
@@ -270,6 +289,9 @@ function LibNavMesh.RegisterTile(tile)
     end
 
     mapTiles[tileKey] = tile
+    if abs(tile.originX) > FIND_PATH_HEURISTIC_MAX_ORIGIN or abs(tile.originZ) > FIND_PATH_HEURISTIC_MAX_ORIGIN then
+        findPathTopologyDisabled[tile.mapID] = true
+    end
     return true
 end
 
@@ -1032,9 +1054,8 @@ LibNavMesh.PathCost = {
     LEAST_ASCENT = "LEAST_ASCENT",
 }
 
-local findPathCentroidCache = {} --- @type table<string, table<integer, number[]>>
-local findPathNeighborCache = {} --- @type table<string, table<integer, LibNavMesh.FindPathNeighbor[]>>
-local findPathGradientCache = {} --- @type table<string, table<integer, number[]>>
+local findPathCentroidCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
+local findPathGradientCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
 
 --- Test whether a triangle slot contains source terrain.
 --- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
@@ -1054,10 +1075,10 @@ end
 --- @return number? gradientX Height change per exported X unit, or nil if a height is missing.
 --- @return number? gradientZ Height change per exported Z unit.
 local function GetFindPathTriangleGradient(tile, triangleID)
-    local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
-    local tileCache = findPathGradientCache[tileCacheKey]
-    if tileCache and tileCache[triangleID] then
-        return tileCache[triangleID][1], tileCache[triangleID][2]
+    local tileCache = findPathGradientCache[tile]
+    local gradient = tileCache and tileCache[triangleID]
+    if gradient then
+        return gradient[1], gradient[2]
     end
 
     local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
@@ -1082,7 +1103,7 @@ local function GetFindPathTriangleGradient(tile, triangleID)
     local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
     if not tileCache then
         tileCache = {}
-        findPathGradientCache[tileCacheKey] = tileCache
+        findPathGradientCache[tile] = tileCache
     end
     tileCache[triangleID] = { gradientX, gradientZ }
     return gradientX, gradientZ
@@ -1110,31 +1131,24 @@ end
 --- @return number worldX Vertical-on-map world coordinate.
 --- @return number worldY Horizontal-on-map world coordinate.
 local function GetFindPathTriangleCentroid(tile, triangleID)
-    local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
-    local centroidCache = findPathCentroidCache[tileCacheKey]
-    if centroidCache and centroidCache[triangleID] then
-        return centroidCache[triangleID][1], centroidCache[triangleID][2]
+    local centroidCache = findPathCentroidCache[tile]
+    local centroid = centroidCache and centroidCache[triangleID]
+    if centroid then
+        return centroid[1], centroid[2]
     end
 
     local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
     local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
     local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
     local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-    local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-    local gridX = 0
-    local gridZ = 0
-    for _, vertex in ipairs(pattern) do
-        gridX = gridX + cellX * 2 + vertex[1]
-        gridZ = gridZ + cellZ * 2 + vertex[2]
-    end
-    gridX = gridX / 3
-    gridZ = gridZ / 3
+    local gridX = (cellX * 6 + FIND_PATH_CENTROID_X_SUM[triangleType + 1]) / 3
+    local gridZ = (cellZ * 6 + FIND_PATH_CENTROID_Z_SUM[triangleType + 1]) / 3
 
     local worldX = tile.originZ + gridZ * tile.gridStep
     local worldY = tile.originX + gridX * tile.gridStep
     if not centroidCache then
         centroidCache = {}
-        findPathCentroidCache[tileCacheKey] = centroidCache
+        findPathCentroidCache[tile] = centroidCache
     end
     centroidCache[triangleID] = { worldX, worldY }
     return worldX, worldY
@@ -1193,181 +1207,107 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
     return selectedTriangleID
 end
 
---- @class LibNavMesh.FindPathNeighbor
---- @field triangleID integer Adjacent triangle ID.
---- @field worldX number Shared edge midpoint on WoW's vertical-on-map axis.
---- @field worldY number Shared edge midpoint on WoW's horizontal-on-map axis.
-
---- Find present triangle neighbors and their shared edge midpoints.
+--- Find a present triangle adjacent within the tile and its shared edge midpoint.
 --- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
---- @param triangleID integer Canonical triangle ID.
---- @return LibNavMesh.FindPathNeighbor[] neighbors Adjacent present triangles.
-local function GetFindPathNeighbors(tile, triangleID)
-    local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
-    local tileNeighborCache = findPathNeighborCache[tileCacheKey]
-    if tileNeighborCache and tileNeighborCache[triangleID] then
-        return tileNeighborCache[triangleID]
+--- @param cellX integer Cell X coordinate of the current triangle.
+--- @param cellZ integer Cell Z coordinate of the current triangle.
+--- @param offsets integer[] Fixed neighbor type, cell offsets, and doubled edge midpoint.
+--- @return integer? triangleID Adjacent triangle ID, or nil if absent.
+--- @return number? worldX Shared edge midpoint on WoW's vertical-on-map axis.
+--- @return number? worldY Shared edge midpoint on WoW's horizontal-on-map axis.
+local function GetFindPathNeighbor(tile, cellX, cellZ, offsets)
+    local nearbyCellX, nearbyCellZ = cellX + offsets[2], cellZ + offsets[3]
+    if nearbyCellX < 0 or nearbyCellX >= TILE_CELLS_PER_AXIS or nearbyCellZ < 0 or nearbyCellZ >= TILE_CELLS_PER_AXIS then
+        return nil
     end
 
-    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-    local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-    local vertices = {}
-    for _, vertex in ipairs(pattern) do
-        vertices[#vertices + 1] = {
-            cellX * 2 + vertex[1],
-            cellZ * 2 + vertex[2],
-        }
+    local nearbyTriangleID = offsets[1] * TILE_TRIANGLES_PER_TYPE + nearbyCellZ * TILE_CELLS_PER_AXIS + nearbyCellX
+    if not FindPathTriangleIsPresent(tile, nearbyTriangleID) then
+        return nil
     end
-
-    local neighbors = {}
-    local neighborSeen = {}
-    for _, nearbyDeltaZ in ipairs({ -1, 0, 1 }) do
-        for _, nearbyDeltaX in ipairs({ -1, 0, 1 }) do
-            local nearbyCellX = cellX + nearbyDeltaX
-            local nearbyCellZ = cellZ + nearbyDeltaZ
-            local cellInBounds = nearbyCellX >= 0 and nearbyCellX < TILE_CELLS_PER_AXIS
-                and nearbyCellZ >= 0 and nearbyCellZ < TILE_CELLS_PER_AXIS
-            if cellInBounds then
-                for nearbyType = 0, 3 do
-                    local nearbyTriangleID = nearbyType * TILE_TRIANGLES_PER_TYPE + nearbyCellZ * TILE_CELLS_PER_AXIS + nearbyCellX
-                    local isNeighborCandidate = nearbyTriangleID ~= triangleID
-                        and FindPathTriangleIsPresent(tile, nearbyTriangleID)
-                        and not neighborSeen[nearbyTriangleID]
-                    if isNeighborCandidate then
-                        local nearbyPattern = FIND_PATH_PATTERNS[nearbyType + 1]
-                        local sharedFirst, sharedSecond
-                        for edge = 1, 3 do
-                            local nextEdge = edge % 3 + 1
-                            local first = vertices[edge]
-                            local second = vertices[nextEdge]
-                            for nearbyEdge = 1, 3 do
-                                local nearbyNextEdge = nearbyEdge % 3 + 1
-                                local nearbyFirst = nearbyPattern[nearbyEdge]
-                                local nearbySecond = nearbyPattern[nearbyNextEdge]
-                                nearbyFirst = {
-                                    nearbyCellX * 2 + nearbyFirst[1],
-                                    nearbyCellZ * 2 + nearbyFirst[2],
-                                }
-                                nearbySecond = {
-                                    nearbyCellX * 2 + nearbySecond[1],
-                                    nearbyCellZ * 2 + nearbySecond[2],
-                                }
-
-                                -- Match shared edges regardless of the triangles' vertex order.
-                                local sameEdge = (first[1] == nearbyFirst[1] and first[2] == nearbyFirst[2]
-                                        and second[1] == nearbySecond[1] and second[2] == nearbySecond[2])
-                                    or (first[1] == nearbySecond[1] and first[2] == nearbySecond[2]
-                                        and second[1] == nearbyFirst[1] and second[2] == nearbyFirst[2])
-                                if sameEdge then
-                                    sharedFirst, sharedSecond = first, second
-                                    break
-                                end
-                            end
-
-                            if sharedFirst then
-                                break
-                            end
-                        end
-
-                        if sharedFirst and sharedSecond then
-                            neighborSeen[nearbyTriangleID] = true
-                            neighbors[#neighbors + 1] = {
-                                triangleID = nearbyTriangleID,
-                                worldX = tile.originZ + (sharedFirst[2] + sharedSecond[2]) * tile.gridStep / 2,
-                                worldY = tile.originX + (sharedFirst[1] + sharedSecond[1]) * tile.gridStep / 2,
-                            }
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    if not tileNeighborCache then
-        tileNeighborCache = {}
-        findPathNeighborCache[tileCacheKey] = tileNeighborCache
-    end
-    tileNeighborCache[triangleID] = neighbors
-    return neighbors
+    return nearbyTriangleID, tile.originZ + (cellZ * 4 + offsets[5]) * tile.gridStep / 2,
+        tile.originX + (cellX * 4 + offsets[4]) * tile.gridStep / 2
 end
 
---- @class LibNavMesh.FindPathHeapEntry
---- @field triangleID integer Triangle ID.
---- @field score number Estimated total cost at insertion.
+--- @class LibNavMesh.FindPathHeap
+--- @field [integer] integer Triangle IDs in heap order.
+--- @field scores number[] Estimated total cost at insertion, in heap order.
 
 --- Push an A* state onto a binary min-heap.
---- @param heap LibNavMesh.FindPathHeapEntry[] Heap of scored triangle IDs.
+--- @param heap LibNavMesh.FindPathHeap Heap of scored triangle IDs.
 --- @param triangleID integer Triangle ID to insert.
 --- @param score number Estimated total cost.
 local function PushFindPathHeap(heap, triangleID, score)
-    local entry = { triangleID = triangleID, score = score }
+    local scores = heap.scores
     local index = #heap + 1
-    heap[index] = entry
 
     while index > 1 do
         local parent = floor(index / 2)
-        if heap[parent].score <= score then
+        if scores[parent] <= score then
             break
         end
         heap[index] = heap[parent]
+        scores[index] = scores[parent]
         index = parent
     end
-    heap[index] = entry
+    heap[index] = triangleID
+    scores[index] = score
 end
 
 --- Pop the lowest estimated-score triangle from an A* heap.
---- @param heap LibNavMesh.FindPathHeapEntry[] Heap of scored triangle IDs.
+--- @param heap LibNavMesh.FindPathHeap Heap of scored triangle IDs.
 --- @return integer? triangleID Lowest-score triangle, or nil when empty.
 local function PopFindPathHeap(heap)
-    if #heap == 0 then
+    local size = #heap
+    if size == 0 then
         return nil
     end
+    local scores = heap.scores
     local result = heap[1]
-    local last = heap[#heap]
-    heap[#heap] = nil
+    local last = heap[size]
+    local lastScore = scores[size]
+    heap[size] = nil
+    scores[size] = nil
+    size = size - 1
 
-    if #heap > 0 then
+    if size > 0 then
         local index = 1
         while true do
             local left = index * 2
-            if left > #heap then
+            if left > size then
                 break
             end
 
             local right = left + 1
             local smallest = left
-            if right <= #heap and heap[right].score < heap[left].score then
+            if right <= size and scores[right] < scores[left] then
                 smallest = right
             end
 
-            if last.score <= heap[smallest].score then
+            if lastScore <= scores[smallest] then
                 break
             end
             heap[index] = heap[smallest]
+            scores[index] = scores[smallest]
             index = smallest
         end
         heap[index] = last
+        scores[index] = lastScore
     end
-    return result.triangleID
+    return result
 end
-
---- A triangle adjacent across a tile boundary.
---- @class LibNavMesh.FindPathTileNeighbor : LibNavMesh.FindPathNeighbor
---- @field tile LibNavMesh.CompiledHeightfieldTile Tile containing the adjacent triangle.
 
 --- Find the present triangle across a tile boundary that shares an edge with a boundary triangle.
 --- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Registered tiles of the map.
 --- @param tile LibNavMesh.CompiledHeightfieldTile Tile containing the triangle.
---- @param triangleID integer Canonical triangle ID within the tile.
---- @return LibNavMesh.FindPathTileNeighbor? neighbor Adjacent triangle in the neighboring tile, or nil if none exists.
-local function GetCrossTileNeighbor(mapTiles, tile, triangleID)
-    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+--- @param triangleType integer Type of the current triangle.
+--- @param cellX integer Cell X coordinate of the current triangle.
+--- @param cellZ integer Cell Z coordinate of the current triangle.
+--- @return LibNavMesh.CompiledHeightfieldTile? neighborTile Neighboring tile, or nil if no present neighbor exists.
+--- @return integer? neighborTriangleID Adjacent triangle ID.
+--- @return number? worldX Shared edge midpoint on WoW's vertical-on-map axis.
+--- @return number? worldY Shared edge midpoint on WoW's horizontal-on-map axis.
+local function GetCrossTileNeighbor(mapTiles, tile, triangleType, cellX, cellZ)
     local last = TILE_CELLS_PER_AXIS - 1
 
     -- Increasing grid X is increasing worldY and decreasing tileY; increasing grid Z is increasing worldX and decreasing tileX.
@@ -1398,12 +1338,46 @@ local function GetCrossTileNeighbor(mapTiles, tile, triangleID)
     if not FindPathTriangleIsPresent(neighborTile, neighborTriangleID) then
         return nil
     end
-    return {
-        tile = neighborTile,
-        triangleID = neighborTriangleID,
-        worldX = tile.originZ + edgeGridZ * tile.gridStep,
-        worldY = tile.originX + edgeGridX * tile.gridStep,
-    }
+    return neighborTile, neighborTriangleID, tile.originZ + edgeGridZ * tile.gridStep, tile.originX + edgeGridX * tile.gridStep
+end
+
+--- Destination information for the topology-based search lower bound.
+--- @class LibNavMesh.FindPathHeuristicGoal
+--- @field tileY integer Destination tile Y index.
+--- @field tileX integer Destination tile X index.
+--- @field cellX integer Destination cell X index.
+--- @field cellZ integer Destination cell Z index.
+--- @field triangleType integer Destination triangle type.
+--- @field centroidOffset number Distance from the destination to its triangle centroid.
+
+--- Lower-bound the remaining planar route length using fixed triangle and cell transitions.
+--- @param tile LibNavMesh.CompiledHeightfieldTile Current tile.
+--- @param triangleID integer Current triangle ID.
+--- @param goal LibNavMesh.FindPathHeuristicGoal Destination triangle information.
+--- @return number distance Lower bound, possibly negative near the destination.
+local function GetFindPathTopologyHeuristic(tile, triangleID, goal)
+    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local tileDeltaX, tileDeltaZ = tile.tileY - goal.tileY, tile.tileX - goal.tileX
+    local deltaX = tileDeltaX * TILE_CELLS_PER_AXIS + goal.cellX - cellX
+    local deltaZ = tileDeltaZ * TILE_CELLS_PER_AXIS + goal.cellZ - cellZ
+
+    -- Across tile borders, only the current centroid-to-edge segment is guaranteed to have the usual length.
+    local outerX = FIND_PATH_HEURISTIC_STEP * (2 * deltaX - tileDeltaX) / 3
+    local outerZ = FIND_PATH_HEURISTIC_STEP * (2 * deltaZ - tileDeltaZ) / 3
+    local inner = FIND_PATH_HEURISTIC_INNER
+    local typeIndex, goalTypeIndex = triangleType + 1, goal.triangleType + 1
+    -- Each axis or diagonal potential changes by no more than the cost of any centroid-to-centroid transition.
+    local axisX = abs(outerX + inner * (2 * deltaX + FIND_PATH_HEURISTIC_X[goalTypeIndex] - FIND_PATH_HEURISTIC_X[typeIndex]))
+    local axisZ = abs(outerZ + inner * (2 * deltaZ + FIND_PATH_HEURISTIC_Z[goalTypeIndex] - FIND_PATH_HEURISTIC_Z[typeIndex]))
+    local diagonal = abs(outerX + outerZ + inner * (deltaX + deltaZ + FIND_PATH_HEURISTIC_DIAGONAL[goalTypeIndex] - FIND_PATH_HEURISTIC_DIAGONAL[typeIndex]))
+    local otherDiagonal = abs(outerX - outerZ
+        + inner * (deltaX - deltaZ + FIND_PATH_HEURISTIC_OTHER_DIAGONAL[goalTypeIndex] - FIND_PATH_HEURISTIC_OTHER_DIAGONAL[typeIndex]))
+
+    -- The bounds target the goal centroid; the actual endpoint can be closer.
+    return max(axisX, axisZ, diagonal, otherDiagonal) - goal.centroidOffset
 end
 
 --- Find a terrain route across the compiled tiles of one map.
@@ -1479,14 +1453,27 @@ local function FindPathCore(origin, destination, cost, sliced)
         }), nil
     end
 
+    local goalType = floor(destinationTriangleID / TILE_TRIANGLES_PER_TYPE)
+    local goalLocalID = destinationTriangleID - goalType * TILE_TRIANGLES_PER_TYPE
+    local goalCellZ = floor(goalLocalID / TILE_CELLS_PER_AXIS)
+    local goalWorldX, goalWorldY = GetFindPathTriangleCentroid(destinationTile, destinationTriangleID)
+    local goalOffsetX, goalOffsetY = goalWorldX - destination.worldX, goalWorldY - destination.worldY
+    local heuristicGoal = {
+        tileY = destinationTile.tileY,
+        tileX = destinationTile.tileX,
+        cellX = goalLocalID - goalCellZ * TILE_CELLS_PER_AXIS,
+        cellZ = goalCellZ,
+        triangleType = goalType,
+        centroidOffset = sqrt(goalOffsetX * goalOffsetX + goalOffsetY * goalOffsetY),
+    } --- @type LibNavMesh.FindPathHeuristicGoal
+
     local gScore = {}
-    local fScore = {}
     local cameFrom = {} --- @type table<integer, {node: integer, worldX: number, worldY: number}>
     local closed = {}
-    local heap = {}
+    local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
     gScore[originNode] = 0
-    fScore[originNode] = sqrt((destination.worldX - origin.worldX) ^ 2 + (destination.worldY - origin.worldY) ^ 2)
-    PushFindPathHeap(heap, originNode, fScore[originNode])
+    local initialScore = sqrt((destination.worldX - origin.worldX) ^ 2 + (destination.worldY - origin.worldY) ^ 2)
+    PushFindPathHeap(heap, originNode, initialScore)
 
     local goalNode
     local expanded = 0
@@ -1516,59 +1503,72 @@ local function FindPathCore(origin, destination, cost, sliced)
                 currentWorldX, currentWorldY = GetFindPathTriangleCentroid(currentTile, currentTriangleID)
             end
 
-            local neighbors = {} --- @type LibNavMesh.FindPathTileNeighbor[]
-            for _, neighbor in ipairs(GetFindPathNeighbors(currentTile, currentTriangleID)) do
-                neighbors[#neighbors + 1] = { tile = currentTile, triangleID = neighbor.triangleID, worldX = neighbor.worldX, worldY = neighbor.worldY }
-            end
-            local crossTileNeighbor = GetCrossTileNeighbor(mapTiles, currentTile, currentTriangleID)
-            if crossTileNeighbor then
-                neighbors[#neighbors + 1] = crossTileNeighbor
-            end
+            local triangleType = floor(currentTriangleID / TILE_TRIANGLES_PER_TYPE)
+            local localTriangleID = currentTriangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+            local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+            local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+            local currentGradientX, currentGradientZ, currentSteep
+            for index = 1, 4 do
+                local neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY
+                if index <= 3 then
+                    neighborTile = currentTile
+                    neighborTriangleID, edgeWorldX, edgeWorldY = GetFindPathNeighbor(currentTile, cellX, cellZ, FIND_PATH_NEIGHBORS[triangleType + 1][index])
+                else
+                    neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY = GetCrossTileNeighbor(mapTiles, currentTile, triangleType, cellX, cellZ)
+                end
 
-            for _, neighbor in ipairs(neighbors) do
-                local neighborTile = neighbor.tile
-                local neighborTriangleID = neighbor.triangleID
-                local neighborID = GetNodeKey(neighborTile, neighborTriangleID)
-                if not closed[neighborID] then
-                    local neighborWorldX, neighborWorldY
-                    if neighborID == destinationNode then
-                        neighborWorldX, neighborWorldY = destination.worldX, destination.worldY
-                    else
-                        neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
-                    end
-
-                    local firstX, firstY = neighbor.worldX - currentWorldX, neighbor.worldY - currentWorldY
-                    local secondX, secondY = neighborWorldX - neighbor.worldX, neighborWorldY - neighbor.worldY
-                    local currentAllowed = IsFindPathDirectionAllowed(currentTile, currentTriangleID, firstX, firstY)
-                    local neighborAllowed = IsFindPathDirectionAllowed(neighborTile, neighborTriangleID, secondX, secondY)
-                    if currentAllowed == nil or neighborAllowed == nil then
-                        return nil, "NO_PATH", "terrain triangle has a missing height sample"
-                    end
-
-                    if currentAllowed and neighborAllowed then
-                        local stepCost = sqrt(firstX ^ 2 + firstY ^ 2) + sqrt(secondX ^ 2 + secondY ^ 2)
-                        if leastAscent then
-                            -- Add uphill gain on each triangle, mapping world X/Y to exported Z/X.
-                            local currentGradientX, currentGradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
-                            local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(neighborTile, neighborTriangleID)
-                            if currentGradientX == nil or currentGradientZ == nil or neighborGradientX == nil or neighborGradientZ == nil then
-                                return nil, "NO_PATH", "terrain triangle has a missing height sample"
-                            end
-                            stepCost = stepCost + max(0, currentGradientX * firstY + currentGradientZ * firstX) + max(0, neighborGradientX * secondY + neighborGradientZ * secondX)
+                if neighborTile and neighborTriangleID then
+                    local neighborID = GetNodeKey(neighborTile, neighborTriangleID)
+                    if not closed[neighborID] then
+                        local neighborWorldX, neighborWorldY
+                        if neighborID == destinationNode then
+                            neighborWorldX, neighborWorldY = destination.worldX, destination.worldY
+                        else
+                            neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
                         end
 
-                        local tentative = gScore[current] + stepCost
-                        if not gScore[neighborID] or tentative < gScore[neighborID] then
-                            cameFrom[neighborID] = {
-                                node = current,
-                                worldX = neighbor.worldX,
-                                worldY = neighbor.worldY,
-                            }
-                            gScore[neighborID] = tentative
-                            local neighborToGoalX = destination.worldX - neighborWorldX
-                            local neighborToGoalY = destination.worldY - neighborWorldY
-                            fScore[neighborID] = tentative + sqrt(neighborToGoalX * neighborToGoalX + neighborToGoalY * neighborToGoalY)
-                            PushFindPathHeap(heap, neighborID, fScore[neighborID])
+                        local firstX, firstY = edgeWorldX - currentWorldX, edgeWorldY - currentWorldY
+                        local secondX, secondY = neighborWorldX - edgeWorldX, neighborWorldY - edgeWorldY
+                        if currentGradientX == nil then
+                            currentGradientX, currentGradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
+                            if currentGradientX == nil or currentGradientZ == nil then
+                                return nil, "NO_PATH", "terrain triangle has a missing height sample"
+                            end
+                            currentSteep = currentGradientX * currentGradientX + currentGradientZ * currentGradientZ > MAX_UPHILL_GRADIENT_SQUARED
+                        end
+
+                        local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(neighborTile, neighborTriangleID)
+                        if neighborGradientX == nil or neighborGradientZ == nil then
+                            return nil, "NO_PATH", "terrain triangle has a missing height sample"
+                        end
+
+                        local currentUphill = currentGradientX * firstY + currentGradientZ * firstX
+                        local neighborUphill = neighborGradientX * secondY + neighborGradientZ * secondX
+                        local neighborSteep = neighborGradientX * neighborGradientX + neighborGradientZ * neighborGradientZ > MAX_UPHILL_GRADIENT_SQUARED
+                        if not (currentSteep and currentUphill > 0) and not (neighborSteep and neighborUphill > 0) then
+                            local stepCost = sqrt(firstX ^ 2 + firstY ^ 2) + sqrt(secondX ^ 2 + secondY ^ 2)
+                            if leastAscent then
+                                -- Add uphill gain on each triangle, mapping world X/Y to exported Z/X.
+                                stepCost = stepCost + max(0, currentUphill) + max(0, neighborUphill)
+                            end
+
+                            local tentative = gScore[current] + stepCost
+                            if not gScore[neighborID] or tentative < gScore[neighborID] then
+                                cameFrom[neighborID] = {
+                                    node = current,
+                                    worldX = edgeWorldX,
+                                    worldY = edgeWorldY,
+                                }
+                                gScore[neighborID] = tentative
+                                local neighborToGoalX = destination.worldX - neighborWorldX
+                                local neighborToGoalY = destination.worldY - neighborWorldY
+                                local heuristic = sqrt(neighborToGoalX * neighborToGoalX + neighborToGoalY * neighborToGoalY)
+                                -- Very large tile origins can lose the grid precision required by the topology bound.
+                                if neighborID ~= destinationNode and not findPathTopologyDisabled[origin.mapID] then
+                                    heuristic = max(heuristic, GetFindPathTopologyHeuristic(neighborTile, neighborTriangleID, heuristicGoal))
+                                end
+                                PushFindPathHeap(heap, neighborID, tentative + heuristic)
+                            end
                         end
                     end
                 end
