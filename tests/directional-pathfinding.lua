@@ -1,8 +1,8 @@
 local library = {}
 LibStub = {
-	NewLibrary = function()
-		return library
-	end,
+    NewLibrary = function()
+        return library
+    end,
 }
 C_Map = {}
 SlashCmdList = {}
@@ -12,61 +12,61 @@ local gridStep = (533 + 1 / 3) / 256
 local heightScale = 0.0001
 
 local function makeTile(mapID, slopeDegrees, triangleIDs, missingSample, heightAt, scale)
-	local gradient = math.tan(math.rad(slopeDegrees))
-	local tileHeightScale = scale or heightScale
-	local heights = {}
-	for gridZ = 0, 256 do
-		for gridX = gridZ % 2, 256, 2 do
-			local height = heightAt and heightAt(gridX, gridZ) or gradient * math.min(gridX, 2) * gridStep
-			local encoded = math.floor(height / tileHeightScale + 0.5)
-			if missingSample and gridX == 0 and gridZ == 0 then
-				encoded = 65535
-			end
-			heights[#heights + 1] = string.char(encoded % 256, math.floor(encoded / 256))
-		end
-	end
-	local mask = {}
-	for index = 1, 8192 do
-		mask[index] = 0
-	end
-	for _, triangleID in ipairs(triangleIDs) do
-		local index = math.floor(triangleID / 8) + 1
-		mask[index] = mask[index] + 2 ^ (triangleID % 8)
-	end
-	for index = 1, #mask do
-		mask[index] = string.char(mask[index])
-	end
-	return {
-		schemaVersion = 1,
-		sourceProduct = "test",
-		sourceBuild = "test",
-		mapID = mapID,
-		tileY = 31,
-		tileX = 31,
-		gridSide = 257,
-		triangleSlots = 65536,
-		triangleCount = #triangleIDs,
-		originX = 0,
-		originZ = 0,
-		gridStep = gridStep,
-		heightMinimum = 0,
-		heightScale = tileHeightScale,
-		maxGridError = 0,
-		heightSamples = table.concat(heights),
-		trianglePresenceMask = table.concat(mask),
-	}
+    local gradient = math.tan(math.rad(slopeDegrees))
+    local tileHeightScale = scale or heightScale
+    local heights = {}
+    for gridZ = 0, 256 do
+        for gridX = gridZ % 2, 256, 2 do
+            local height = heightAt and heightAt(gridX, gridZ) or gradient * math.min(gridX, 2) * gridStep
+            local encoded = math.floor(height / tileHeightScale + 0.5)
+            if missingSample and gridX == 0 and gridZ == 0 then
+                encoded = 65535
+            end
+            heights[#heights + 1] = string.char(encoded % 256, math.floor(encoded / 256))
+        end
+    end
+    local mask = {}
+    for index = 1, 8192 do
+        mask[index] = 0
+    end
+    for _, triangleID in ipairs(triangleIDs) do
+        local index = math.floor(triangleID / 8) + 1
+        mask[index] = mask[index] + 2 ^ (triangleID % 8)
+    end
+    for index = 1, #mask do
+        mask[index] = string.char(mask[index])
+    end
+    return {
+        schemaVersion = 1,
+        sourceProduct = "test",
+        sourceBuild = "test",
+        mapID = mapID,
+        tileY = 31,
+        tileX = 31,
+        gridSide = 257,
+        triangleSlots = 65536,
+        triangleCount = #triangleIDs,
+        originX = 0,
+        originZ = 0,
+        gridStep = gridStep,
+        heightMinimum = 0,
+        heightScale = tileHeightScale,
+        maxGridError = 0,
+        heightSamples = table.concat(heights),
+        trianglePresenceMask = table.concat(mask),
+    }
 end
 
 local function point(mapID, gridX, gridZ)
-	return { mapID = mapID, worldX = gridZ * gridStep, worldY = gridX * gridStep }
+    return { mapID = mapID, worldX = gridZ * gridStep, worldY = gridX * gridStep }
 end
 
 local function expectPath(origin, destination, expected)
-	local path, errorCode, message = library.FindPath(origin, destination)
-	assert((path ~= nil) == expected, tostring(errorCode) .. ": " .. tostring(message))
-	if not expected then
-		assert(errorCode == "NO_PATH")
-	end
+    local path, errorCode, message = library.FindPath(origin, destination)
+    assert((path ~= nil) == expected, tostring(errorCode) .. ": " .. tostring(message))
+    if not expected then
+        assert(errorCode == "NO_PATH")
+    end
 end
 
 local allTriangles = { 0, 16384, 32768, 49152 }
@@ -80,7 +80,7 @@ expectPath(right, left, true)
 local downhill = assert(library.FindPath(point(1, 1.6, 1), point(1, 0.4, 1)))
 local downhillWaypoints = assert(library.GetPathWaypoints(downhill))
 for index = 2, #downhillWaypoints do
-	assert(downhillWaypoints[index].worldY <= downhillWaypoints[index - 1].worldY)
+    assert(downhillWaypoints[index].worldY <= downhillWaypoints[index - 1].worldY)
 end
 expectPath(point(1, 1.4, 0.9), point(1, 1.6, 0.9), false)
 expectPath(point(1, 1.6, 0.9), point(1, 1.4, 0.9), true)
@@ -106,10 +106,10 @@ local path, code, message = library.FindPath(point(4, 0.3, 0.9), point(4, 0.4, 1
 assert(path == nil and code == "NO_PATH" and message:find("missing height", 1, true))
 
 local function peak(gridX, gridZ)
-	if gridX == 1 and gridZ == 1 then
-		return 4
-	end
-	return 0
+    if gridX == 1 and gridZ == 1 then
+        return 4
+    end
+    return 0
 end
 assert(library.RegisterTile(makeTile(6, 0, { 0, 16384 }, false, peak)))
 expectPath(point(6, 1, 5 / 3), point(6, 5 / 3, 1), false)
@@ -148,35 +148,35 @@ assert(not library.RegisterTile(partialWithoutMask))
 
 local routeTriangles = {}
 for cellZ = 0, 2 do
-	for cellX = 0, 3 do
-		for triangleType = 0, 3 do
-			routeTriangles[#routeTriangles + 1] = triangleType * 16384 + cellZ * 128 + cellX
-		end
-	end
+    for cellX = 0, 3 do
+        for triangleType = 0, 3 do
+            routeTriangles[#routeTriangles + 1] = triangleType * 16384 + cellZ * 128 + cellX
+        end
+    end
 end
 local function hillHeight(gridX, gridZ, height)
-	return height * math.max(0, 1 - math.max(math.abs(gridX - 3), math.abs(gridZ - 1)))
+    return height * math.max(0, 1 - math.max(math.abs(gridX - 3), math.abs(gridZ - 1)))
 end
 local function makeHill(mapID, height)
-	return makeTile(mapID, 0, routeTriangles, false, function(gridX, gridZ)
-		return hillHeight(gridX, gridZ, height)
-	end)
+    return makeTile(mapID, 0, routeTriangles, false, function(gridX, gridZ)
+        return hillHeight(gridX, gridZ, height)
+    end)
 end
 assert(library.RegisterTile(makeHill(13, 0.3)))
 assert(library.RegisterTile(makeHill(14, 2.4)))
 local routeOrigin = point(13, 0.5, 1.8)
 local routeDestination = point(13, 5.5, 1.8)
 local function routeMetrics(path, height)
-	local waypoints = assert(library.GetPathWaypoints(path))
-	local ascent, distance = 0, 0
-	for index = 2, #waypoints do
-		local a, b = waypoints[index - 1], waypoints[index]
-		local heightA = hillHeight(a.worldY / gridStep, a.worldX / gridStep, height)
-		local heightB = hillHeight(b.worldY / gridStep, b.worldX / gridStep, height)
-		ascent = ascent + math.max(0, heightB - heightA)
-		distance = distance + math.sqrt((b.worldX - a.worldX) ^ 2 + (b.worldY - a.worldY) ^ 2)
-	end
-	return ascent, distance
+    local waypoints = assert(library.GetPathWaypoints(path))
+    local ascent, distance = 0, 0
+    for index = 2, #waypoints do
+        local a, b = waypoints[index - 1], waypoints[index]
+        local heightA = hillHeight(a.worldY / gridStep, a.worldX / gridStep, height)
+        local heightB = hillHeight(b.worldY / gridStep, b.worldX / gridStep, height)
+        ascent = ascent + math.max(0, heightB - heightA)
+        distance = distance + math.sqrt((b.worldX - a.worldX) ^ 2 + (b.worldY - a.worldY) ^ 2)
+    end
+    return ascent, distance
 end
 
 local defaultPath = assert(library.FindPath(routeOrigin, routeDestination))
@@ -204,18 +204,18 @@ local reversePlanarAscent, reversePlanarDistance = routeMetrics(reversePlanar, 2
 assert(reverseDistance + reverseAscent <= reversePlanarDistance + reversePlanarAscent)
 
 for _, fixture in ipairs({
-	{ mapID = 15, height = 2.2, expectClimb = true },
-	{ mapID = 16, height = 2.23, expectClimb = false },
+    { mapID = 15, height = 2.2, expectClimb = true },
+    { mapID = 16, height = 2.23, expectClimb = false },
 }) do
-	assert(library.RegisterTile(makeHill(fixture.mapID, fixture.height)))
-	local origin, destination = point(fixture.mapID, 0.5, 1.8), point(fixture.mapID, 5.5, 1.8)
-	local weighted = assert(library.FindPath(origin, destination, library.PathCost.LEAST_ASCENT))
-	local ascent, distance = routeMetrics(weighted, fixture.height)
-	local shortcutAscent, shortcutDistance = routeMetrics(highPlanar, fixture.height)
-	local detourAscent, detourDistance = routeMetrics(highLow, fixture.height)
-	assert((ascent > 0.1) == fixture.expectClimb)
-	assert(distance + ascent <= shortcutDistance + shortcutAscent + 0.000001)
-	assert(distance + ascent <= detourDistance + detourAscent + 0.000001)
+    assert(library.RegisterTile(makeHill(fixture.mapID, fixture.height)))
+    local origin, destination = point(fixture.mapID, 0.5, 1.8), point(fixture.mapID, 5.5, 1.8)
+    local weighted = assert(library.FindPath(origin, destination, library.PathCost.LEAST_ASCENT))
+    local ascent, distance = routeMetrics(weighted, fixture.height)
+    local shortcutAscent, shortcutDistance = routeMetrics(highPlanar, fixture.height)
+    local detourAscent, detourDistance = routeMetrics(highLow, fixture.height)
+    assert((ascent > 0.1) == fixture.expectClimb)
+    assert(distance + ascent <= shortcutDistance + shortcutAscent + 0.000001)
+    assert(distance + ascent <= detourDistance + detourAscent + 0.000001)
 end
 
 local invalidPath, invalidCode = library.FindPath(routeOrigin, routeDestination, "unknown")

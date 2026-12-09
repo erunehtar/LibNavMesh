@@ -1,8 +1,8 @@
 local library = {}
 LibStub = {
-	NewLibrary = function()
-		return library
-	end,
+    NewLibrary = function()
+        return library
+    end,
 }
 C_Map = { GetBestMapForUnit = function() return nil end }
 SlashCmdList = {}
@@ -11,7 +11,7 @@ debugprofilestop = function() return 0 end
 local messages = {}
 local originalPrint = print
 print = function(message)
-	messages[#messages + 1] = message
+    messages[#messages + 1] = message
 end
 
 local file = assert(io.open("LibNavMesh.lua", "r"))
@@ -25,21 +25,21 @@ assert((loadstring or load)(source, "@LibNavMesh.lua"))("LibNavMesh")
 local calls = {}
 local hidden = 0
 library.FindPath = function(origin, destination, cost)
-	calls[#calls + 1] = { origin = origin, destination = destination, cost = cost }
-	return {}
+    calls[#calls + 1] = { origin = origin, destination = destination, cost = cost }
+    return {}
 end
 library.GetPathWaypoints = function()
-	return {
-		{ mapID = 0, worldX = -9117.619, worldY = -443.988 },
-		{ mapID = 0, worldX = -9249.615, worldY = -505.066 },
-	}
+    return {
+        { mapID = 0, worldX = -9117.619, worldY = -443.988 },
+        { mapID = 0, worldX = -9249.615, worldY = -505.066 },
+    }
 end
 library.ShowPath = function()
-	return {}
+    return {}
 end
 library.HidePath = function()
-	hidden = hidden + 1
-	return true
+    hidden = hidden + 1
+    return true
 end
 
 local command = assert(SlashCmdList.LIBNAVMESH)
@@ -63,9 +63,9 @@ assert(messages[#messages] == "Usage: /libnavmesh route [planar | ascent]")
 
 local reportedCost = false
 for _, message in ipairs(messages) do
-	if message:find("cost=LEAST_ASCENT", 1, true) then
-		reportedCost = true
-	end
+    if message:find("cost=LEAST_ASCENT", 1, true) then
+        reportedCost = true
+    end
 end
 assert(reportedCost)
 print = originalPrint

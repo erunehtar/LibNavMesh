@@ -34,7 +34,7 @@ assert(type(addonName) == "string" and addonName ~= "", MAJOR .. " requires the 
 --- @field RegisterTile fun(tile: LibNavMesh.CompiledHeightfieldTile): boolean?, LibNavMesh.RegisterTileErrorCode?, string? Register compiled tile data for navigation.
 local LibNavMesh = LibStub:NewLibrary(MAJOR, MINOR)
 if not LibNavMesh then
-	return -- no upgrade needed
+    return -- no upgrade needed
 end
 
 -- Lua local aliases
@@ -81,10 +81,10 @@ local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png"
 local PATH_WIDTH = 3
 local PATH_QUAD_SCALE = 16 / 12
 local FIND_PATH_PATTERNS = {
-	{ { 1, 1 }, { 2, 0 }, { 2, 2 } },
-	{ { 0, 2 }, { 1, 1 }, { 2, 2 } },
-	{ { 0, 0 }, { 0, 2 }, { 1, 1 } },
-	{ { 0, 0 }, { 1, 1 }, { 2, 0 } },
+    { { 1, 1 }, { 2, 0 }, { 2, 2 } },
+    { { 0, 2 }, { 1, 1 }, { 2, 2 } },
+    { { 0, 0 }, { 0, 2 }, { 1, 1 } },
+    { { 0, 0 }, { 1, 1 }, { 2, 0 } },
 }
 
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
@@ -123,7 +123,7 @@ local compiledTiles = {}
 --- @param value any Number value to check.
 --- @return boolean isFinite True when the value is finite.
 local function IsFiniteNumber(value)
-	return type(value) == "number" and value == value and value ~= huge and value ~= -huge
+    return type(value) == "number" and value == value and value ~= huge and value ~= -huge
 end
 
 --- Get the zero-based checkerboard height-sample index for a grid vertex.
@@ -131,15 +131,15 @@ end
 --- @param gridZ integer Exported Z grid coordinate.
 --- @return integer? sampleIndex Zero-based sample index, or nil if the vertex is invalid.
 local function GetHeightSampleIndex(gridX, gridZ)
-	if gridX < 0 or gridX >= TILE_GRID_SIDE or gridZ < 0 or gridZ >= TILE_GRID_SIDE or (gridX + gridZ) % 2 ~= 0 then
-		return nil
-	end
+    if gridX < 0 or gridX >= TILE_GRID_SIDE or gridZ < 0 or gridZ >= TILE_GRID_SIDE or (gridX + gridZ) % 2 ~= 0 then
+        return nil
+    end
 
-	-- Each pair of checkerboard rows contains 129 even-row samples and 128 odd-row samples.
-	if gridZ % 2 == 0 then
-		return floor(gridZ / 2) * 257 + floor(gridX / 2)
-	end
-	return floor(gridZ / 2) * 257 + 129 + floor((gridX - 1) / 2)
+    -- Each pair of checkerboard rows contains 129 even-row samples and 128 odd-row samples.
+    if gridZ % 2 == 0 then
+        return floor(gridZ / 2) * 257 + floor(gridX / 2)
+    end
+    return floor(gridZ / 2) * 257 + 129 + floor((gridX - 1) / 2)
 end
 
 --- Decode one height sample at an integer grid vertex.
@@ -148,22 +148,22 @@ end
 --- @param gridZ integer Exported Z grid coordinate.
 --- @return number? height Decoded exported height, or nil if the sample is absent.
 local function GetHeightSample(tile, gridX, gridZ)
-	local sampleIndex = GetHeightSampleIndex(gridX, gridZ)
-	if sampleIndex == nil then
-		return nil
-	end
+    local sampleIndex = GetHeightSampleIndex(gridX, gridZ)
+    if sampleIndex == nil then
+        return nil
+    end
 
-	local byteIndex = sampleIndex * 2 + 1
-	local lowByte, highByte = byte(tile.heightSamples, byteIndex, byteIndex + 1)
-	if lowByte == nil or highByte == nil then
-		return nil
-	end
+    local byteIndex = sampleIndex * 2 + 1
+    local lowByte, highByte = byte(tile.heightSamples, byteIndex, byteIndex + 1)
+    if lowByte == nil or highByte == nil then
+        return nil
+    end
 
-	local encodedHeight = lowByte + highByte * 256
-	if encodedHeight == 65535 then
-		return nil
-	end
-	return tile.heightMinimum + encodedHeight * tile.heightScale
+    local encodedHeight = lowByte + highByte * 256
+    if encodedHeight == 65535 then
+        return nil
+    end
+    return tile.heightMinimum + encodedHeight * tile.heightScale
 end
 
 --- Return barycentric weights when a point is inside a triangle.
@@ -176,19 +176,19 @@ end
 --- @return number? weightB Second barycentric weight.
 --- @return number? weightC Third barycentric weight.
 local function GetTriangleWeights(x, z, a, b, c)
-	local denominator = (b[2] - c[2]) * (a[1] - c[1]) + (c[1] - b[1]) * (a[2] - c[2])
-	if abs(denominator) < 0.000000000001 then
-		return nil
-	end
+    local denominator = (b[2] - c[2]) * (a[1] - c[1]) + (c[1] - b[1]) * (a[2] - c[2])
+    if abs(denominator) < 0.000000000001 then
+        return nil
+    end
 
-	local weightA = ((b[2] - c[2]) * (x - c[1]) + (c[1] - b[1]) * (z - c[2])) / denominator
-	local weightB = ((c[2] - a[2]) * (x - c[1]) + (a[1] - c[1]) * (z - c[2])) / denominator
-	local weightC = 1 - weightA - weightB
-	local epsilon = 0.0000001 -- Include edge points despite floating-point rounding.
-	if weightA < -epsilon or weightB < -epsilon or weightC < -epsilon then
-		return nil
-	end
-	return weightA, weightB, weightC
+    local weightA = ((b[2] - c[2]) * (x - c[1]) + (c[1] - b[1]) * (z - c[2])) / denominator
+    local weightB = ((c[2] - a[2]) * (x - c[1]) + (a[1] - c[1]) * (z - c[2])) / denominator
+    local weightC = 1 - weightA - weightB
+    local epsilon = 0.0000001 -- Include edge points despite floating-point rounding.
+    if weightA < -epsilon or weightB < -epsilon or weightC < -epsilon then
+        return nil
+    end
+    return weightA, weightB, weightC
 end
 
 --- Register one generated terrain tile, accepting identical repeated registrations.
@@ -197,80 +197,80 @@ end
 --- @return LibNavMesh.RegisterTileErrorCode? errorCode Stable failure code, or nil on success.
 --- @return string? message Diagnostic for a failure, or nil on success.
 function LibNavMesh.RegisterTile(tile)
-	local invalidTile = type(tile) ~= "table"
-		or tile.schemaVersion ~= 1
-		or type(tile.sourceProduct) ~= "string"
-		or type(tile.sourceBuild) ~= "string"
-		or not IsFiniteNumber(tile.mapID)
-		or tile.mapID < 0
-		or tile.mapID ~= floor(tile.mapID)
-		or not IsFiniteNumber(tile.tileY)
-		or tile.tileY < 0
-		or tile.tileY >= 64
-		or tile.tileY ~= floor(tile.tileY)
-		or not IsFiniteNumber(tile.tileX)
-		or tile.tileX < 0
-		or tile.tileX >= 64
-		or tile.tileX ~= floor(tile.tileX)
-		or tile.gridSide ~= TILE_GRID_SIDE
-		or tile.triangleSlots ~= TILE_TRIANGLE_SLOTS
-		or not IsFiniteNumber(tile.triangleCount)
-		or tile.triangleCount < 1
-		or tile.triangleCount > TILE_TRIANGLE_SLOTS
-		or tile.triangleCount ~= floor(tile.triangleCount)
-		or not IsFiniteNumber(tile.originX)
-		or not IsFiniteNumber(tile.originZ)
-		or not IsFiniteNumber(tile.gridStep)
-		or abs(tile.gridStep - TILE_GRID_STEP) > 0.000001
-		or not IsFiniteNumber(tile.heightMinimum)
-		or not IsFiniteNumber(tile.heightScale)
-		or tile.heightScale < 0
-		or not IsFiniteNumber(tile.maxGridError)
-		or tile.maxGridError > 0.01
-		or type(tile.heightSamples) ~= "string"
-		or #tile.heightSamples ~= TILE_HEIGHT_BYTE_COUNT
-		or (tile.triangleCount == TILE_TRIANGLE_SLOTS
-			and tile.trianglePresenceMask ~= nil
-			and tile.trianglePresenceMask ~= FULL_TILE_PRESENCE_MASK)
-		or (tile.triangleCount < TILE_TRIANGLE_SLOTS
-			and (type(tile.trianglePresenceMask) ~= "string"
-				or #tile.trianglePresenceMask ~= TILE_PRESENCE_BYTE_COUNT))
-	if invalidTile then
-		return nil, "INVALID_ARGUMENT", "tile metadata or packed data does not match schema version 1"
-	end
+    local invalidTile = type(tile) ~= "table"
+        or tile.schemaVersion ~= 1
+        or type(tile.sourceProduct) ~= "string"
+        or type(tile.sourceBuild) ~= "string"
+        or not IsFiniteNumber(tile.mapID)
+        or tile.mapID < 0
+        or tile.mapID ~= floor(tile.mapID)
+        or not IsFiniteNumber(tile.tileY)
+        or tile.tileY < 0
+        or tile.tileY >= 64
+        or tile.tileY ~= floor(tile.tileY)
+        or not IsFiniteNumber(tile.tileX)
+        or tile.tileX < 0
+        or tile.tileX >= 64
+        or tile.tileX ~= floor(tile.tileX)
+        or tile.gridSide ~= TILE_GRID_SIDE
+        or tile.triangleSlots ~= TILE_TRIANGLE_SLOTS
+        or not IsFiniteNumber(tile.triangleCount)
+        or tile.triangleCount < 1
+        or tile.triangleCount > TILE_TRIANGLE_SLOTS
+        or tile.triangleCount ~= floor(tile.triangleCount)
+        or not IsFiniteNumber(tile.originX)
+        or not IsFiniteNumber(tile.originZ)
+        or not IsFiniteNumber(tile.gridStep)
+        or abs(tile.gridStep - TILE_GRID_STEP) > 0.000001
+        or not IsFiniteNumber(tile.heightMinimum)
+        or not IsFiniteNumber(tile.heightScale)
+        or tile.heightScale < 0
+        or not IsFiniteNumber(tile.maxGridError)
+        or tile.maxGridError > 0.01
+        or type(tile.heightSamples) ~= "string"
+        or #tile.heightSamples ~= TILE_HEIGHT_BYTE_COUNT
+        or (tile.triangleCount == TILE_TRIANGLE_SLOTS
+            and tile.trianglePresenceMask ~= nil
+            and tile.trianglePresenceMask ~= FULL_TILE_PRESENCE_MASK)
+        or (tile.triangleCount < TILE_TRIANGLE_SLOTS
+            and (type(tile.trianglePresenceMask) ~= "string"
+                or #tile.trianglePresenceMask ~= TILE_PRESENCE_BYTE_COUNT))
+    if invalidTile then
+        return nil, "INVALID_ARGUMENT", "tile metadata or packed data does not match schema version 1"
+    end
 
-	local mapTiles = compiledTiles[tile.mapID]
-	if not mapTiles then
-		mapTiles = {}
-		compiledTiles[tile.mapID] = mapTiles
-	end
+    local mapTiles = compiledTiles[tile.mapID]
+    if not mapTiles then
+        mapTiles = {}
+        compiledTiles[tile.mapID] = mapTiles
+    end
 
-	local tileKey = tile.tileY .. "_" .. tile.tileX
-	local existing = mapTiles[tileKey]
-	if existing then
-		local identical = existing.schemaVersion == tile.schemaVersion
-			and existing.sourceProduct == tile.sourceProduct
-			and existing.sourceBuild == tile.sourceBuild
-			and existing.gridSide == tile.gridSide
-			and existing.triangleSlots == tile.triangleSlots
-			and existing.triangleCount == tile.triangleCount
-			and existing.originX == tile.originX
-			and existing.originZ == tile.originZ
-			and existing.gridStep == tile.gridStep
-			and existing.heightMinimum == tile.heightMinimum
-			and existing.heightScale == tile.heightScale
-			and existing.maxGridError == tile.maxGridError
-			and existing.heightSamples == tile.heightSamples
-			and (existing.trianglePresenceMask == tile.trianglePresenceMask
-				or tile.triangleCount == TILE_TRIANGLE_SLOTS)
-		if identical then
-			return true
-		end
-		return nil, "DUPLICATE_TILE", "tile is already registered for this map ID"
-	end
+    local tileKey = tile.tileY .. "_" .. tile.tileX
+    local existing = mapTiles[tileKey]
+    if existing then
+        local identical = existing.schemaVersion == tile.schemaVersion
+            and existing.sourceProduct == tile.sourceProduct
+            and existing.sourceBuild == tile.sourceBuild
+            and existing.gridSide == tile.gridSide
+            and existing.triangleSlots == tile.triangleSlots
+            and existing.triangleCount == tile.triangleCount
+            and existing.originX == tile.originX
+            and existing.originZ == tile.originZ
+            and existing.gridStep == tile.gridStep
+            and existing.heightMinimum == tile.heightMinimum
+            and existing.heightScale == tile.heightScale
+            and existing.maxGridError == tile.maxGridError
+            and existing.heightSamples == tile.heightSamples
+            and (existing.trianglePresenceMask == tile.trianglePresenceMask
+                or tile.triangleCount == TILE_TRIANGLE_SLOTS)
+        if identical then
+            return true
+        end
+        return nil, "DUPLICATE_TILE", "tile is already registered for this map ID"
+    end
 
-	mapTiles[tileKey] = tile
-	return true
+    mapTiles[tileKey] = tile
+    return true
 end
 
 --- A planar world position in the exported map coordinate frame.
@@ -292,9 +292,9 @@ local pathWaypoints = setmetatable({}, { __mode = "k" }) --- @type table<LibNavM
 --- @param waypoints LibNavMesh.Waypoints Ordered route points.
 --- @return LibNavMesh.PathHandle handle Opaque route handle.
 local function CreatePathHandle(waypoints)
-	local handle = {} --- @type LibNavMesh.PathHandle
-	pathWaypoints[handle] = waypoints
-	return handle
+    local handle = {} --- @type LibNavMesh.PathHandle
+    pathWaypoints[handle] = waypoints
+    return handle
 end
 
 --- Return the actual mutable waypoint list for a calculated path.
@@ -303,11 +303,11 @@ end
 --- @return "INVALID_ARGUMENT"? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 function LibNavMesh.GetPathWaypoints(path)
-	local waypoints = pathWaypoints[path]
-	if not waypoints then
-		return nil, "INVALID_ARGUMENT", "path handle is unknown"
-	end
-	return waypoints
+    local waypoints = pathWaypoints[path]
+    if not waypoints then
+        return nil, "INVALID_ARGUMENT", "path handle is unknown"
+    end
+    return waypoints
 end
 
 --- Stable error codes returned by destination-setting calls.
@@ -377,11 +377,11 @@ local pathOverlayProvider     --- @type LibNavMesh.PathOverlayProviderMixin?
 --- @param worldPosition any World-position-like value to validate.
 --- @return boolean isValid True when the value has a valid map ID and finite coordinates.
 local function IsValidWorldPosition(worldPosition)
-	return type(worldPosition) == "table"
-		and IsFiniteNumber(worldPosition.mapID)
-		and worldPosition.mapID == floor(worldPosition.mapID)
-		and IsFiniteNumber(worldPosition.worldX)
-		and IsFiniteNumber(worldPosition.worldY)
+    return type(worldPosition) == "table"
+        and IsFiniteNumber(worldPosition.mapID)
+        and worldPosition.mapID == floor(worldPosition.mapID)
+        and IsFiniteNumber(worldPosition.worldX)
+        and IsFiniteNumber(worldPosition.worldY)
 end
 
 --- Validate and copy the current waypoints for display.
@@ -390,33 +390,33 @@ end
 --- @return "INVALID_ARGUMENT"? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 local function SnapshotPathForDisplay(path)
-	local waypoints = pathWaypoints[path]
-	if not waypoints then
-		return nil, "INVALID_ARGUMENT", "path handle is unknown"
-	end
+    local waypoints = pathWaypoints[path]
+    if not waypoints then
+        return nil, "INVALID_ARGUMENT", "path handle is unknown"
+    end
 
-	-- Count keys explicitly so holes and non-array entries cannot be hidden by Lua's length operator.
-	local count = 0
-	for index in pairs(waypoints) do
-		if type(index) ~= "number" or index < 1 or index ~= floor(index) then
-			return nil, "INVALID_ARGUMENT", "path must be a contiguous array of world positions"
-		end
-		count = count + 1
-	end
+    -- Count keys explicitly so holes and non-array entries cannot be hidden by Lua's length operator.
+    local count = 0
+    for index in pairs(waypoints) do
+        if type(index) ~= "number" or index < 1 or index ~= floor(index) then
+            return nil, "INVALID_ARGUMENT", "path must be a contiguous array of world positions"
+        end
+        count = count + 1
+    end
 
-	if count < 2 then
-		return nil, "INVALID_ARGUMENT", "path must contain at least two world positions"
-	end
+    if count < 2 then
+        return nil, "INVALID_ARGUMENT", "path must contain at least two world positions"
+    end
 
-	local snapshot = {}
-	for index = 1, count do
-		local point = waypoints[index]
-		if not IsValidWorldPosition(point) or (index > 1 and point.mapID ~= snapshot[1].mapID) then
-			return nil, "INVALID_ARGUMENT", "path must contain valid positions on the same map"
-		end
-		snapshot[index] = { mapID = point.mapID, worldX = point.worldX, worldY = point.worldY }
-	end
-	return snapshot
+    local snapshot = {}
+    for index = 1, count do
+        local point = waypoints[index]
+        if not IsValidWorldPosition(point) or (index > 1 and point.mapID ~= snapshot[1].mapID) then
+            return nil, "INVALID_ARGUMENT", "path must contain valid positions on the same map"
+        end
+        snapshot[index] = { mapID = point.mapID, worldX = point.worldX, worldY = point.worldY }
+    end
+    return snapshot
 end
 
 local SimplifyPathForOverlay --- @type fun(path: LibNavMesh.Waypoints): LibNavMesh.Waypoints
@@ -424,31 +424,31 @@ local SimplifyPathForOverlay --- @type fun(path: LibNavMesh.Waypoints): LibNavMe
 --- Read the player's current map ID and planar world coordinates.
 --- @return LibNavMesh.WorldPosition? worldPosition Current player world position, or nil when unavailable.
 local function GetPlayerWorldPosition()
-	local uiMapID = GetBestMapForUnit("player")
-	if not uiMapID then
-		return nil
-	end
+    local uiMapID = GetBestMapForUnit("player")
+    if not uiMapID then
+        return nil
+    end
 
-	local uiMapPosition = GetPlayerMapPosition(uiMapID, "player")
-	if not uiMapPosition then
-		return nil
-	end
+    local uiMapPosition = GetPlayerMapPosition(uiMapID, "player")
+    if not uiMapPosition then
+        return nil
+    end
 
-	local mapID, worldPosition = GetWorldPosFromMapPos(uiMapID, uiMapPosition)
-	if not mapID or not worldPosition then
-		return nil
-	end
+    local mapID, worldPosition = GetWorldPosFromMapPos(uiMapID, uiMapPosition)
+    if not mapID or not worldPosition then
+        return nil
+    end
 
-	local playerWorldPosition = {
-		mapID = mapID,
-		worldX = worldPosition.x,
-		worldY = worldPosition.y,
-	}
-	if not IsValidWorldPosition(playerWorldPosition) then
-		return nil
-	end
+    local playerWorldPosition = {
+        mapID = mapID,
+        worldX = worldPosition.x,
+        worldY = worldPosition.y,
+    }
+    if not IsValidWorldPosition(playerWorldPosition) then
+        return nil
+    end
 
-	return playerWorldPosition
+    return playerWorldPosition
 end
 
 --- Convert a world position to normalized coordinates on a displayed UI map.
@@ -456,23 +456,23 @@ end
 --- @param uiMapID integer UI map ID whose normalized coordinates are needed.
 --- @return Vector2DMixin? uiMapPosition Normalized UI-map-local coordinates, or nil when the map does not match.
 local function GetUIMapPosition(worldPosition, uiMapID)
-	local mapID, uiMapPosition = GetMapPosFromWorldPos(worldPosition.mapID, CreateVector2D(worldPosition.worldX, worldPosition.worldY), uiMapID)
-	if mapID ~= uiMapID then
-		return nil
-	end
-	return uiMapPosition
+    local mapID, uiMapPosition = GetMapPosFromWorldPos(worldPosition.mapID, CreateVector2D(worldPosition.worldX, worldPosition.worldY), uiMapID)
+    if mapID ~= uiMapID then
+        return nil
+    end
+    return uiMapPosition
 end
 
 --- Get OpenMap's API and art level when its stitched map is active.
 --- @return LibNavMesh.OpenMapAPI? openMap Active OpenMap API, if any.
 --- @return number? artTop Highest stitched-map art frame level, if available.
 local function GetOpenMapContext()
-	local openMap = _G["OpenMapAPI"] --- @type LibNavMesh.OpenMapAPI?
-	if type(openMap) ~= "table" or type(openMap.IsStitched) ~= "function" or not openMap.IsStitched() then
-		return nil, nil
-	end
-	local artTop = type(openMap.ArtTopLevel) == "function" and openMap.ArtTopLevel() or nil
-	return openMap, artTop
+    local openMap = _G["OpenMapAPI"] --- @type LibNavMesh.OpenMapAPI?
+    if type(openMap) ~= "table" or type(openMap.IsStitched) ~= "function" or not openMap.IsStitched() then
+        return nil, nil
+    end
+    local artTop = type(openMap.ArtTopLevel) == "function" and openMap.ArtTopLevel() or nil
+    return openMap, artTop
 end
 
 --- Choose the map highlight layer or a level above active OpenMap art.
@@ -480,24 +480,24 @@ end
 --- @param artTop number? Highest frame level used by OpenMap's stitched art.
 --- @return number? frameLevel Frame level for the overlay, or nil when unavailable.
 local function GetOverlayFrameLevel(map, artTop)
-	if type(map.GetPinFrameLevelsManager) ~= "function" then
-		return nil
-	end
+    if type(map.GetPinFrameLevelsManager) ~= "function" then
+        return nil
+    end
 
-	local manager = map:GetPinFrameLevelsManager()
-	if not manager or type(manager.GetValidFrameLevel) ~= "function" then
-		return nil
-	end
+    local manager = map:GetPinFrameLevelsManager()
+    if not manager or type(manager.GetValidFrameLevel) ~= "function" then
+        return nil
+    end
 
-	local highlightLevel = manager:GetValidFrameLevel("PIN_FRAME_LEVEL_MAP_HIGHLIGHT")
-	if not IsFiniteNumber(highlightLevel) or highlightLevel < 0 or highlightLevel > 10000 then
-		return nil
-	end
+    local highlightLevel = manager:GetValidFrameLevel("PIN_FRAME_LEVEL_MAP_HIGHLIGHT")
+    if not IsFiniteNumber(highlightLevel) or highlightLevel < 0 or highlightLevel > 10000 then
+        return nil
+    end
 
-	if artTop ~= nil and (not IsFiniteNumber(artTop) or artTop >= 10000) then
-		return nil
-	end
-	return max(highlightLevel, artTop and artTop + 1 or highlightLevel)
+    if artTop ~= nil and (not IsFiniteNumber(artTop) or artTop >= 10000) then
+        return nil
+    end
+    return max(highlightLevel, artTop and artTop + 1 or highlightLevel)
 end
 
 --- Convert a world position to normalized coordinates on the active map canvas.
@@ -506,14 +506,14 @@ end
 --- @param openMap LibNavMesh.OpenMapAPI? Active OpenMap API, if the map is stitched.
 --- @return Vector2DMixin? position Canvas-local position, or nil when it cannot be mapped.
 local function GetOverlayPosition(worldPosition, uiMapID, openMap)
-	if openMap then
-		local x, y = openMap.CanvasFromWorldPos(worldPosition.mapID, worldPosition.worldX, worldPosition.worldY)
-		if type(x) ~= "number" or type(y) ~= "number" or not IsFiniteNumber(x) or not IsFiniteNumber(y) then
-			return nil
-		end
-		return CreateVector2D(x, y)
-	end
-	return GetUIMapPosition(worldPosition, uiMapID)
+    if openMap then
+        local x, y = openMap.CanvasFromWorldPos(worldPosition.mapID, worldPosition.worldX, worldPosition.worldY)
+        if type(x) ~= "number" or type(y) ~= "number" or not IsFiniteNumber(x) or not IsFiniteNumber(y) then
+            return nil
+        end
+        return CreateVector2D(x, y)
+    end
+    return GetUIMapPosition(worldPosition, uiMapID)
 end
 
 --- Manage the path overlay attached to the World Map canvas.
@@ -530,60 +530,60 @@ local PathOverlayProviderMixin = {}
 --- @param tolerance number Maximum distance from a removed point to the retained segment.
 --- @return LibNavMesh.CanvasPoint[] simplified Display-only path points.
 local function SimplifyCanvasPath(points, tolerance)
-	if #points < 3 then
-		return points
-	end
+    if #points < 3 then
+        return points
+    end
 
-	-- Iteratively split spans at points outside the screen-space tolerance.
-	local keep = { [1] = true, [#points] = true }
-	local pending = { { 1, #points } }
-	local toleranceSquared = tolerance * tolerance
-	while #pending > 0 do
-		local range = table.remove(pending)
-		local start, finish = points[range[1]], points[range[2]]
-		local dx, dy = finish.x - start.x, finish.y - start.y
-		local lengthSquared = dx * dx + dy * dy
-		local farthest, farthestSquared = nil, toleranceSquared
-		for index = range[1] + 1, range[2] - 1 do
-			local px, py = points[index].x - start.x, points[index].y - start.y
-			local projection = lengthSquared > 0 and (px * dx + py * dy) / lengthSquared or 0
-			projection = max(0, min(1, projection))
+    -- Iteratively split spans at points outside the screen-space tolerance.
+    local keep = { [1] = true, [#points] = true }
+    local pending = { { 1, #points } }
+    local toleranceSquared = tolerance * tolerance
+    while #pending > 0 do
+        local range = table.remove(pending)
+        local start, finish = points[range[1]], points[range[2]]
+        local dx, dy = finish.x - start.x, finish.y - start.y
+        local lengthSquared = dx * dx + dy * dy
+        local farthest, farthestSquared = nil, toleranceSquared
+        for index = range[1] + 1, range[2] - 1 do
+            local px, py = points[index].x - start.x, points[index].y - start.y
+            local projection = lengthSquared > 0 and (px * dx + py * dy) / lengthSquared or 0
+            projection = max(0, min(1, projection))
 
-			local distanceX, distanceY = px - projection * dx, py - projection * dy
-			local distanceSquared = distanceX * distanceX + distanceY * distanceY
-			if distanceSquared > farthestSquared then
-				farthest, farthestSquared = index, distanceSquared
-			end
-		end
+            local distanceX, distanceY = px - projection * dx, py - projection * dy
+            local distanceSquared = distanceX * distanceX + distanceY * distanceY
+            if distanceSquared > farthestSquared then
+                farthest, farthestSquared = index, distanceSquared
+            end
+        end
 
-		if farthest then
-			keep[farthest] = true
-			pending[#pending + 1] = { range[1], farthest }
-			pending[#pending + 1] = { farthest, range[2] }
-		end
-	end
+        if farthest then
+            keep[farthest] = true
+            pending[#pending + 1] = { range[1], farthest }
+            pending[#pending + 1] = { farthest, range[2] }
+        end
+    end
 
-	local simplified = {}
-	for index, point in ipairs(points) do
-		if keep[index] then
-			simplified[#simplified + 1] = point
-		end
-	end
-	return simplified
+    local simplified = {}
+    for index, point in ipairs(points) do
+        if keep[index] then
+            simplified[#simplified + 1] = point
+        end
+    end
+    return simplified
 end
 
 --- Remove adjacent coincident points before calculating segment directions.
 --- @param points LibNavMesh.CanvasPoint[] Canvas-local path points.
 --- @return LibNavMesh.CanvasPoint[] distinct Points with nonzero-length segments.
 local function DistinctCanvasPoints(points)
-	local distinct = {}
-	for _, point in ipairs(points) do
-		local previous = distinct[#distinct]
-		if not previous or point.x ~= previous.x or point.y ~= previous.y then
-			distinct[#distinct + 1] = point
-		end
-	end
-	return distinct
+    local distinct = {}
+    for _, point in ipairs(points) do
+        local previous = distinct[#distinct]
+        if not previous or point.x ~= previous.x or point.y ~= previous.y then
+            distinct[#distinct + 1] = point
+        end
+    end
+    return distinct
 end
 
 --- Round eligible corners without letting the thick line fold over its inner edge.
@@ -591,57 +591,57 @@ end
 --- @param halfWidth number Half the width including the antialiasing fringe.
 --- @return LibNavMesh.CanvasPoint[] rounded Display-only path points.
 local function RoundCanvasPath(points, halfWidth)
-	if #points < 3 then
-		return points
-	end
+    if #points < 3 then
+        return points
+    end
 
-	local rounded = { points[1] }
-	local minimumDistanceSquared = (halfWidth * 0.001) ^ 2
+    local rounded = { points[1] }
+    local minimumDistanceSquared = (halfWidth * 0.001) ^ 2
 
-	local function AddPoint(point)
-		local previous = rounded[#rounded]
-		local dx, dy = point.x - previous.x, point.y - previous.y
-		if dx * dx + dy * dy > minimumDistanceSquared then
-			rounded[#rounded + 1] = point
-		end
-	end
+    local function AddPoint(point)
+        local previous = rounded[#rounded]
+        local dx, dy = point.x - previous.x, point.y - previous.y
+        if dx * dx + dy * dy > minimumDistanceSquared then
+            rounded[#rounded + 1] = point
+        end
+    end
 
-	for index = 2, #points - 1 do
-		local previous, corner, following = points[index - 1], points[index], points[index + 1]
-		local inX, inY = corner.x - previous.x, corner.y - previous.y
-		local outX, outY = following.x - corner.x, following.y - corner.y
-		local inLength = sqrt(inX * inX + inY * inY)
-		local outLength = sqrt(outX * outX + outY * outY)
-		inX, inY = inX / inLength, inY / inLength
-		outX, outY = outX / outLength, outY / outLength
+    for index = 2, #points - 1 do
+        local previous, corner, following = points[index - 1], points[index], points[index + 1]
+        local inX, inY = corner.x - previous.x, corner.y - previous.y
+        local outX, outY = following.x - corner.x, following.y - corner.y
+        local inLength = sqrt(inX * inX + inY * inY)
+        local outLength = sqrt(outX * outX + outY * outY)
+        inX, inY = inX / inLength, inY / inLength
+        outX, outY = outX / outLength, outY / outLength
 
-		-- Limit the quadratic corner cut so the thick line does not fold over itself.
-		local bend = sqrt((outX - inX) ^ 2 + (outY - inY) ^ 2)
-		local dot = inX * outX + inY * outY
-		local cut = bend > 0.001 and min(2 * halfWidth / bend, inLength / 2, outLength / 2) or 0
-		if cut >= halfWidth / 2 and cut * (1 + dot) >= halfWidth * bend then
-			local startX, startY = corner.x - inX * cut, corner.y - inY * cut
-			local endX, endY = corner.x + outX * cut, corner.y + outY * cut
-			for step = 0, 4 do
-				local t = step / 4
-				local u = 1 - t
-				AddPoint({
-					x = u * u * startX + 2 * u * t * corner.x + t * t * endX,
-					y = u * u * startY + 2 * u * t * corner.y + t * t * endY,
-				})
-			end
-		else
-			AddPoint(corner)
-		end
-	end
+        -- Limit the quadratic corner cut so the thick line does not fold over itself.
+        local bend = sqrt((outX - inX) ^ 2 + (outY - inY) ^ 2)
+        local dot = inX * outX + inY * outY
+        local cut = bend > 0.001 and min(2 * halfWidth / bend, inLength / 2, outLength / 2) or 0
+        if cut >= halfWidth / 2 and cut * (1 + dot) >= halfWidth * bend then
+            local startX, startY = corner.x - inX * cut, corner.y - inY * cut
+            local endX, endY = corner.x + outX * cut, corner.y + outY * cut
+            for step = 0, 4 do
+                local t = step / 4
+                local u = 1 - t
+                AddPoint({
+                    x = u * u * startX + 2 * u * t * corner.x + t * t * endX,
+                    y = u * u * startY + 2 * u * t * corner.y + t * t * endY,
+                })
+            end
+        else
+            AddPoint(corner)
+        end
+    end
 
-	-- Preserve the actual endpoint even if it is very close to the previous point.
-	local last = points[#points]
-	local previous = rounded[#rounded]
-	if last.x ~= previous.x or last.y ~= previous.y then
-		rounded[#rounded + 1] = last
-	end
-	return rounded
+    -- Preserve the actual endpoint even if it is very close to the previous point.
+    local last = points[#points]
+    local previous = rounded[#rounded]
+    if last.x ~= previous.x or last.y ~= previous.y then
+        rounded[#rounded + 1] = last
+    end
+    return rounded
 end
 
 --- Position a texture's four vertices on a quad in canvas coordinates.
@@ -656,15 +656,15 @@ end
 --- @param dx number End right x.
 --- @param dy number End right y.
 local function DrawPathQuad(texture, view, ax, ay, bx, by, cx, cy, dx, dy)
-	local minX, maxX = min(ax, bx, cx, dx), max(ax, bx, cx, dx)
-	local minY, maxY = min(ay, by, cy, dy), max(ay, by, cy, dy)
-	texture:ClearAllPoints()
-	texture:SetPoint("TOPLEFT", view, "TOPLEFT", minX, -minY)
-	texture:SetPoint("BOTTOMRIGHT", view, "TOPLEFT", maxX, -maxY)
-	texture:SetVertexOffset(UPPER_LEFT_VERTEX, ax - minX, minY - ay)
-	texture:SetVertexOffset(LOWER_LEFT_VERTEX, bx - minX, maxY - by)
-	texture:SetVertexOffset(UPPER_RIGHT_VERTEX, cx - maxX, minY - cy)
-	texture:SetVertexOffset(LOWER_RIGHT_VERTEX, dx - maxX, maxY - dy)
+    local minX, maxX = min(ax, bx, cx, dx), max(ax, bx, cx, dx)
+    local minY, maxY = min(ay, by, cy, dy), max(ay, by, cy, dy)
+    texture:ClearAllPoints()
+    texture:SetPoint("TOPLEFT", view, "TOPLEFT", minX, -minY)
+    texture:SetPoint("BOTTOMRIGHT", view, "TOPLEFT", maxX, -maxY)
+    texture:SetVertexOffset(UPPER_LEFT_VERTEX, ax - minX, minY - ay)
+    texture:SetVertexOffset(LOWER_LEFT_VERTEX, bx - minX, maxY - by)
+    texture:SetVertexOffset(UPPER_RIGHT_VERTEX, cx - maxX, minY - cy)
+    texture:SetVertexOffset(LOWER_RIGHT_VERTEX, dx - maxX, maxY - dy)
 end
 
 --- Obtain a reusable antialiased path texture.
@@ -674,17 +674,17 @@ end
 --- @param asset string Addon texture path.
 --- @return Texture texture The texture at the requested index.
 local function GetPathTexture(view, textures, index, asset)
-	local texture = textures[index]
-	if not texture then
-		texture = view:CreateTexture(nil, "OVERLAY")
-		texture:SetTexture(asset, "CLAMP", "CLAMP", "LINEAR")
-		texture:SetSnapToPixelGrid(false)
-		texture:SetTexelSnappingBias(0)
-		texture:SetVertexColor(1, 0.2, 0.1, 1)
-		textures[index] = texture
-	end
-	texture:Show()
-	return texture
+    local texture = textures[index]
+    if not texture then
+        texture = view:CreateTexture(nil, "OVERLAY")
+        texture:SetTexture(asset, "CLAMP", "CLAMP", "LINEAR")
+        texture:SetSnapToPixelGrid(false)
+        texture:SetTexelSnappingBias(0)
+        texture:SetVertexColor(1, 0.2, 0.1, 1)
+        textures[index] = texture
+    end
+    texture:Show()
+    return texture
 end
 
 --- Draw one continuous run of canvas points with shared mitered joins.
@@ -696,295 +696,295 @@ end
 --- @return integer segmentCount Updated segment count.
 --- @return integer capCount Updated cap count.
 local function DrawPathRun(provider, points, halfWidth, segmentCount, capCount)
-	if #points < 2 then
-		return segmentCount, capCount
-	end
+    if #points < 2 then
+        return segmentCount, capCount
+    end
 
-	points = SimplifyCanvasPath(points, halfWidth * 0.175)
-	points = DistinctCanvasPoints(points)
+    points = SimplifyCanvasPath(points, halfWidth * 0.175)
+    points = DistinctCanvasPoints(points)
 
-	if #points < 2 then
-		return segmentCount, capCount
-	end
+    if #points < 2 then
+        return segmentCount, capCount
+    end
 
-	points = RoundCanvasPath(points, halfWidth)
-	points = SimplifyCanvasPath(points, halfWidth * 0.125)
-	points = DistinctCanvasPoints(points)
+    points = RoundCanvasPath(points, halfWidth)
+    points = SimplifyCanvasPath(points, halfWidth * 0.125)
+    points = DistinctCanvasPoints(points)
 
-	if #points < 2 then
-		return segmentCount, capCount
-	end
+    if #points < 2 then
+        return segmentCount, capCount
+    end
 
-	-- Simplification can create a reversal that was not present in the original run.
-	for index = 2, #points - 1 do
-		local before, point, after = points[index - 1], points[index], points[index + 1]
-		local ax, ay = point.x - before.x, point.y - before.y
-		local bx, by = after.x - point.x, after.y - point.y
-		local lengths = sqrt((ax * ax + ay * ay) * (bx * bx + by * by))
-		if ax * bx + ay * by < -0.95 * lengths then
-			local first, second = {}, {}
-			for pointIndex = 1, index do first[#first + 1] = points[pointIndex] end
+    -- Simplification can create a reversal that was not present in the original run.
+    for index = 2, #points - 1 do
+        local before, point, after = points[index - 1], points[index], points[index + 1]
+        local ax, ay = point.x - before.x, point.y - before.y
+        local bx, by = after.x - point.x, after.y - point.y
+        local lengths = sqrt((ax * ax + ay * ay) * (bx * bx + by * by))
+        if ax * bx + ay * by < -0.95 * lengths then
+            local first, second = {}, {}
+            for pointIndex = 1, index do first[#first + 1] = points[pointIndex] end
 
-			for pointIndex = index, #points do second[#second + 1] = points[pointIndex] end
-			segmentCount, capCount = DrawPathRun(provider, first, halfWidth, segmentCount, capCount)
-			return DrawPathRun(provider, second, halfWidth, segmentCount, capCount)
-		end
-	end
+            for pointIndex = index, #points do second[#second + 1] = points[pointIndex] end
+            segmentCount, capCount = DrawPathRun(provider, first, halfWidth, segmentCount, capCount)
+            return DrawPathRun(provider, second, halfWidth, segmentCount, capCount)
+        end
+    end
 
-	local normals, lengths = {}, {}
-	for index = 1, #points - 1 do
-		local dx = points[index + 1].x - points[index].x
-		local dy = points[index + 1].y - points[index].y
-		local length = sqrt(dx * dx + dy * dy)
-		lengths[index] = length
-		normals[index] = { x = -dy / length, y = dx / length }
-	end
+    local normals, lengths = {}, {}
+    for index = 1, #points - 1 do
+        local dx = points[index + 1].x - points[index].x
+        local dy = points[index + 1].y - points[index].y
+        local length = sqrt(dx * dx + dy * dy)
+        lengths[index] = length
+        normals[index] = { x = -dy / length, y = dx / length }
+    end
 
-	-- Join segments with capped outer miters and pulled-back inner edges.
-	local leftStarts, rightStarts, leftEnds, rightEnds = {}, {}, {}, {}
-	leftStarts[1] = { x = normals[1].x * halfWidth, y = normals[1].y * halfWidth }
-	rightStarts[1] = { x = -leftStarts[1].x, y = -leftStarts[1].y }
+    -- Join segments with capped outer miters and pulled-back inner edges.
+    local leftStarts, rightStarts, leftEnds, rightEnds = {}, {}, {}, {}
+    leftStarts[1] = { x = normals[1].x * halfWidth, y = normals[1].y * halfWidth }
+    rightStarts[1] = { x = -leftStarts[1].x, y = -leftStarts[1].y }
 
-	for index = 2, #points - 1 do
-		local previous, following = normals[index - 1], normals[index]
-		local sumX, sumY = previous.x + following.x, previous.y + following.y
-		local denominator = 1 + previous.x * following.x + previous.y * following.y
-		local cross = previous.x * following.y - previous.y * following.x
-		local side = cross >= 0 and 1 or -1
-		local miterScale = halfWidth / denominator
-		local miterLength = sqrt(sumX * sumX + sumY * sumY) * miterScale
-		if miterLength > halfWidth * 2 then
-			miterScale = miterScale * halfWidth * 2 / miterLength
-		end
+    for index = 2, #points - 1 do
+        local previous, following = normals[index - 1], normals[index]
+        local sumX, sumY = previous.x + following.x, previous.y + following.y
+        local denominator = 1 + previous.x * following.x + previous.y * following.y
+        local cross = previous.x * following.y - previous.y * following.x
+        local side = cross >= 0 and 1 or -1
+        local miterScale = halfWidth / denominator
+        local miterLength = sqrt(sumX * sumX + sumY * sumY) * miterScale
+        if miterLength > halfWidth * 2 then
+            miterScale = miterScale * halfWidth * 2 / miterLength
+        end
 
-		local outer = { x = -side * sumX * miterScale, y = -side * sumY * miterScale }
-		local pullback = min(halfWidth * abs(cross) / denominator, lengths[index - 1] / 2, lengths[index] / 2)
-		local innerEnd = {
-			x = side * previous.x * halfWidth - previous.y * pullback,
-			y = side * previous.y * halfWidth + previous.x * pullback,
-		}
-		local innerStart = {
-			x = side * following.x * halfWidth + following.y * pullback,
-			y = side * following.y * halfWidth - following.x * pullback,
-		}
-		if side == 1 then
-			leftEnds[index - 1], leftStarts[index] = innerEnd, innerStart
-			rightEnds[index - 1], rightStarts[index] = outer, outer
-		else
-			rightEnds[index - 1], rightStarts[index] = innerEnd, innerStart
-			leftEnds[index - 1], leftStarts[index] = outer, outer
-		end
-	end
-	leftEnds[#normals] = { x = normals[#normals].x * halfWidth, y = normals[#normals].y * halfWidth }
-	rightEnds[#normals] = { x = -leftEnds[#normals].x, y = -leftEnds[#normals].y }
+        local outer = { x = -side * sumX * miterScale, y = -side * sumY * miterScale }
+        local pullback = min(halfWidth * abs(cross) / denominator, lengths[index - 1] / 2, lengths[index] / 2)
+        local innerEnd = {
+            x = side * previous.x * halfWidth - previous.y * pullback,
+            y = side * previous.y * halfWidth + previous.x * pullback,
+        }
+        local innerStart = {
+            x = side * following.x * halfWidth + following.y * pullback,
+            y = side * following.y * halfWidth - following.x * pullback,
+        }
+        if side == 1 then
+            leftEnds[index - 1], leftStarts[index] = innerEnd, innerStart
+            rightEnds[index - 1], rightStarts[index] = outer, outer
+        else
+            rightEnds[index - 1], rightStarts[index] = innerEnd, innerStart
+            leftEnds[index - 1], leftStarts[index] = outer, outer
+        end
+    end
+    leftEnds[#normals] = { x = normals[#normals].x * halfWidth, y = normals[#normals].y * halfWidth }
+    rightEnds[#normals] = { x = -leftEnds[#normals].x, y = -leftEnds[#normals].y }
 
-	for index = 1, #points - 1 do
-		local start, finish = points[index], points[index + 1]
-		local startLeft, startRight = leftStarts[index], rightStarts[index]
-		local endLeft, endRight = leftEnds[index], rightEnds[index]
-		segmentCount = segmentCount + 1
-		local texture = GetPathTexture(provider.pathView, provider.pathSegmentTextures, segmentCount, PATH_LINE_TEXTURE)
-		DrawPathQuad(texture, provider.pathView,
-			start.x + startLeft.x, start.y + startLeft.y, start.x + startRight.x, start.y + startRight.y,
-			finish.x + endLeft.x, finish.y + endLeft.y, finish.x + endRight.x, finish.y + endRight.y)
-	end
+    for index = 1, #points - 1 do
+        local start, finish = points[index], points[index + 1]
+        local startLeft, startRight = leftStarts[index], rightStarts[index]
+        local endLeft, endRight = leftEnds[index], rightEnds[index]
+        segmentCount = segmentCount + 1
+        local texture = GetPathTexture(provider.pathView, provider.pathSegmentTextures, segmentCount, PATH_LINE_TEXTURE)
+        DrawPathQuad(texture, provider.pathView,
+            start.x + startLeft.x, start.y + startLeft.y, start.x + startRight.x, start.y + startRight.y,
+            finish.x + endLeft.x, finish.y + endLeft.y, finish.x + endRight.x, finish.y + endRight.y)
+    end
 
-	for _, index in ipairs({ 1, #points }) do
-		local point = points[index]
-		local normal = index == 1 and normals[1] or normals[#normals]
-		local offset = { x = normal.x * halfWidth, y = normal.y * halfWidth }
-		local direction = index == 1 and -1 or 1
-		local dx, dy = normal.y * halfWidth * direction, -normal.x * halfWidth * direction
-		capCount = capCount + 1
-		local texture = GetPathTexture(provider.pathView, provider.pathCapTextures, capCount, PATH_CAP_TEXTURE)
-		DrawPathQuad(texture, provider.pathView,
-			point.x + offset.x, point.y + offset.y, point.x - offset.x, point.y - offset.y,
-			point.x + offset.x + dx, point.y + offset.y + dy,
-			point.x - offset.x + dx, point.y - offset.y + dy)
-		local edge = index == 1 and 0 or 1
-		texture:SetTexCoord(0.5, 0, 0.5, 1, edge, 0, edge, 1)
-	end
-	return segmentCount, capCount
+    for _, index in ipairs({ 1, #points }) do
+        local point = points[index]
+        local normal = index == 1 and normals[1] or normals[#normals]
+        local offset = { x = normal.x * halfWidth, y = normal.y * halfWidth }
+        local direction = index == 1 and -1 or 1
+        local dx, dy = normal.y * halfWidth * direction, -normal.x * halfWidth * direction
+        capCount = capCount + 1
+        local texture = GetPathTexture(provider.pathView, provider.pathCapTextures, capCount, PATH_CAP_TEXTURE)
+        DrawPathQuad(texture, provider.pathView,
+            point.x + offset.x, point.y + offset.y, point.x - offset.x, point.y - offset.y,
+            point.x + offset.x + dx, point.y + offset.y + dy,
+            point.x - offset.x + dx, point.y - offset.y + dy)
+        local edge = index == 1 and 0 or 1
+        texture:SetTexCoord(0.5, 0, 0.5, 1, edge, 0, edge, 1)
+    end
+    return segmentCount, capCount
 end
 
 --- Hide all displayed path overlays.
 function PathOverlayProviderMixin:RemoveAllData()
-	for _, overlay in pairs(pathOverlays) do
-		if overlay.pathView then
-			overlay.pathView:Hide()
-		end
-	end
+    for _, overlay in pairs(pathOverlays) do
+        if overlay.pathView then
+            overlay.pathView:Hide()
+        end
+    end
 end
 
 --- Reposition and show the path overlays for the currently displayed map.
 function PathOverlayProviderMixin:RefreshAllData()
-	self:RemoveAllData()
+    self:RemoveAllData()
 
-	if not next(pathOverlays) then
-		return
-	end
-	local openMap, artTop = GetOpenMapContext()
-	self.drawnOpenMap, self.drawnOpenMapArtTop = openMap, artTop
+    if not next(pathOverlays) then
+        return
+    end
+    local openMap, artTop = GetOpenMapContext()
+    self.drawnOpenMap, self.drawnOpenMapArtTop = openMap, artTop
 
-	if openMap and (type(openMap.ArtTopLevel) ~= "function" or type(openMap.CanvasFromWorldPos) ~= "function") then
-		if not self.openMapWarning then
-			print("LibNavMesh: OpenMap API version 2 or newer is required to display routes on its stitched map.")
-			self.openMapWarning = true
-		end
-		return
-	end
-	self.openMapWarning = nil
-	local map = self:GetMap()
-	local frameLevel = GetOverlayFrameLevel(map, artTop)
-	self.drawnFrameLevel = frameLevel
+    if openMap and (type(openMap.ArtTopLevel) ~= "function" or type(openMap.CanvasFromWorldPos) ~= "function") then
+        if not self.openMapWarning then
+            print("LibNavMesh: OpenMap API version 2 or newer is required to display routes on its stitched map.")
+            self.openMapWarning = true
+        end
+        return
+    end
+    self.openMapWarning = nil
+    local map = self:GetMap()
+    local frameLevel = GetOverlayFrameLevel(map, artTop)
+    self.drawnFrameLevel = frameLevel
 
-	if not frameLevel then
-		if not self.frameLevelWarning then
-			print("LibNavMesh: the World Map does not provide a usable overlay frame level.")
-			self.frameLevelWarning = true
-		end
-		return
-	end
-	self.frameLevelWarning = nil
+    if not frameLevel then
+        if not self.frameLevelWarning then
+            print("LibNavMesh: the World Map does not provide a usable overlay frame level.")
+            self.frameLevelWarning = true
+        end
+        return
+    end
+    self.frameLevelWarning = nil
 
-	local canvas = map:GetCanvas()
-	local uiMapID = map:GetMapID()
-	local canvasWidth, canvasHeight = canvas:GetSize()
-	local scale = map.ScrollContainer:GetCanvasScale()
-	if not IsFiniteNumber(scale) or scale <= 0 then
-		self.drawnScale = nil
-		return
-	end
-	self.drawnScale = scale
+    local canvas = map:GetCanvas()
+    local uiMapID = map:GetMapID()
+    local canvasWidth, canvasHeight = canvas:GetSize()
+    local scale = map.ScrollContainer:GetCanvasScale()
+    if not IsFiniteNumber(scale) or scale <= 0 then
+        self.drawnScale = nil
+        return
+    end
+    self.drawnScale = scale
 
-	local halfWidth = PATH_WIDTH * PATH_QUAD_SCALE / (2 * scale)
-	for _, overlay in pairs(pathOverlays) do
-		local waypoints, _, message = SnapshotPathForDisplay(overlay.path)
-		if not waypoints then
-			if not overlay.invalidPathWarning then
-				print("LibNavMesh: cannot display path: " .. message)
-				overlay.invalidPathWarning = true
-			end
-		else
-			overlay.invalidPathWarning = nil
+    local halfWidth = PATH_WIDTH * PATH_QUAD_SCALE / (2 * scale)
+    for _, overlay in pairs(pathOverlays) do
+        local waypoints, _, message = SnapshotPathForDisplay(overlay.path)
+        if not waypoints then
+            if not overlay.invalidPathWarning then
+                print("LibNavMesh: cannot display path: " .. message)
+                overlay.invalidPathWarning = true
+            end
+        else
+            overlay.invalidPathWarning = nil
 
-			if not overlay.pathView then
-				overlay.pathView = CreateFrame("Frame", nil, canvas)
-			end
-			overlay.pathView:SetParent(canvas)
-			overlay.pathView:SetFrameStrata(canvas:GetFrameStrata())
-			overlay.pathView:SetFrameLevel(frameLevel)
-			overlay.pathView:ClearAllPoints()
-			overlay.pathView:SetPoint("TOPLEFT", canvas, "TOPLEFT", 0, 0)
-			overlay.pathView:SetSize(canvasWidth, canvasHeight)
+            if not overlay.pathView then
+                overlay.pathView = CreateFrame("Frame", nil, canvas)
+            end
+            overlay.pathView:SetParent(canvas)
+            overlay.pathView:SetFrameStrata(canvas:GetFrameStrata())
+            overlay.pathView:SetFrameLevel(frameLevel)
+            overlay.pathView:ClearAllPoints()
+            overlay.pathView:SetPoint("TOPLEFT", canvas, "TOPLEFT", 0, 0)
+            overlay.pathView:SetSize(canvasWidth, canvasHeight)
 
-			local points, segmentCount, capCount = {}, 0, 0
-			for _, pathPoint in ipairs(SimplifyPathForOverlay(waypoints)) do
-				local position = GetOverlayPosition(pathPoint, uiMapID, openMap)
-				if not position then
-					segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
-					points = {}
-				else
-					local point = { x = canvasWidth * position.x, y = canvasHeight * position.y }
-					local previous = points[#points]
-					local dx, dy = previous and point.x - previous.x or 0, previous and point.y - previous.y or 0
-					if not previous or dx * dx + dy * dy > 0.00000001 then
-						if #points >= 2 then
-							local before = points[#points - 1]
-							local prevX, prevY = previous.x - before.x, previous.y - before.y
-							local dot = prevX * dx + prevY * dy
-							local lengths = sqrt((prevX * prevX + prevY * prevY) * (dx * dx + dy * dy))
-							if dot < -0.95 * lengths then
-								segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
-								points = { previous }
-							end
-						end
-						points[#points + 1] = point
-					end
-				end
-			end
-			segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
+            local points, segmentCount, capCount = {}, 0, 0
+            for _, pathPoint in ipairs(SimplifyPathForOverlay(waypoints)) do
+                local position = GetOverlayPosition(pathPoint, uiMapID, openMap)
+                if not position then
+                    segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
+                    points = {}
+                else
+                    local point = { x = canvasWidth * position.x, y = canvasHeight * position.y }
+                    local previous = points[#points]
+                    local dx, dy = previous and point.x - previous.x or 0, previous and point.y - previous.y or 0
+                    if not previous or dx * dx + dy * dy > 0.00000001 then
+                        if #points >= 2 then
+                            local before = points[#points - 1]
+                            local prevX, prevY = previous.x - before.x, previous.y - before.y
+                            local dot = prevX * dx + prevY * dy
+                            local lengths = sqrt((prevX * prevX + prevY * prevY) * (dx * dx + dy * dy))
+                            if dot < -0.95 * lengths then
+                                segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
+                                points = { previous }
+                            end
+                        end
+                        points[#points + 1] = point
+                    end
+                end
+            end
+            segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
 
-			for index = segmentCount + 1, #overlay.pathSegmentTextures do
-				overlay.pathSegmentTextures[index]:Hide()
-			end
+            for index = segmentCount + 1, #overlay.pathSegmentTextures do
+                overlay.pathSegmentTextures[index]:Hide()
+            end
 
-			for index = capCount + 1, #overlay.pathCapTextures do
-				overlay.pathCapTextures[index]:Hide()
-			end
-			overlay.pathView:Show()
-		end
-	end
+            for index = capCount + 1, #overlay.pathCapTextures do
+                overlay.pathCapTextures[index]:Hide()
+            end
+            overlay.pathView:Show()
+        end
+    end
 end
 
 --- Refresh the overlay after the World Map changes maps.
 function PathOverlayProviderMixin:OnMapChanged()
-	self:RefreshAllData()
+    self:RefreshAllData()
 end
 
 --- Refresh the overlay after the map canvas changes size.
 function PathOverlayProviderMixin:OnCanvasSizeChanged()
-	self:RefreshAllData()
+    self:RefreshAllData()
 end
 
 --- Attach the path overlay provider to the World Map if available.
 --- @return LibNavMesh.PathOverlayProviderMixin? provider The provider, or nil when the World Map is unavailable.
 local function GetPathOverlayProvider()
-	local worldMapFrame = WorldMapFrame --- @type LibNavMesh.WorldMapCanvas?
-	if not worldMapFrame or not worldMapFrame.AddDataProvider or not MapCanvasDataProviderMixin then
-		return nil
-	end
+    local worldMapFrame = WorldMapFrame --- @type LibNavMesh.WorldMapCanvas?
+    if not worldMapFrame or not worldMapFrame.AddDataProvider or not MapCanvasDataProviderMixin then
+        return nil
+    end
 
-	if not pathOverlayProvider then
-		pathOverlayProvider = CreateFromMixins(MapCanvasDataProviderMixin, PathOverlayProviderMixin)
-		worldMapFrame:AddDataProvider(pathOverlayProvider)
-		local provider = pathOverlayProvider
-		provider.zoomDriver = CreateFrame("Frame", nil, worldMapFrame:GetCanvas())
+    if not pathOverlayProvider then
+        pathOverlayProvider = CreateFromMixins(MapCanvasDataProviderMixin, PathOverlayProviderMixin)
+        worldMapFrame:AddDataProvider(pathOverlayProvider)
+        local provider = pathOverlayProvider
+        provider.zoomDriver = CreateFrame("Frame", nil, worldMapFrame:GetCanvas())
 
-		provider.zoomDriver:SetScript("OnUpdate", function()
-			if not next(pathOverlays) then
-				return
-			end
+        provider.zoomDriver:SetScript("OnUpdate", function()
+            if not next(pathOverlays) then
+                return
+            end
 
-			local openMap, artTop = GetOpenMapContext()
-			if openMap ~= provider.drawnOpenMap or artTop ~= provider.drawnOpenMapArtTop then
-				provider:RefreshAllData()
-				return
-			end
+            local openMap, artTop = GetOpenMapContext()
+            if openMap ~= provider.drawnOpenMap or artTop ~= provider.drawnOpenMapArtTop then
+                provider:RefreshAllData()
+                return
+            end
 
-			if provider.openMapWarning then
-				if openMap and type(openMap.ArtTopLevel) == "function" and type(openMap.CanvasFromWorldPos) == "function" then
-					provider:RefreshAllData()
-				end
-				return
-			end
+            if provider.openMapWarning then
+                if openMap and type(openMap.ArtTopLevel) == "function" and type(openMap.CanvasFromWorldPos) == "function" then
+                    provider:RefreshAllData()
+                end
+                return
+            end
 
-			local frameLevel = GetOverlayFrameLevel(worldMapFrame, artTop)
-			if frameLevel ~= provider.drawnFrameLevel then
-				provider:RefreshAllData()
-				return
-			end
+            local frameLevel = GetOverlayFrameLevel(worldMapFrame, artTop)
+            if frameLevel ~= provider.drawnFrameLevel then
+                provider:RefreshAllData()
+                return
+            end
 
-			if provider.frameLevelWarning then
-				return
-			end
+            if provider.frameLevelWarning then
+                return
+            end
 
-			local scale = worldMapFrame.ScrollContainer:GetCanvasScale()
-			if not IsFiniteNumber(scale) or scale <= 0 then
-				return
-			end
+            local scale = worldMapFrame.ScrollContainer:GetCanvasScale()
+            if not IsFiniteNumber(scale) or scale <= 0 then
+                return
+            end
 
-			-- Redraw after zoom settles or its scale changes enough to noticeably affect line width.
-			local settled = scale == provider.observedScale
-			provider.observedScale = scale
-			local needsRedraw = not provider.drawnScale or (scale ~= provider.drawnScale and (settled or abs(scale / provider.drawnScale - 1) > 0.25))
-			if needsRedraw then
-				provider:RefreshAllData()
-			end
-		end)
-	end
+            -- Redraw after zoom settles or its scale changes enough to noticeably affect line width.
+            local settled = scale == provider.observedScale
+            provider.observedScale = scale
+            local needsRedraw = not provider.drawnScale or (scale ~= provider.drawnScale and (settled or abs(scale / provider.drawnScale - 1) > 0.25))
+            if needsRedraw then
+                provider:RefreshAllData()
+            end
+        end)
+    end
 
-	return pathOverlayProvider
+    return pathOverlayProvider
 end
 
 --- Find and display a route from the player's current position.
@@ -993,30 +993,30 @@ end
 --- @return LibNavMesh.SetDestinationErrorCode? errorCode Stable failure code, or nil on success.
 --- @return string? message Diagnostic for a failure, or nil on success.
 function LibNavMesh.SetDestination(destinationWorldPosition)
-	if not IsValidWorldPosition(destinationWorldPosition) then
-		return nil, "INVALID_ARGUMENT", "destination must include an integer mapID and finite worldX/worldY coordinates"
-	end
+    if not IsValidWorldPosition(destinationWorldPosition) then
+        return nil, "INVALID_ARGUMENT", "destination must include an integer mapID and finite worldX/worldY coordinates"
+    end
 
-	local originWorldPosition = GetPlayerWorldPosition()
-	if not originWorldPosition then
-		return nil, "PLAYER_POSITION_UNAVAILABLE", "the player's current world position is unavailable"
-	end
+    local originWorldPosition = GetPlayerWorldPosition()
+    if not originWorldPosition then
+        return nil, "PLAYER_POSITION_UNAVAILABLE", "the player's current world position is unavailable"
+    end
 
-	if originWorldPosition.mapID ~= destinationWorldPosition.mapID then
-		return nil, "INVALID_ARGUMENT", "destination must be on the player's current map"
-	end
+    if originWorldPosition.mapID ~= destinationWorldPosition.mapID then
+        return nil, "INVALID_ARGUMENT", "destination must be on the player's current map"
+    end
 
-	return LibNavMesh.SetPath(originWorldPosition, destinationWorldPosition)
+    return LibNavMesh.SetPath(originWorldPosition, destinationWorldPosition)
 end
 
 --- Clear the convenience route without affecting independently displayed paths.
 --- @return boolean success Always true after clearing the convenience route.
 function LibNavMesh.ClearDestination()
-	if legacyPathHandle then
-		LibNavMesh.HidePath(legacyPathHandle)
-		legacyPathHandle = nil
-	end
-	return true
+    if legacyPathHandle then
+        LibNavMesh.HidePath(legacyPathHandle)
+        legacyPathHandle = nil
+    end
+    return true
 end
 
 --- Stable error codes returned by pathfinding calls.
@@ -1028,8 +1028,8 @@ end
 --- Route optimization criteria for FindPath; LEAST_ASCENT adds uphill gain to planar distance.
 --- @enum LibNavMesh.PathCost
 LibNavMesh.PathCost = {
-	PLANAR_DISTANCE = "PLANAR_DISTANCE",
-	LEAST_ASCENT = "LEAST_ASCENT",
+    PLANAR_DISTANCE = "PLANAR_DISTANCE",
+    LEAST_ASCENT = "LEAST_ASCENT",
 }
 
 local findPathCentroidCache = {} --- @type table<string, table<integer, number[]>>
@@ -1041,11 +1041,11 @@ local findPathGradientCache = {} --- @type table<string, table<integer, number[]
 --- @param triangleID integer Canonical triangle ID.
 --- @return boolean present Whether the triangle exists.
 local function FindPathTriangleIsPresent(tile, triangleID)
-	if tile.trianglePresenceMask == nil then
-		return true
-	end
-	local maskByte = byte(tile.trianglePresenceMask, floor(triangleID / 8) + 1)
-	return maskByte ~= nil and floor(maskByte / (2 ^ (triangleID % 8))) % 2 == 1
+    if tile.trianglePresenceMask == nil then
+        return true
+    end
+    local maskByte = byte(tile.trianglePresenceMask, floor(triangleID / 8) + 1)
+    return maskByte ~= nil and floor(maskByte / (2 ^ (triangleID % 8))) % 2 == 1
 end
 
 --- Return the terrain height gradient in exported X and Z for a present triangle.
@@ -1054,38 +1054,38 @@ end
 --- @return number? gradientX Height change per exported X unit, or nil if a height is missing.
 --- @return number? gradientZ Height change per exported Z unit.
 local function GetFindPathTriangleGradient(tile, triangleID)
-	local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
-	local tileCache = findPathGradientCache[tileCacheKey]
-	if tileCache and tileCache[triangleID] then
-		return tileCache[triangleID][1], tileCache[triangleID][2]
-	end
+    local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
+    local tileCache = findPathGradientCache[tileCacheKey]
+    if tileCache and tileCache[triangleID] then
+        return tileCache[triangleID][1], tileCache[triangleID][2]
+    end
 
-	local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-	local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-	local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-	local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-	local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-	local a, b, c = pattern[1], pattern[2], pattern[3]
-	local heightA = GetHeightSample(tile, cellX * 2 + a[1], cellZ * 2 + a[2])
-	local heightB = GetHeightSample(tile, cellX * 2 + b[1], cellZ * 2 + b[2])
-	local heightC = GetHeightSample(tile, cellX * 2 + c[1], cellZ * 2 + c[2])
-	if heightA == nil or heightB == nil or heightC == nil then
-		return nil
-	end
+    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local pattern = FIND_PATH_PATTERNS[triangleType + 1]
+    local a, b, c = pattern[1], pattern[2], pattern[3]
+    local heightA = GetHeightSample(tile, cellX * 2 + a[1], cellZ * 2 + a[2])
+    local heightB = GetHeightSample(tile, cellX * 2 + b[1], cellZ * 2 + b[2])
+    local heightC = GetHeightSample(tile, cellX * 2 + c[1], cellZ * 2 + c[2])
+    if heightA == nil or heightB == nil or heightC == nil then
+        return nil
+    end
 
-	local ax = (b[1] - a[1]) * tile.gridStep
-	local az = (b[2] - a[2]) * tile.gridStep
-	local bx = (c[1] - a[1]) * tile.gridStep
-	local bz = (c[2] - a[2]) * tile.gridStep
-	local determinant = ax * bz - bx * az
-	local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
-	local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
-	if not tileCache then
-		tileCache = {}
-		findPathGradientCache[tileCacheKey] = tileCache
-	end
-	tileCache[triangleID] = { gradientX, gradientZ }
-	return gradientX, gradientZ
+    local ax = (b[1] - a[1]) * tile.gridStep
+    local az = (b[2] - a[2]) * tile.gridStep
+    local bx = (c[1] - a[1]) * tile.gridStep
+    local bz = (c[2] - a[2]) * tile.gridStep
+    local determinant = ax * bz - bx * az
+    local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
+    local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
+    if not tileCache then
+        tileCache = {}
+        findPathGradientCache[tileCacheKey] = tileCache
+    end
+    tileCache[triangleID] = { gradientX, gradientZ }
+    return gradientX, gradientZ
 end
 
 --- Check walking direction on one triangle; steep downhill and level travel remain allowed.
@@ -1095,13 +1095,13 @@ end
 --- @param deltaWorldY number Travel along WoW's horizontal-on-map axis.
 --- @return boolean? allowed Nil if the triangle has a missing height.
 local function IsFindPathDirectionAllowed(tile, triangleID, deltaWorldX, deltaWorldY)
-	local gradientX, gradientZ = GetFindPathTriangleGradient(tile, triangleID)
-	if gradientX == nil or gradientZ == nil then
-		return nil
-	end
-	local steep = gradientX * gradientX + gradientZ * gradientZ > MAX_UPHILL_GRADIENT_SQUARED
-	local uphill = gradientX * deltaWorldY + gradientZ * deltaWorldX > 0
-	return not (steep and uphill)
+    local gradientX, gradientZ = GetFindPathTriangleGradient(tile, triangleID)
+    if gradientX == nil or gradientZ == nil then
+        return nil
+    end
+    local steep = gradientX * gradientX + gradientZ * gradientZ > MAX_UPHILL_GRADIENT_SQUARED
+    local uphill = gradientX * deltaWorldY + gradientZ * deltaWorldX > 0
+    return not (steep and uphill)
 end
 
 --- Return world planar coordinates for the centroid of a canonical triangle.
@@ -1110,34 +1110,34 @@ end
 --- @return number worldX Vertical-on-map world coordinate.
 --- @return number worldY Horizontal-on-map world coordinate.
 local function GetFindPathTriangleCentroid(tile, triangleID)
-	local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
-	local centroidCache = findPathCentroidCache[tileCacheKey]
-	if centroidCache and centroidCache[triangleID] then
-		return centroidCache[triangleID][1], centroidCache[triangleID][2]
-	end
+    local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
+    local centroidCache = findPathCentroidCache[tileCacheKey]
+    if centroidCache and centroidCache[triangleID] then
+        return centroidCache[triangleID][1], centroidCache[triangleID][2]
+    end
 
-	local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-	local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-	local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-	local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-	local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-	local gridX = 0
-	local gridZ = 0
-	for _, vertex in ipairs(pattern) do
-		gridX = gridX + cellX * 2 + vertex[1]
-		gridZ = gridZ + cellZ * 2 + vertex[2]
-	end
-	gridX = gridX / 3
-	gridZ = gridZ / 3
+    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local pattern = FIND_PATH_PATTERNS[triangleType + 1]
+    local gridX = 0
+    local gridZ = 0
+    for _, vertex in ipairs(pattern) do
+        gridX = gridX + cellX * 2 + vertex[1]
+        gridZ = gridZ + cellZ * 2 + vertex[2]
+    end
+    gridX = gridX / 3
+    gridZ = gridZ / 3
 
-	local worldX = tile.originZ + gridZ * tile.gridStep
-	local worldY = tile.originX + gridX * tile.gridStep
-	if not centroidCache then
-		centroidCache = {}
-		findPathCentroidCache[tileCacheKey] = centroidCache
-	end
-	centroidCache[triangleID] = { worldX, worldY }
-	return worldX, worldY
+    local worldX = tile.originZ + gridZ * tile.gridStep
+    local worldY = tile.originX + gridX * tile.gridStep
+    if not centroidCache then
+        centroidCache = {}
+        findPathCentroidCache[tileCacheKey] = centroidCache
+    end
+    centroidCache[triangleID] = { worldX, worldY }
+    return worldX, worldY
 end
 
 --- Find a present triangle containing an endpoint.
@@ -1145,52 +1145,52 @@ end
 --- @param worldPosition LibNavMesh.WorldPosition Endpoint to locate.
 --- @return integer? triangleID Present triangle containing the endpoint.
 local function FindContainingTerrainTriangle(tile, worldPosition)
-	local gridX = (worldPosition.worldY - tile.originX) / tile.gridStep
-	local gridZ = (worldPosition.worldX - tile.originZ) / tile.gridStep
-	if gridX < -0.0001 or gridX > 256.0001 or gridZ < -0.0001 or gridZ > 256.0001 then
-		return nil
-	end
+    local gridX = (worldPosition.worldY - tile.originX) / tile.gridStep
+    local gridZ = (worldPosition.worldX - tile.originZ) / tile.gridStep
+    if gridX < -0.0001 or gridX > 256.0001 or gridZ < -0.0001 or gridZ > 256.0001 then
+        return nil
+    end
 
-	-- At shared boundaries, choose the containing triangle with the nearest centroid.
-	local selectedTriangleID
-	local selectedDistance = huge
-	local cellX = min(floor(gridX / 2), TILE_CELLS_PER_AXIS - 1)
-	local cellZ = min(floor(gridZ / 2), TILE_CELLS_PER_AXIS - 1)
-	for radius = 0, 1 do
-		for deltaZ = -radius, radius do
-			for deltaX = -radius, radius do
-				if radius == 0 or abs(deltaX) == radius or abs(deltaZ) == radius then
-					local nearbyCellX = cellX + deltaX
-					local nearbyCellZ = cellZ + deltaZ
-					local cellInBounds = nearbyCellX >= 0 and nearbyCellX < TILE_CELLS_PER_AXIS
-						and nearbyCellZ >= 0 and nearbyCellZ < TILE_CELLS_PER_AXIS
-					if cellInBounds then
-						for triangleType = 0, 3 do
-							local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + nearbyCellZ * TILE_CELLS_PER_AXIS + nearbyCellX
-							local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-							local x = gridX - nearbyCellX * 2
-							local z = gridZ - nearbyCellZ * 2
-							if GetTriangleWeights(x, z, pattern[1], pattern[2], pattern[3]) ~= nil and FindPathTriangleIsPresent(tile, triangleID) then
-								local centroidWorldX, centroidWorldY = GetFindPathTriangleCentroid(tile, triangleID)
-								local deltaWorldX = worldPosition.worldX - centroidWorldX
-								local deltaWorldY = worldPosition.worldY - centroidWorldY
-								local distance = deltaWorldX * deltaWorldX + deltaWorldY * deltaWorldY
-								if distance < selectedDistance then
-									selectedDistance = distance
-									selectedTriangleID = triangleID
-								end
-							end
-						end
-					end
-				end
-			end
-		end
-	end
+    -- At shared boundaries, choose the containing triangle with the nearest centroid.
+    local selectedTriangleID
+    local selectedDistance = huge
+    local cellX = min(floor(gridX / 2), TILE_CELLS_PER_AXIS - 1)
+    local cellZ = min(floor(gridZ / 2), TILE_CELLS_PER_AXIS - 1)
+    for radius = 0, 1 do
+        for deltaZ = -radius, radius do
+            for deltaX = -radius, radius do
+                if radius == 0 or abs(deltaX) == radius or abs(deltaZ) == radius then
+                    local nearbyCellX = cellX + deltaX
+                    local nearbyCellZ = cellZ + deltaZ
+                    local cellInBounds = nearbyCellX >= 0 and nearbyCellX < TILE_CELLS_PER_AXIS
+                        and nearbyCellZ >= 0 and nearbyCellZ < TILE_CELLS_PER_AXIS
+                    if cellInBounds then
+                        for triangleType = 0, 3 do
+                            local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + nearbyCellZ * TILE_CELLS_PER_AXIS + nearbyCellX
+                            local pattern = FIND_PATH_PATTERNS[triangleType + 1]
+                            local x = gridX - nearbyCellX * 2
+                            local z = gridZ - nearbyCellZ * 2
+                            if GetTriangleWeights(x, z, pattern[1], pattern[2], pattern[3]) ~= nil and FindPathTriangleIsPresent(tile, triangleID) then
+                                local centroidWorldX, centroidWorldY = GetFindPathTriangleCentroid(tile, triangleID)
+                                local deltaWorldX = worldPosition.worldX - centroidWorldX
+                                local deltaWorldY = worldPosition.worldY - centroidWorldY
+                                local distance = deltaWorldX * deltaWorldX + deltaWorldY * deltaWorldY
+                                if distance < selectedDistance then
+                                    selectedDistance = distance
+                                    selectedTriangleID = triangleID
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
 
-	if not selectedTriangleID then
-		return nil
-	end
-	return selectedTriangleID
+    if not selectedTriangleID then
+        return nil
+    end
+    return selectedTriangleID
 end
 
 --- @class LibNavMesh.FindPathNeighbor
@@ -1203,95 +1203,95 @@ end
 --- @param triangleID integer Canonical triangle ID.
 --- @return LibNavMesh.FindPathNeighbor[] neighbors Adjacent present triangles.
 local function GetFindPathNeighbors(tile, triangleID)
-	local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
-	local tileNeighborCache = findPathNeighborCache[tileCacheKey]
-	if tileNeighborCache and tileNeighborCache[triangleID] then
-		return tileNeighborCache[triangleID]
-	end
+    local tileCacheKey = tile.mapID .. "_" .. tile.tileY .. "_" .. tile.tileX
+    local tileNeighborCache = findPathNeighborCache[tileCacheKey]
+    if tileNeighborCache and tileNeighborCache[triangleID] then
+        return tileNeighborCache[triangleID]
+    end
 
-	local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-	local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-	local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-	local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-	local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-	local vertices = {}
-	for _, vertex in ipairs(pattern) do
-		vertices[#vertices + 1] = {
-			cellX * 2 + vertex[1],
-			cellZ * 2 + vertex[2],
-		}
-	end
+    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local pattern = FIND_PATH_PATTERNS[triangleType + 1]
+    local vertices = {}
+    for _, vertex in ipairs(pattern) do
+        vertices[#vertices + 1] = {
+            cellX * 2 + vertex[1],
+            cellZ * 2 + vertex[2],
+        }
+    end
 
-	local neighbors = {}
-	local neighborSeen = {}
-	for _, nearbyDeltaZ in ipairs({ -1, 0, 1 }) do
-		for _, nearbyDeltaX in ipairs({ -1, 0, 1 }) do
-			local nearbyCellX = cellX + nearbyDeltaX
-			local nearbyCellZ = cellZ + nearbyDeltaZ
-			local cellInBounds = nearbyCellX >= 0 and nearbyCellX < TILE_CELLS_PER_AXIS
-				and nearbyCellZ >= 0 and nearbyCellZ < TILE_CELLS_PER_AXIS
-			if cellInBounds then
-				for nearbyType = 0, 3 do
-					local nearbyTriangleID = nearbyType * TILE_TRIANGLES_PER_TYPE + nearbyCellZ * TILE_CELLS_PER_AXIS + nearbyCellX
-					local isNeighborCandidate = nearbyTriangleID ~= triangleID
-						and FindPathTriangleIsPresent(tile, nearbyTriangleID)
-						and not neighborSeen[nearbyTriangleID]
-					if isNeighborCandidate then
-						local nearbyPattern = FIND_PATH_PATTERNS[nearbyType + 1]
-						local sharedFirst, sharedSecond
-						for edge = 1, 3 do
-							local nextEdge = edge % 3 + 1
-							local first = vertices[edge]
-							local second = vertices[nextEdge]
-							for nearbyEdge = 1, 3 do
-								local nearbyNextEdge = nearbyEdge % 3 + 1
-								local nearbyFirst = nearbyPattern[nearbyEdge]
-								local nearbySecond = nearbyPattern[nearbyNextEdge]
-								nearbyFirst = {
-									nearbyCellX * 2 + nearbyFirst[1],
-									nearbyCellZ * 2 + nearbyFirst[2],
-								}
-								nearbySecond = {
-									nearbyCellX * 2 + nearbySecond[1],
-									nearbyCellZ * 2 + nearbySecond[2],
-								}
+    local neighbors = {}
+    local neighborSeen = {}
+    for _, nearbyDeltaZ in ipairs({ -1, 0, 1 }) do
+        for _, nearbyDeltaX in ipairs({ -1, 0, 1 }) do
+            local nearbyCellX = cellX + nearbyDeltaX
+            local nearbyCellZ = cellZ + nearbyDeltaZ
+            local cellInBounds = nearbyCellX >= 0 and nearbyCellX < TILE_CELLS_PER_AXIS
+                and nearbyCellZ >= 0 and nearbyCellZ < TILE_CELLS_PER_AXIS
+            if cellInBounds then
+                for nearbyType = 0, 3 do
+                    local nearbyTriangleID = nearbyType * TILE_TRIANGLES_PER_TYPE + nearbyCellZ * TILE_CELLS_PER_AXIS + nearbyCellX
+                    local isNeighborCandidate = nearbyTriangleID ~= triangleID
+                        and FindPathTriangleIsPresent(tile, nearbyTriangleID)
+                        and not neighborSeen[nearbyTriangleID]
+                    if isNeighborCandidate then
+                        local nearbyPattern = FIND_PATH_PATTERNS[nearbyType + 1]
+                        local sharedFirst, sharedSecond
+                        for edge = 1, 3 do
+                            local nextEdge = edge % 3 + 1
+                            local first = vertices[edge]
+                            local second = vertices[nextEdge]
+                            for nearbyEdge = 1, 3 do
+                                local nearbyNextEdge = nearbyEdge % 3 + 1
+                                local nearbyFirst = nearbyPattern[nearbyEdge]
+                                local nearbySecond = nearbyPattern[nearbyNextEdge]
+                                nearbyFirst = {
+                                    nearbyCellX * 2 + nearbyFirst[1],
+                                    nearbyCellZ * 2 + nearbyFirst[2],
+                                }
+                                nearbySecond = {
+                                    nearbyCellX * 2 + nearbySecond[1],
+                                    nearbyCellZ * 2 + nearbySecond[2],
+                                }
 
-								-- Match shared edges regardless of the triangles' vertex order.
-								local sameEdge = (first[1] == nearbyFirst[1] and first[2] == nearbyFirst[2]
-										and second[1] == nearbySecond[1] and second[2] == nearbySecond[2])
-									or (first[1] == nearbySecond[1] and first[2] == nearbySecond[2]
-										and second[1] == nearbyFirst[1] and second[2] == nearbyFirst[2])
-								if sameEdge then
-									sharedFirst, sharedSecond = first, second
-									break
-								end
-							end
+                                -- Match shared edges regardless of the triangles' vertex order.
+                                local sameEdge = (first[1] == nearbyFirst[1] and first[2] == nearbyFirst[2]
+                                        and second[1] == nearbySecond[1] and second[2] == nearbySecond[2])
+                                    or (first[1] == nearbySecond[1] and first[2] == nearbySecond[2]
+                                        and second[1] == nearbyFirst[1] and second[2] == nearbyFirst[2])
+                                if sameEdge then
+                                    sharedFirst, sharedSecond = first, second
+                                    break
+                                end
+                            end
 
-							if sharedFirst then
-								break
-							end
-						end
+                            if sharedFirst then
+                                break
+                            end
+                        end
 
-						if sharedFirst and sharedSecond then
-							neighborSeen[nearbyTriangleID] = true
-							neighbors[#neighbors + 1] = {
-								triangleID = nearbyTriangleID,
-								worldX = tile.originZ + (sharedFirst[2] + sharedSecond[2]) * tile.gridStep / 2,
-								worldY = tile.originX + (sharedFirst[1] + sharedSecond[1]) * tile.gridStep / 2,
-							}
-						end
-					end
-				end
-			end
-		end
-	end
+                        if sharedFirst and sharedSecond then
+                            neighborSeen[nearbyTriangleID] = true
+                            neighbors[#neighbors + 1] = {
+                                triangleID = nearbyTriangleID,
+                                worldX = tile.originZ + (sharedFirst[2] + sharedSecond[2]) * tile.gridStep / 2,
+                                worldY = tile.originX + (sharedFirst[1] + sharedSecond[1]) * tile.gridStep / 2,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
 
-	if not tileNeighborCache then
-		tileNeighborCache = {}
-		findPathNeighborCache[tileCacheKey] = tileNeighborCache
-	end
-	tileNeighborCache[triangleID] = neighbors
-	return neighbors
+    if not tileNeighborCache then
+        tileNeighborCache = {}
+        findPathNeighborCache[tileCacheKey] = tileNeighborCache
+    end
+    tileNeighborCache[triangleID] = neighbors
+    return neighbors
 end
 
 --- @class LibNavMesh.FindPathHeapEntry
@@ -1303,55 +1303,55 @@ end
 --- @param triangleID integer Triangle ID to insert.
 --- @param score number Estimated total cost.
 local function PushFindPathHeap(heap, triangleID, score)
-	local entry = { triangleID = triangleID, score = score }
-	local index = #heap + 1
-	heap[index] = entry
+    local entry = { triangleID = triangleID, score = score }
+    local index = #heap + 1
+    heap[index] = entry
 
-	while index > 1 do
-		local parent = floor(index / 2)
-		if heap[parent].score <= score then
-			break
-		end
-		heap[index] = heap[parent]
-		index = parent
-	end
-	heap[index] = entry
+    while index > 1 do
+        local parent = floor(index / 2)
+        if heap[parent].score <= score then
+            break
+        end
+        heap[index] = heap[parent]
+        index = parent
+    end
+    heap[index] = entry
 end
 
 --- Pop the lowest estimated-score triangle from an A* heap.
 --- @param heap LibNavMesh.FindPathHeapEntry[] Heap of scored triangle IDs.
 --- @return integer? triangleID Lowest-score triangle, or nil when empty.
 local function PopFindPathHeap(heap)
-	if #heap == 0 then
-		return nil
-	end
-	local result = heap[1]
-	local last = heap[#heap]
-	heap[#heap] = nil
+    if #heap == 0 then
+        return nil
+    end
+    local result = heap[1]
+    local last = heap[#heap]
+    heap[#heap] = nil
 
-	if #heap > 0 then
-		local index = 1
-		while true do
-			local left = index * 2
-			if left > #heap then
-				break
-			end
+    if #heap > 0 then
+        local index = 1
+        while true do
+            local left = index * 2
+            if left > #heap then
+                break
+            end
 
-			local right = left + 1
-			local smallest = left
-			if right <= #heap and heap[right].score < heap[left].score then
-				smallest = right
-			end
+            local right = left + 1
+            local smallest = left
+            if right <= #heap and heap[right].score < heap[left].score then
+                smallest = right
+            end
 
-			if last.score <= heap[smallest].score then
-				break
-			end
-			heap[index] = heap[smallest]
-			index = smallest
-		end
-		heap[index] = last
-	end
-	return result.triangleID
+            if last.score <= heap[smallest].score then
+                break
+            end
+            heap[index] = heap[smallest]
+            index = smallest
+        end
+        heap[index] = last
+    end
+    return result.triangleID
 end
 
 --- Find a terrain route through one compiled tile.
@@ -1362,162 +1362,162 @@ end
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 function LibNavMesh.FindPath(origin, destination, cost)
-	if not IsValidWorldPosition(origin) or not IsValidWorldPosition(destination) then
-		return nil, "INVALID_ARGUMENT", "origin and destination must include integer mapID and finite worldX/worldY coordinates"
-	end
+    if not IsValidWorldPosition(origin) or not IsValidWorldPosition(destination) then
+        return nil, "INVALID_ARGUMENT", "origin and destination must include integer mapID and finite worldX/worldY coordinates"
+    end
 
-	if cost ~= nil and cost ~= LibNavMesh.PathCost.PLANAR_DISTANCE and cost ~= LibNavMesh.PathCost.LEAST_ASCENT then
-		return nil, "INVALID_ARGUMENT", "cost must be a LibNavMesh.PathCost value"
-	end
+    if cost ~= nil and cost ~= LibNavMesh.PathCost.PLANAR_DISTANCE and cost ~= LibNavMesh.PathCost.LEAST_ASCENT then
+        return nil, "INVALID_ARGUMENT", "cost must be a LibNavMesh.PathCost value"
+    end
 
-	local leastAscent = cost == LibNavMesh.PathCost.LEAST_ASCENT
-	if origin.mapID ~= destination.mapID then
-		return nil, "NO_COVERAGE", "cross-map pathfinding is not implemented"
-	end
+    local leastAscent = cost == LibNavMesh.PathCost.LEAST_ASCENT
+    if origin.mapID ~= destination.mapID then
+        return nil, "NO_COVERAGE", "cross-map pathfinding is not implemented"
+    end
 
-	local tileY = floor(32 - origin.worldY / TILE_SIZE)
-	local tileX = floor(32 - origin.worldX / TILE_SIZE)
-	local mapTiles = compiledTiles[origin.mapID]
-	local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
-	if not tile then
-		return nil, "NO_COVERAGE", "compiled terrain for the origin tile is not loaded"
-	end
+    local tileY = floor(32 - origin.worldY / TILE_SIZE)
+    local tileX = floor(32 - origin.worldX / TILE_SIZE)
+    local mapTiles = compiledTiles[origin.mapID]
+    local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
+    if not tile then
+        return nil, "NO_COVERAGE", "compiled terrain for the origin tile is not loaded"
+    end
 
-	local destinationTileY = floor(32 - destination.worldY / TILE_SIZE)
-	local destinationTileX = floor(32 - destination.worldX / TILE_SIZE)
-	if destinationTileY ~= tileY or destinationTileX ~= tileX then
-		return nil, "NO_COVERAGE", "cross-tile pathfinding is not implemented"
-	end
+    local destinationTileY = floor(32 - destination.worldY / TILE_SIZE)
+    local destinationTileX = floor(32 - destination.worldX / TILE_SIZE)
+    if destinationTileY ~= tileY or destinationTileX ~= tileX then
+        return nil, "NO_COVERAGE", "cross-tile pathfinding is not implemented"
+    end
 
-	local originTriangleID = FindContainingTerrainTriangle(tile, origin)
-	local destinationTriangleID = FindContainingTerrainTriangle(tile, destination)
-	if not originTriangleID or not destinationTriangleID then
-		return nil, "NO_PATH", "one or both endpoints are not on present terrain"
-	end
+    local originTriangleID = FindContainingTerrainTriangle(tile, origin)
+    local destinationTriangleID = FindContainingTerrainTriangle(tile, destination)
+    if not originTriangleID or not destinationTriangleID then
+        return nil, "NO_PATH", "one or both endpoints are not on present terrain"
+    end
 
-	if originTriangleID == destinationTriangleID then
-		local allowed = IsFindPathDirectionAllowed(tile, originTriangleID, destination.worldX - origin.worldX, destination.worldY - origin.worldY)
-		if allowed == nil then
-			return nil, "NO_PATH", "terrain triangle has a missing height sample"
-		end
+    if originTriangleID == destinationTriangleID then
+        local allowed = IsFindPathDirectionAllowed(tile, originTriangleID, destination.worldX - origin.worldX, destination.worldY - origin.worldY)
+        if allowed == nil then
+            return nil, "NO_PATH", "terrain triangle has a missing height sample"
+        end
 
-		if not allowed then
-			return nil, "NO_PATH", "the route begins with a blocked uphill movement"
-		end
-		return CreatePathHandle({
-			{ mapID = origin.mapID, worldX = origin.worldX, worldY = origin.worldY },
-			{ mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY },
-		}), nil
-	end
+        if not allowed then
+            return nil, "NO_PATH", "the route begins with a blocked uphill movement"
+        end
+        return CreatePathHandle({
+            { mapID = origin.mapID, worldX = origin.worldX, worldY = origin.worldY },
+            { mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY },
+        }), nil
+    end
 
-	local gScore = {}
-	local fScore = {}
-	local cameFrom = {} --- @type table<integer, LibNavMesh.FindPathNeighbor>
-	local closed = {}
-	local heap = {}
-	gScore[originTriangleID] = 0
-	fScore[originTriangleID] = sqrt((destination.worldX - origin.worldX) ^ 2 + (destination.worldY - origin.worldY) ^ 2)
-	PushFindPathHeap(heap, originTriangleID, fScore[originTriangleID])
+    local gScore = {}
+    local fScore = {}
+    local cameFrom = {} --- @type table<integer, LibNavMesh.FindPathNeighbor>
+    local closed = {}
+    local heap = {}
+    gScore[originTriangleID] = 0
+    fScore[originTriangleID] = sqrt((destination.worldX - origin.worldX) ^ 2 + (destination.worldY - origin.worldY) ^ 2)
+    PushFindPathHeap(heap, originTriangleID, fScore[originTriangleID])
 
-	local goalTriangleID
-	while #heap > 0 do
-		local current = PopFindPathHeap(heap)
-		if not current then
-			break
-		end
+    local goalTriangleID
+    while #heap > 0 do
+        local current = PopFindPathHeap(heap)
+        if not current then
+            break
+        end
 
-		if current == destinationTriangleID then
-			goalTriangleID = current
-			break
-		end
+        if current == destinationTriangleID then
+            goalTriangleID = current
+            break
+        end
 
-		if not closed[current] then
-			closed[current] = true
+        if not closed[current] then
+            closed[current] = true
 
-			local currentWorldX, currentWorldY
-			if current == originTriangleID then
-				currentWorldX, currentWorldY = origin.worldX, origin.worldY
-			else
-				currentWorldX, currentWorldY = GetFindPathTriangleCentroid(tile, current)
-			end
+            local currentWorldX, currentWorldY
+            if current == originTriangleID then
+                currentWorldX, currentWorldY = origin.worldX, origin.worldY
+            else
+                currentWorldX, currentWorldY = GetFindPathTriangleCentroid(tile, current)
+            end
 
-			for _, neighbor in ipairs(GetFindPathNeighbors(tile, current)) do
-				local neighborID = neighbor.triangleID
-				if not closed[neighborID] then
-					local neighborWorldX, neighborWorldY
-					if neighborID == destinationTriangleID then
-						neighborWorldX, neighborWorldY = destination.worldX, destination.worldY
-					else
-						neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(tile, neighborID)
-					end
+            for _, neighbor in ipairs(GetFindPathNeighbors(tile, current)) do
+                local neighborID = neighbor.triangleID
+                if not closed[neighborID] then
+                    local neighborWorldX, neighborWorldY
+                    if neighborID == destinationTriangleID then
+                        neighborWorldX, neighborWorldY = destination.worldX, destination.worldY
+                    else
+                        neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(tile, neighborID)
+                    end
 
-					local firstX, firstY = neighbor.worldX - currentWorldX, neighbor.worldY - currentWorldY
-					local secondX, secondY = neighborWorldX - neighbor.worldX, neighborWorldY - neighbor.worldY
-					local currentAllowed = IsFindPathDirectionAllowed(tile, current, firstX, firstY)
-					local neighborAllowed = IsFindPathDirectionAllowed(tile, neighborID, secondX, secondY)
-					if currentAllowed == nil or neighborAllowed == nil then
-						return nil, "NO_PATH", "terrain triangle has a missing height sample"
-					end
+                    local firstX, firstY = neighbor.worldX - currentWorldX, neighbor.worldY - currentWorldY
+                    local secondX, secondY = neighborWorldX - neighbor.worldX, neighborWorldY - neighbor.worldY
+                    local currentAllowed = IsFindPathDirectionAllowed(tile, current, firstX, firstY)
+                    local neighborAllowed = IsFindPathDirectionAllowed(tile, neighborID, secondX, secondY)
+                    if currentAllowed == nil or neighborAllowed == nil then
+                        return nil, "NO_PATH", "terrain triangle has a missing height sample"
+                    end
 
-					if currentAllowed and neighborAllowed then
-						local stepCost = sqrt(firstX ^ 2 + firstY ^ 2) + sqrt(secondX ^ 2 + secondY ^ 2)
-						if leastAscent then
-							-- Add uphill gain on each triangle, mapping world X/Y to exported Z/X.
-							local currentGradientX, currentGradientZ = GetFindPathTriangleGradient(tile, current)
-							local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(tile, neighborID)
-							if currentGradientX == nil or currentGradientZ == nil or neighborGradientX == nil or neighborGradientZ == nil then
-								return nil, "NO_PATH", "terrain triangle has a missing height sample"
-							end
-							stepCost = stepCost + max(0, currentGradientX * firstY + currentGradientZ * firstX) + max(0, neighborGradientX * secondY + neighborGradientZ * secondX)
-						end
+                    if currentAllowed and neighborAllowed then
+                        local stepCost = sqrt(firstX ^ 2 + firstY ^ 2) + sqrt(secondX ^ 2 + secondY ^ 2)
+                        if leastAscent then
+                            -- Add uphill gain on each triangle, mapping world X/Y to exported Z/X.
+                            local currentGradientX, currentGradientZ = GetFindPathTriangleGradient(tile, current)
+                            local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(tile, neighborID)
+                            if currentGradientX == nil or currentGradientZ == nil or neighborGradientX == nil or neighborGradientZ == nil then
+                                return nil, "NO_PATH", "terrain triangle has a missing height sample"
+                            end
+                            stepCost = stepCost + max(0, currentGradientX * firstY + currentGradientZ * firstX) + max(0, neighborGradientX * secondY + neighborGradientZ * secondX)
+                        end
 
-						local tentative = gScore[current] + stepCost
-						if not gScore[neighborID] or tentative < gScore[neighborID] then
-							cameFrom[neighborID] = {
-								triangleID = current,
-								worldX = neighbor.worldX,
-								worldY = neighbor.worldY,
-							}
-							gScore[neighborID] = tentative
-							local neighborToGoalX = destination.worldX - neighborWorldX
-							local neighborToGoalY = destination.worldY - neighborWorldY
-							fScore[neighborID] = tentative + sqrt(neighborToGoalX * neighborToGoalX + neighborToGoalY * neighborToGoalY)
-							PushFindPathHeap(heap, neighborID, fScore[neighborID])
-						end
-					end
-				end
-			end
-		end
-	end
+                        local tentative = gScore[current] + stepCost
+                        if not gScore[neighborID] or tentative < gScore[neighborID] then
+                            cameFrom[neighborID] = {
+                                triangleID = current,
+                                worldX = neighbor.worldX,
+                                worldY = neighbor.worldY,
+                            }
+                            gScore[neighborID] = tentative
+                            local neighborToGoalX = destination.worldX - neighborWorldX
+                            local neighborToGoalY = destination.worldY - neighborWorldY
+                            fScore[neighborID] = tentative + sqrt(neighborToGoalX * neighborToGoalX + neighborToGoalY * neighborToGoalY)
+                            PushFindPathHeap(heap, neighborID, fScore[neighborID])
+                        end
+                    end
+                end
+            end
+        end
+    end
 
-	if not goalTriangleID then
-		return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
-	end
+    if not goalTriangleID then
+        return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
+    end
 
-	local reversedPath = {
-		{ mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY },
-	}
-	local current = goalTriangleID
-	while current ~= originTriangleID do
-		local previous = cameFrom[current]
-		reversedPath[#reversedPath + 1] = {
-			mapID = origin.mapID, worldX = previous.worldX, worldY = previous.worldY,
-		}
-		current = previous.triangleID
+    local reversedPath = {
+        { mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY },
+    }
+    local current = goalTriangleID
+    while current ~= originTriangleID do
+        local previous = cameFrom[current]
+        reversedPath[#reversedPath + 1] = {
+            mapID = origin.mapID, worldX = previous.worldX, worldY = previous.worldY,
+        }
+        current = previous.triangleID
 
-		if current ~= originTriangleID then
-			local worldX, worldY = GetFindPathTriangleCentroid(tile, current)
-			reversedPath[#reversedPath + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
-		end
-	end
+        if current ~= originTriangleID then
+            local worldX, worldY = GetFindPathTriangleCentroid(tile, current)
+            reversedPath[#reversedPath + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
+        end
+    end
 
-	local path = {
-		{ mapID = origin.mapID, worldX = origin.worldX, worldY = origin.worldY },
-	}
-	for index = #reversedPath, 1, -1 do
-		path[#path + 1] = reversedPath[index]
-	end
-	return CreatePathHandle(path), nil
+    local path = {
+        { mapID = origin.mapID, worldX = origin.worldX, worldY = origin.worldY },
+    }
+    for index = #reversedPath, 1, -1 do
+        path[#path + 1] = reversedPath[index]
+    end
+    return CreatePathHandle(path), nil
 end
 
 --- Return the perpendicular distance from a point to a finite segment.
@@ -1526,86 +1526,86 @@ end
 --- @param endPoint LibNavMesh.WorldPosition Segment end.
 --- @return number distance Perpendicular or endpoint distance.
 local function PointToSegmentDistance(point, startPoint, endPoint)
-	local deltaX = endPoint.worldX - startPoint.worldX
-	local deltaY = endPoint.worldY - startPoint.worldY
-	local lengthSquared = deltaX * deltaX + deltaY * deltaY
-	if lengthSquared <= 0.000001 then
-		deltaX = point.worldX - startPoint.worldX
-		deltaY = point.worldY - startPoint.worldY
-		return sqrt(deltaX * deltaX + deltaY * deltaY)
-	end
+    local deltaX = endPoint.worldX - startPoint.worldX
+    local deltaY = endPoint.worldY - startPoint.worldY
+    local lengthSquared = deltaX * deltaX + deltaY * deltaY
+    if lengthSquared <= 0.000001 then
+        deltaX = point.worldX - startPoint.worldX
+        deltaY = point.worldY - startPoint.worldY
+        return sqrt(deltaX * deltaX + deltaY * deltaY)
+    end
 
-	local projection = ((point.worldX - startPoint.worldX) * deltaX + (point.worldY - startPoint.worldY) * deltaY) / lengthSquared
-	projection = max(0, min(1, projection))
-	deltaX = point.worldX - (startPoint.worldX + projection * deltaX)
-	deltaY = point.worldY - (startPoint.worldY + projection * deltaY)
-	return sqrt(deltaX * deltaX + deltaY * deltaY)
+    local projection = ((point.worldX - startPoint.worldX) * deltaX + (point.worldY - startPoint.worldY) * deltaY) / lengthSquared
+    projection = max(0, min(1, projection))
+    deltaX = point.worldX - (startPoint.worldX + projection * deltaX)
+    deltaY = point.worldY - (startPoint.worldY + projection * deltaY)
+    return sqrt(deltaX * deltaX + deltaY * deltaY)
 end
 
 --- Reduce a route polyline for lightweight World Map rendering.
 --- @param path LibNavMesh.Waypoints Complete route waypoints.
 --- @return LibNavMesh.Waypoints simplifiedPath Display-friendly route polyline.
 SimplifyPathForOverlay = function(path)
-	if #path <= 2 then
-		return path
-	end
+    if #path <= 2 then
+        return path
+    end
 
-	local keep = {}
+    local keep = {}
 
-	local function SimplifyRange(startIndex, endIndex)
-		if endIndex - startIndex <= 1 then
-			return
-		end
+    local function SimplifyRange(startIndex, endIndex)
+        if endIndex - startIndex <= 1 then
+            return
+        end
 
-		local maximumDistance = -1
-		local furthestIndex
-		for index = startIndex + 1, endIndex - 1 do
-			local distance = PointToSegmentDistance(path[index], path[startIndex], path[endIndex])
-			if distance > maximumDistance then
-				maximumDistance = distance
-				furthestIndex = index
-			end
-		end
+        local maximumDistance = -1
+        local furthestIndex
+        for index = startIndex + 1, endIndex - 1 do
+            local distance = PointToSegmentDistance(path[index], path[startIndex], path[endIndex])
+            if distance > maximumDistance then
+                maximumDistance = distance
+                furthestIndex = index
+            end
+        end
 
-		if furthestIndex and maximumDistance > 2.5 then
-			keep[furthestIndex] = true
-			SimplifyRange(startIndex, furthestIndex)
-			SimplifyRange(furthestIndex, endIndex)
-		end
-	end
+        if furthestIndex and maximumDistance > 2.5 then
+            keep[furthestIndex] = true
+            SimplifyRange(startIndex, furthestIndex)
+            SimplifyRange(furthestIndex, endIndex)
+        end
+    end
 
-	SimplifyRange(1, #path)
+    SimplifyRange(1, #path)
 
-	local simplified = { path[1] }
-	for index = 2, #path - 1 do
-		if keep[index] then
-			simplified[#simplified + 1] = path[index]
-		end
-	end
-	simplified[#simplified + 1] = path[#path]
+    local simplified = { path[1] }
+    for index = 2, #path - 1 do
+        if keep[index] then
+            simplified[#simplified + 1] = path[index]
+        end
+    end
+    simplified[#simplified + 1] = path[#path]
 
-	-- Skip short route vertices and join the retained points into longer segments.
-	local minimumSegmentLength = 4
-	local lengthFiltered = { simplified[1] }
-	for index = 2, #simplified - 1 do
-		local previous = lengthFiltered[#lengthFiltered]
-		local deltaX = simplified[index].worldX - previous.worldX
-		local deltaY = simplified[index].worldY - previous.worldY
-		if sqrt(deltaX * deltaX + deltaY * deltaY) >= minimumSegmentLength then
-			lengthFiltered[#lengthFiltered + 1] = simplified[index]
-		end
-	end
+    -- Skip short route vertices and join the retained points into longer segments.
+    local minimumSegmentLength = 4
+    local lengthFiltered = { simplified[1] }
+    for index = 2, #simplified - 1 do
+        local previous = lengthFiltered[#lengthFiltered]
+        local deltaX = simplified[index].worldX - previous.worldX
+        local deltaY = simplified[index].worldY - previous.worldY
+        if sqrt(deltaX * deltaX + deltaY * deltaY) >= minimumSegmentLength then
+            lengthFiltered[#lengthFiltered + 1] = simplified[index]
+        end
+    end
 
-	local finalPoint = simplified[#simplified]
-	local previous = lengthFiltered[#lengthFiltered]
-	local deltaX = finalPoint.worldX - previous.worldX
-	local deltaY = finalPoint.worldY - previous.worldY
-	if sqrt(deltaX * deltaX + deltaY * deltaY) >= minimumSegmentLength or #lengthFiltered == 1 then
-		lengthFiltered[#lengthFiltered + 1] = finalPoint
-	elseif lengthFiltered[#lengthFiltered] ~= finalPoint then
-		lengthFiltered[#lengthFiltered] = finalPoint
-	end
-	return lengthFiltered
+    local finalPoint = simplified[#simplified]
+    local previous = lengthFiltered[#lengthFiltered]
+    local deltaX = finalPoint.worldX - previous.worldX
+    local deltaY = finalPoint.worldY - previous.worldY
+    if sqrt(deltaX * deltaX + deltaY * deltaY) >= minimumSegmentLength or #lengthFiltered == 1 then
+        lengthFiltered[#lengthFiltered + 1] = finalPoint
+    elseif lengthFiltered[#lengthFiltered] ~= finalPoint then
+        lengthFiltered[#lengthFiltered] = finalPoint
+    end
+    return lengthFiltered
 end
 
 --- Display a route as an independent World Map overlay.
@@ -1614,22 +1614,22 @@ end
 --- @return LibNavMesh.PathDisplayErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 function LibNavMesh.ShowPath(path)
-	local snapshot, errorCode, message = SnapshotPathForDisplay(path)
-	if not snapshot then
-		return nil, errorCode, message
-	end
+    local snapshot, errorCode, message = SnapshotPathForDisplay(path)
+    if not snapshot then
+        return nil, errorCode, message
+    end
 
-	local provider = GetPathOverlayProvider()
-	if not provider then
-		return nil, "UI_UNAVAILABLE", "the World Map canvas is unavailable"
-	end
-	local handle = {} --- @type LibNavMesh.PathDisplayHandle
-	local overlay = table.remove(unusedPathOverlays) or { pathSegmentTextures = {}, pathCapTextures = {} }
-	overlay.path = path
-	overlay.invalidPathWarning = nil
-	pathOverlays[handle] = overlay
-	provider:RefreshAllData()
-	return handle
+    local provider = GetPathOverlayProvider()
+    if not provider then
+        return nil, "UI_UNAVAILABLE", "the World Map canvas is unavailable"
+    end
+    local handle = {} --- @type LibNavMesh.PathDisplayHandle
+    local overlay = table.remove(unusedPathOverlays) or { pathSegmentTextures = {}, pathCapTextures = {} }
+    overlay.path = path
+    overlay.invalidPathWarning = nil
+    pathOverlays[handle] = overlay
+    provider:RefreshAllData()
+    return handle
 end
 
 --- Refresh all displays of a path after editing its waypoints.
@@ -1638,20 +1638,20 @@ end
 --- @return "INVALID_ARGUMENT"? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 function LibNavMesh.RefreshPath(path)
-	local snapshot, errorCode, message = SnapshotPathForDisplay(path)
-	if not snapshot then
-		return nil, errorCode, message
-	end
+    local snapshot, errorCode, message = SnapshotPathForDisplay(path)
+    if not snapshot then
+        return nil, errorCode, message
+    end
 
-	if pathOverlayProvider then
-		for _, overlay in pairs(pathOverlays) do
-			if overlay.path == path then
-				pathOverlayProvider:RefreshAllData()
-				break
-			end
-		end
-	end
-	return true
+    if pathOverlayProvider then
+        for _, overlay in pairs(pathOverlays) do
+            if overlay.path == path then
+                pathOverlayProvider:RefreshAllData()
+                break
+            end
+        end
+    end
+    return true
 end
 
 --- Remove one independently displayed World Map overlay.
@@ -1660,19 +1660,19 @@ end
 --- @return LibNavMesh.PathDisplayErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 function LibNavMesh.HidePath(handle)
-	local overlay = pathOverlays[handle]
-	if not overlay then
-		return nil, "INVALID_ARGUMENT", "path handle is unknown or already removed"
-	end
-	pathOverlays[handle] = nil
+    local overlay = pathOverlays[handle]
+    if not overlay then
+        return nil, "INVALID_ARGUMENT", "path handle is unknown or already removed"
+    end
+    pathOverlays[handle] = nil
 
-	if overlay.pathView then
-		overlay.pathView:Hide()
-	end
-	overlay.path = nil
-	overlay.invalidPathWarning = nil
-	unusedPathOverlays[#unusedPathOverlays + 1] = overlay
-	return true
+    if overlay.pathView then
+        overlay.pathView:Hide()
+    end
+    overlay.path = nil
+    overlay.invalidPathWarning = nil
+    unusedPathOverlays[#unusedPathOverlays + 1] = overlay
+    return true
 end
 
 --- Find and display a route between two exported world positions.
@@ -1682,270 +1682,270 @@ end
 --- @return LibNavMesh.FindPathErrorCode|LibNavMesh.SetDestinationErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 function LibNavMesh.SetPath(origin, destination)
-	local path, errorCode, errorMessage = LibNavMesh.FindPath(origin, destination)
-	if not path then
-		return nil, errorCode, errorMessage
-	end
+    local path, errorCode, errorMessage = LibNavMesh.FindPath(origin, destination)
+    if not path then
+        return nil, errorCode, errorMessage
+    end
 
-	local handle, displayError, displayMessage = LibNavMesh.ShowPath(path)
-	if not handle then
-		return nil, displayError, displayMessage
-	end
-	LibNavMesh.ClearDestination()
-	legacyPathHandle = handle
-	return true
+    local handle, displayError, displayMessage = LibNavMesh.ShowPath(path)
+    if not handle then
+        return nil, displayError, displayMessage
+    end
+    LibNavMesh.ClearDestination()
+    legacyPathHandle = handle
+    return true
 end
 
 ------------------------------------------------------------------------------------------------------------------------
 -- Debugging and testing region
 ------------------------------------------------------------------------------------------------------------------------
 if LibNavMesh.DEBUG then
-	local DebugProfileStop = debugprofilestop
-	local debugPathHandle --- @type LibNavMesh.PathDisplayHandle?
+    local DebugProfileStop = debugprofilestop
+    local debugPathHandle --- @type LibNavMesh.PathDisplayHandle?
 
-	--- Clear the debug-only route.
-	local function ClearDebugOverlay()
-		if debugPathHandle then
-			LibNavMesh.HidePath(debugPathHandle)
-			debugPathHandle = nil
-		end
-	end
+    --- Clear the debug-only route.
+    local function ClearDebugOverlay()
+        if debugPathHandle then
+            LibNavMesh.HidePath(debugPathHandle)
+            debugPathHandle = nil
+        end
+    end
 
-	--- Display a debug route without affecting other consumers.
-	--- @param path LibNavMesh.PathHandle Route to display.
-	--- @return boolean? success True on success.
-	--- @return LibNavMesh.SetDestinationErrorCode? errorCode Stable failure code.
-	--- @return string? message Diagnostic failure message.
-	local function SetDebugPath(path)
-		local handle, errorCode, message = LibNavMesh.ShowPath(path)
-		if not handle then
-			return nil, errorCode, message
-		end
-		ClearDebugOverlay()
-		debugPathHandle = handle
-		return true
-	end
+    --- Display a debug route without affecting other consumers.
+    --- @param path LibNavMesh.PathHandle Route to display.
+    --- @return boolean? success True on success.
+    --- @return LibNavMesh.SetDestinationErrorCode? errorCode Stable failure code.
+    --- @return string? message Diagnostic failure message.
+    local function SetDebugPath(path)
+        local handle, errorCode, message = LibNavMesh.ShowPath(path)
+        if not handle then
+            return nil, errorCode, message
+        end
+        ClearDebugOverlay()
+        debugPathHandle = handle
+        return true
+    end
 
-	--- Interpolated height and presence at a point on a compiled terrain triangle.
-	--- @class LibNavMesh.CompiledTerrainSample
-	--- @field triangleID integer Zero-based canonical triangle ID.
-	--- @field gridX number Fractional grid coordinate in exported X.
-	--- @field gridZ number Fractional grid coordinate in exported Z.
-	--- @field height number? Interpolated exported height, or nil if a corner sample is absent.
-	--- @field surfaceSlopeDegrees number? Unsigned steepest angle of the triangle surface.
-	--- @field present boolean Whether the triangle exists in the source terrain.
+    --- Interpolated height and presence at a point on a compiled terrain triangle.
+    --- @class LibNavMesh.CompiledTerrainSample
+    --- @field triangleID integer Zero-based canonical triangle ID.
+    --- @field gridX number Fractional grid coordinate in exported X.
+    --- @field gridZ number Fractional grid coordinate in exported Z.
+    --- @field height number? Interpolated exported height, or nil if a corner sample is absent.
+    --- @field surfaceSlopeDegrees number? Unsigned steepest angle of the triangle surface.
+    --- @field present boolean Whether the triangle exists in the source terrain.
 
-	--- Canonical triangle corner coordinates within a two-by-two grid cell.
-	--- @type integer[][][]
-	local TRIANGLE_PATTERNS = {
-		{ { 1, 1 }, { 2, 0 }, { 2, 2 } },
-		{ { 0, 2 }, { 1, 1 }, { 2, 2 } },
-		{ { 0, 0 }, { 0, 2 }, { 1, 1 } },
-		{ { 0, 0 }, { 1, 1 }, { 2, 0 } },
-	}
+    --- Canonical triangle corner coordinates within a two-by-two grid cell.
+    --- @type integer[][][]
+    local TRIANGLE_PATTERNS = {
+        { { 1, 1 }, { 2, 0 }, { 2, 2 } },
+        { { 0, 2 }, { 1, 1 }, { 2, 2 } },
+        { { 0, 0 }, { 0, 2 }, { 1, 1 } },
+        { { 0, 0 }, { 1, 1 }, { 2, 0 } },
+    }
 
-	--- Query the registered terrain triangle beneath an exported world position.
-	--- @param worldPosition LibNavMesh.WorldPosition Planar exported position.
-	--- @return LibNavMesh.CompiledTerrainSample? sample Interpolated terrain sample, or nil on failure.
-	--- @return string? errorMessage Why the position could not be sampled.
-	local function QueryCompiledTerrain(worldPosition)
-		local tileY = floor(32 - worldPosition.worldY / TILE_SIZE)
-		local tileX = floor(32 - worldPosition.worldX / TILE_SIZE)
-		local mapTiles = compiledTiles[worldPosition.mapID]
-		local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
-		if not tile then
-			return nil, string.format("compiled tile_%d_%d is not loaded for map ID %d", tileY, tileX, worldPosition.mapID)
-		end
+    --- Query the registered terrain triangle beneath an exported world position.
+    --- @param worldPosition LibNavMesh.WorldPosition Planar exported position.
+    --- @return LibNavMesh.CompiledTerrainSample? sample Interpolated terrain sample, or nil on failure.
+    --- @return string? errorMessage Why the position could not be sampled.
+    local function QueryCompiledTerrain(worldPosition)
+        local tileY = floor(32 - worldPosition.worldY / TILE_SIZE)
+        local tileX = floor(32 - worldPosition.worldX / TILE_SIZE)
+        local mapTiles = compiledTiles[worldPosition.mapID]
+        local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
+        if not tile then
+            return nil, string.format("compiled tile_%d_%d is not loaded for map ID %d", tileY, tileX, worldPosition.mapID)
+        end
 
-		local gridX = (worldPosition.worldY - tile.originX) / tile.gridStep
-		local gridZ = (worldPosition.worldX - tile.originZ) / tile.gridStep
-		local gridTolerance = 0.0001
-		local outsideGrid = gridX < -gridTolerance or gridX > TILE_GRID_SIDE - 1 + gridTolerance
-			or gridZ < -gridTolerance or gridZ > TILE_GRID_SIDE - 1 + gridTolerance
-		if outsideGrid then
-			return nil, "position falls outside the compiled tile grid"
-		end
-		gridX = max(0, min(TILE_GRID_SIDE - 1, gridX))
-		gridZ = max(0, min(TILE_GRID_SIDE - 1, gridZ))
+        local gridX = (worldPosition.worldY - tile.originX) / tile.gridStep
+        local gridZ = (worldPosition.worldX - tile.originZ) / tile.gridStep
+        local gridTolerance = 0.0001
+        local outsideGrid = gridX < -gridTolerance or gridX > TILE_GRID_SIDE - 1 + gridTolerance
+            or gridZ < -gridTolerance or gridZ > TILE_GRID_SIDE - 1 + gridTolerance
+        if outsideGrid then
+            return nil, "position falls outside the compiled tile grid"
+        end
+        gridX = max(0, min(TILE_GRID_SIDE - 1, gridX))
+        gridZ = max(0, min(TILE_GRID_SIDE - 1, gridZ))
 
-		local cellX = min(floor(gridX / 2), TILE_CELLS_PER_AXIS - 1)
-		local cellZ = min(floor(gridZ / 2), TILE_CELLS_PER_AXIS - 1)
-		local localX = gridX - cellX * 2
-		local localZ = gridZ - cellZ * 2
-		local selectedSample --- @type LibNavMesh.CompiledTerrainSample?
-		local selectedScore = -1
-		for triangleType, pattern in ipairs(TRIANGLE_PATTERNS) do
-			local a = pattern[1]
-			local b = pattern[2]
-			local c = pattern[3]
-			local weightA, weightB, weightC = GetTriangleWeights(localX, localZ, a, b, c)
-			if weightA ~= nil then
-				local triangleID = (triangleType - 1) * TILE_TRIANGLES_PER_TYPE + cellZ * TILE_CELLS_PER_AXIS + cellX
-				local present = FindPathTriangleIsPresent(tile, triangleID)
-				local heightA = GetHeightSample(tile, cellX * 2 + a[1], cellZ * 2 + a[2])
-				local heightB = GetHeightSample(tile, cellX * 2 + b[1], cellZ * 2 + b[2])
-				local heightC = GetHeightSample(tile, cellX * 2 + c[1], cellZ * 2 + c[2])
-				local height
-				local surfaceSlopeDegrees
-				if heightA ~= nil and heightB ~= nil and heightC ~= nil then
-					height = weightA * heightA + weightB * heightB + weightC * heightC
-					local deltaAX = (b[1] - a[1]) * tile.gridStep
-					local deltaAZ = (b[2] - a[2]) * tile.gridStep
-					local deltaBX = (c[1] - a[1]) * tile.gridStep
-					local deltaBZ = (c[2] - a[2]) * tile.gridStep
-					local deltaAH = heightB - heightA
-					local deltaBH = heightC - heightA
-					local determinant = deltaAX * deltaBZ - deltaBX * deltaAZ
-					local gradientX = (deltaAH * deltaBZ - deltaBH * deltaAZ) / determinant
-					local gradientZ = (deltaAX * deltaBH - deltaBX * deltaAH) / determinant
-					surfaceSlopeDegrees = deg(atan(sqrt(gradientX * gradientX + gradientZ * gradientZ)))
-				end
+        local cellX = min(floor(gridX / 2), TILE_CELLS_PER_AXIS - 1)
+        local cellZ = min(floor(gridZ / 2), TILE_CELLS_PER_AXIS - 1)
+        local localX = gridX - cellX * 2
+        local localZ = gridZ - cellZ * 2
+        local selectedSample --- @type LibNavMesh.CompiledTerrainSample?
+        local selectedScore = -1
+        for triangleType, pattern in ipairs(TRIANGLE_PATTERNS) do
+            local a = pattern[1]
+            local b = pattern[2]
+            local c = pattern[3]
+            local weightA, weightB, weightC = GetTriangleWeights(localX, localZ, a, b, c)
+            if weightA ~= nil then
+                local triangleID = (triangleType - 1) * TILE_TRIANGLES_PER_TYPE + cellZ * TILE_CELLS_PER_AXIS + cellX
+                local present = FindPathTriangleIsPresent(tile, triangleID)
+                local heightA = GetHeightSample(tile, cellX * 2 + a[1], cellZ * 2 + a[2])
+                local heightB = GetHeightSample(tile, cellX * 2 + b[1], cellZ * 2 + b[2])
+                local heightC = GetHeightSample(tile, cellX * 2 + c[1], cellZ * 2 + c[2])
+                local height
+                local surfaceSlopeDegrees
+                if heightA ~= nil and heightB ~= nil and heightC ~= nil then
+                    height = weightA * heightA + weightB * heightB + weightC * heightC
+                    local deltaAX = (b[1] - a[1]) * tile.gridStep
+                    local deltaAZ = (b[2] - a[2]) * tile.gridStep
+                    local deltaBX = (c[1] - a[1]) * tile.gridStep
+                    local deltaBZ = (c[2] - a[2]) * tile.gridStep
+                    local deltaAH = heightB - heightA
+                    local deltaBH = heightC - heightA
+                    local determinant = deltaAX * deltaBZ - deltaBX * deltaAZ
+                    local gradientX = (deltaAH * deltaBZ - deltaBH * deltaAZ) / determinant
+                    local gradientZ = (deltaAX * deltaBH - deltaBX * deltaAH) / determinant
+                    surfaceSlopeDegrees = deg(atan(sqrt(gradientX * gradientX + gradientZ * gradientZ)))
+                end
 
-				-- Prefer present triangles, then those with complete height samples at shared boundaries.
-				local score = (present and 2 or 0) + (height ~= nil and 1 or 0)
-				if score > selectedScore then
-					selectedScore = score
-					selectedSample = {
-						triangleID = triangleID,
-						gridX = gridX,
-						gridZ = gridZ,
-						height = height,
-						surfaceSlopeDegrees = surfaceSlopeDegrees,
-						present = present,
-					}
-				end
-			end
-		end
+                -- Prefer present triangles, then those with complete height samples at shared boundaries.
+                local score = (present and 2 or 0) + (height ~= nil and 1 or 0)
+                if score > selectedScore then
+                    selectedScore = score
+                    selectedSample = {
+                        triangleID = triangleID,
+                        gridX = gridX,
+                        gridZ = gridZ,
+                        height = height,
+                        surfaceSlopeDegrees = surfaceSlopeDegrees,
+                        present = present,
+                    }
+                end
+            end
+        end
 
-		if not selectedSample then
-			return nil, "position did not map to a canonical terrain triangle"
-		end
-		return selectedSample
-	end
+        if not selectedSample then
+            return nil, "position did not map to a canonical terrain triangle"
+        end
+        return selectedSample
+    end
 
-	--- Print the player's map and world coordinates and their expected ADT tile.
-	--- @return LibNavMesh.WorldPosition? worldPosition Current player position, or nil when unavailable.
-	local function PrintPlayerPosition()
-		local uiMapID = GetBestMapForUnit("player")
-		local uiMapPosition = uiMapID and GetPlayerMapPosition(uiMapID, "player")
-		local worldPosition = GetPlayerWorldPosition()
-		if not uiMapID or not uiMapPosition or not worldPosition then
-			print("LibNavMesh: the player's current map position is unavailable.")
-			return nil
-		end
+    --- Print the player's map and world coordinates and their expected ADT tile.
+    --- @return LibNavMesh.WorldPosition? worldPosition Current player position, or nil when unavailable.
+    local function PrintPlayerPosition()
+        local uiMapID = GetBestMapForUnit("player")
+        local uiMapPosition = uiMapID and GetPlayerMapPosition(uiMapID, "player")
+        local worldPosition = GetPlayerWorldPosition()
+        if not uiMapID or not uiMapPosition or not worldPosition then
+            print("LibNavMesh: the player's current map position is unavailable.")
+            return nil
+        end
 
-		local viewerTileX = floor(32 - worldPosition.worldY / TILE_SIZE)
-		local viewerTileY = floor(32 - worldPosition.worldX / TILE_SIZE)
-		print(string.format("LibNavMesh: UIMapID=%d mapID=%d local x=%.6f y=%.6f", uiMapID, worldPosition.mapID, uiMapPosition.x, uiMapPosition.y))
-		print(string.format("LibNavMesh: worldX=%.3f worldY=%.3f candidate tile=adt_%d_%d.obj", worldPosition.worldX, worldPosition.worldY, viewerTileX, viewerTileY))
+        local viewerTileX = floor(32 - worldPosition.worldY / TILE_SIZE)
+        local viewerTileY = floor(32 - worldPosition.worldX / TILE_SIZE)
+        print(string.format("LibNavMesh: UIMapID=%d mapID=%d local x=%.6f y=%.6f", uiMapID, worldPosition.mapID, uiMapPosition.x, uiMapPosition.y))
+        print(string.format("LibNavMesh: worldX=%.3f worldY=%.3f candidate tile=adt_%d_%d.obj", worldPosition.worldX, worldPosition.worldY, viewerTileX, viewerTileY))
 
-		local mapTiles = compiledTiles[worldPosition.mapID]
-		local compiledTile = mapTiles and mapTiles[viewerTileX .. "_" .. viewerTileY]
-		if compiledTile then
-			print(string.format("LibNavMesh: tile data loaded; terrain triangles=%d/%d", compiledTile.triangleCount, compiledTile.triangleSlots))
-		else
-			print("LibNavMesh: candidate tile data is not loaded.")
-		end
+        local mapTiles = compiledTiles[worldPosition.mapID]
+        local compiledTile = mapTiles and mapTiles[viewerTileX .. "_" .. viewerTileY]
+        if compiledTile then
+            print(string.format("LibNavMesh: tile data loaded; terrain triangles=%d/%d", compiledTile.triangleCount, compiledTile.triangleSlots))
+        else
+            print("LibNavMesh: candidate tile data is not loaded.")
+        end
 
-		local roundTripPosition = GetUIMapPosition(worldPosition, uiMapID)
-		if roundTripPosition then
-			print(string.format("LibNavMesh: world-to-local round-trip delta x=%+.8f y=%+.8f", roundTripPosition.x - uiMapPosition.x, roundTripPosition.y - uiMapPosition.y))
-		else
-			print("LibNavMesh: world-to-local round trip is unavailable for this UI map.")
-		end
+        local roundTripPosition = GetUIMapPosition(worldPosition, uiMapID)
+        if roundTripPosition then
+            print(string.format("LibNavMesh: world-to-local round-trip delta x=%+.8f y=%+.8f", roundTripPosition.x - uiMapPosition.x, roundTripPosition.y - uiMapPosition.y))
+        else
+            print("LibNavMesh: world-to-local round trip is unavailable for this UI map.")
+        end
 
-		return worldPosition
-	end
+        return worldPosition
+    end
 
-	--- Run in-game commands for testing coordinates and the path overlay.
-	--- @param message string Command text passed by SlashCmdList.
-	local function HandleLibNavMeshSlashCommand(message)
-		if message == "sample" then
-			local worldPosition = PrintPlayerPosition()
-			if not worldPosition then
-				return
-			end
+    --- Run in-game commands for testing coordinates and the path overlay.
+    --- @param message string Command text passed by SlashCmdList.
+    local function HandleLibNavMeshSlashCommand(message)
+        if message == "sample" then
+            local worldPosition = PrintPlayerPosition()
+            if not worldPosition then
+                return
+            end
 
-			local sample, errorMessage = QueryCompiledTerrain(worldPosition)
-			if not sample then
-				print("LibNavMesh: terrain sample failed: " .. tostring(errorMessage))
-				return
-			end
+            local sample, errorMessage = QueryCompiledTerrain(worldPosition)
+            if not sample then
+                print("LibNavMesh: terrain sample failed: " .. tostring(errorMessage))
+                return
+            end
 
-			local heightText = sample.height and string.format("%.3f", sample.height) or "unavailable"
-			local slopeText = sample.surfaceSlopeDegrees and string.format("%.2f", sample.surfaceSlopeDegrees) or "unavailable"
-			print(string.format(
-				"LibNavMesh: sample grid=(%.3f,%.3f) triangle=%d height=%s surface-slope=%s degrees present=%s",
-				sample.gridX,
-				sample.gridZ,
-				sample.triangleID,
-				heightText,
-				slopeText,
-				sample.present and "yes" or "no"
-			))
-		elseif message == "route" or message:match("^route%s") then
-			local argument = message:match("^route%s*(.-)%s*$"):lower()
-			local cost
-			if argument == "" or argument == "planar" then
-				cost = LibNavMesh.PathCost.PLANAR_DISTANCE
-			elseif argument == "ascent" then
-				cost = LibNavMesh.PathCost.LEAST_ASCENT
-			else
-				print("Usage: /libnavmesh route [planar | ascent]")
-				return
-			end
+            local heightText = sample.height and string.format("%.3f", sample.height) or "unavailable"
+            local slopeText = sample.surfaceSlopeDegrees and string.format("%.2f", sample.surfaceSlopeDegrees) or "unavailable"
+            print(string.format(
+                "LibNavMesh: sample grid=(%.3f,%.3f) triangle=%d height=%s surface-slope=%s degrees present=%s",
+                sample.gridX,
+                sample.gridZ,
+                sample.triangleID,
+                heightText,
+                slopeText,
+                sample.present and "yes" or "no"
+            ))
+        elseif message == "route" or message:match("^route%s") then
+            local argument = message:match("^route%s*(.-)%s*$"):lower()
+            local cost
+            if argument == "" or argument == "planar" then
+                cost = LibNavMesh.PathCost.PLANAR_DISTANCE
+            elseif argument == "ascent" then
+                cost = LibNavMesh.PathCost.LEAST_ASCENT
+            else
+                print("Usage: /libnavmesh route [planar | ascent]")
+                return
+            end
 
-			local origin = {
-				mapID = 0,
-				worldX = -9117.619,
-				worldY = -443.988,
-			}
-			local destination = {
-				mapID = 0,
-				worldX = -9249.615,
-				worldY = -505.066,
-			}
-			local startedAt = DebugProfileStop()
-			local path, errorCode, errorMessage = LibNavMesh.FindPath(origin, destination, cost)
-			local findElapsedMilliseconds = DebugProfileStop() - startedAt
-			if not path then
-				print(string.format("LibNavMesh route failed after %.3f ms: %s: %s", findElapsedMilliseconds, tostring(errorCode), tostring(errorMessage)))
-				return
-			end
+            local origin = {
+                mapID = 0,
+                worldX = -9117.619,
+                worldY = -443.988,
+            }
+            local destination = {
+                mapID = 0,
+                worldX = -9249.615,
+                worldY = -505.066,
+            }
+            local startedAt = DebugProfileStop()
+            local path, errorCode, errorMessage = LibNavMesh.FindPath(origin, destination, cost)
+            local findElapsedMilliseconds = DebugProfileStop() - startedAt
+            if not path then
+                print(string.format("LibNavMesh route failed after %.3f ms: %s: %s", findElapsedMilliseconds, tostring(errorCode), tostring(errorMessage)))
+                return
+            end
 
-			local waypoints = assert(LibNavMesh.GetPathWaypoints(path))
-			local displayPath = SimplifyPathForOverlay(waypoints)
-			local overlayStartedAt = DebugProfileStop()
-			local success, overlayErrorCode, overlayErrorMessage = SetDebugPath(path)
-			local overlayElapsedMilliseconds = DebugProfileStop() - overlayStartedAt
-			if not success then
-				print(string.format("LibNavMesh overlay failed after %.3f ms: %s: %s", overlayElapsedMilliseconds, tostring(overlayErrorCode), tostring(overlayErrorMessage)))
-				return
-			end
-			print(string.format("LibNavMesh route: origin=(%.3f, %.3f) destination=(%.3f, %.3f)", origin.worldX, origin.worldY, destination.worldX, destination.worldY))
-			print(string.format("LibNavMesh route: cost=%s; FindPath=%.3f ms; full waypoints=%d; route segments=%d", cost, findElapsedMilliseconds, #waypoints, max(0, #waypoints - 1)))
-			print(string.format("LibNavMesh route: displayed waypoints=%d; displayed segments=%d; overlay=%.3f ms", #displayPath, max(0, #displayPath - 1), overlayElapsedMilliseconds))
+            local waypoints = assert(LibNavMesh.GetPathWaypoints(path))
+            local displayPath = SimplifyPathForOverlay(waypoints)
+            local overlayStartedAt = DebugProfileStop()
+            local success, overlayErrorCode, overlayErrorMessage = SetDebugPath(path)
+            local overlayElapsedMilliseconds = DebugProfileStop() - overlayStartedAt
+            if not success then
+                print(string.format("LibNavMesh overlay failed after %.3f ms: %s: %s", overlayElapsedMilliseconds, tostring(overlayErrorCode), tostring(overlayErrorMessage)))
+                return
+            end
+            print(string.format("LibNavMesh route: origin=(%.3f, %.3f) destination=(%.3f, %.3f)", origin.worldX, origin.worldY, destination.worldX, destination.worldY))
+            print(string.format("LibNavMesh route: cost=%s; FindPath=%.3f ms; full waypoints=%d; route segments=%d", cost, findElapsedMilliseconds, #waypoints, max(0, #waypoints - 1)))
+            print(string.format("LibNavMesh route: displayed waypoints=%d; displayed segments=%d; overlay=%.3f ms", #displayPath, max(0, #displayPath - 1), overlayElapsedMilliseconds))
 
-			local uiMapID = GetBestMapForUnit("player")
-			if uiMapID then
-				local startLocal = GetUIMapPosition(origin, uiMapID)
-				local endLocal = GetUIMapPosition(destination, uiMapID)
-				if startLocal and endLocal then
-					print(string.format("LibNavMesh route: UIMapID=%d local origin=(%.6f, %.6f) destination=(%.6f, %.6f)", uiMapID, startLocal.x, startLocal.y, endLocal.x, endLocal.y))
-				else
-					print("LibNavMesh route: world-to-local conversion unavailable for the player's current UI map.")
-				end
-			end
-			print("LibNavMesh route: fixture route set. Open the World Map to view it.")
-		elseif message == "clear" then
-			ClearDebugOverlay()
-			LibNavMesh.ClearDestination()
-			print("LibNavMesh: path overlay cleared.")
-		else
-			print("Usage: /libnavmesh sample | route [planar | ascent] | clear")
-		end
-	end
+            local uiMapID = GetBestMapForUnit("player")
+            if uiMapID then
+                local startLocal = GetUIMapPosition(origin, uiMapID)
+                local endLocal = GetUIMapPosition(destination, uiMapID)
+                if startLocal and endLocal then
+                    print(string.format("LibNavMesh route: UIMapID=%d local origin=(%.6f, %.6f) destination=(%.6f, %.6f)", uiMapID, startLocal.x, startLocal.y, endLocal.x, endLocal.y))
+                else
+                    print("LibNavMesh route: world-to-local conversion unavailable for the player's current UI map.")
+                end
+            end
+            print("LibNavMesh route: fixture route set. Open the World Map to view it.")
+        elseif message == "clear" then
+            ClearDebugOverlay()
+            LibNavMesh.ClearDestination()
+            print("LibNavMesh: path overlay cleared.")
+        else
+            print("Usage: /libnavmesh sample | route [planar | ascent] | clear")
+        end
+    end
 
-	SLASH_LIBNAVMESH1 = "/libnavmesh"
-	SlashCmdList.LIBNAVMESH = HandleLibNavMeshSlashCommand
+    SLASH_LIBNAVMESH1 = "/libnavmesh"
+    SlashCmdList.LIBNAVMESH = HandleLibNavMeshSlashCommand
 end -- End of debugging and testing region

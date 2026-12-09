@@ -1,4 +1,4 @@
 <Ui xmlns="http://www.blizzard.com/wow/ui/">
-	<Script file="LibNavMesh.lua" />
-	<Include file="data\tiles.xml" />
+    <Script file="LibNavMesh.lua" />
+    <Include file="data\tiles.xml" />
 </Ui>
