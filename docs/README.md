@@ -195,3 +195,7 @@ installation, build, maps, and output directory:
 .\nw.exe --auto-export --source local --local-path "<WoW installation root>" --product "<product>" --version "<version>" --maps "<map IDs>" --export-collision --skip-existing --out "<add-on export directory>"
 ```
 
+## Navigation Heightfield Compiler
+
+The C++ terrain converter, batch task, output schema, and build instructions are documented in [heightfield-compiler.md](./heightfield-compiler.md). Compiled Lua chunks belong under `data/<product>/<version>/<map>/`, matching their export's product, version, and map.
+

@@ -3,7 +3,8 @@
 - Read [docs/README.md](docs/README.md) for the project map and technical documentation outline.
 - Keep this file focused on instructions for working in the repository; put detailed technical references in `docs/`.
 - In Markdown files, keep each prose paragraph on one source line; do not hard-wrap to a visual width. Let editors soft-wrap prose, while preserving required structure in lists, tables, and code blocks.
-- Preserve compatibility with the World of Warcraft addon environment and follow the existing Lua style.
+- Preserve compatibility with the World of Warcraft addon environment (Lua 5.1) and follow the existing Lua style.
+- In Lua, keep `if` and its `then` on the same line, and never put `return` on the same line as `if`.
 - Do not remove unused local aliases; they are harmless and may be kept for consistency.
 - Never commit `LibNavMesh.DEBUG` as `true`; keep any local change that enables debugging unstaged.
 - Keep coordinate systems distinct in public APIs: WoW planar world coordinates use `worldX` for the vertical-on-map axis and `worldY` for the horizontal-on-map axis; UI-map-local coordinates use `x` horizontal and `y` vertical. Document local-coordinate APIs explicitly and use WoW map conversion APIs between coordinate systems.

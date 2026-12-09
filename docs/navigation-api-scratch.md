@@ -1,0 +1,107 @@
+# Navigation API Scratchpad
+
+Working notes for the navigation prototype, compiled tile data, and future validation. The current public API and its limitations are documented in the [README](../README.md); proposed behavior below is not a guarantee of the current implementation.
+
+## Destination Waypoint
+
+```lua
+local success, err, message = LibNavMesh.SetDestination(destination)
+LibNavMesh.ClearDestination()
+```
+
+`SetDestination` snapshots the player's current world position, finds a route and displays it on the World Map. The origin remains fixed until `SetDestination` is called again; call `ClearDestination` to remove that convenience route. It does not add a destination marker.
+
+The destination uses the same endpoint shape as `FindPath`: `{ mapID = number, worldX = number, worldY = number }`. Its `mapID` must match the player's current map ID. Coordinates use the WoW world-coordinate convention described below: `worldX` is the vertical-on-map axis and `worldY` is the horizontal-on-map axis. Both are planar coordinates, not elevation.
+
+On success, `SetDestination` returns `true`. On failure it returns `nil`, a stable error code, and a diagnostic message:
+
+| Error code | Meaning |
+| --- | --- |
+| `INVALID_ARGUMENT` | The destination is malformed or is on a different map from the player. |
+| `PLAYER_POSITION_UNAVAILABLE` | The client cannot provide the player's current world position. |
+| `UI_UNAVAILABLE` | The World Map canvas is unavailable. |
+| `NO_COVERAGE` | The route requires navigation data or traversal that is not available. |
+| `NO_PATH` | No route was found between the endpoints. |
+
+`ClearDestination` always returns `true`. The convenience calls share one route; `ShowPath` and `HidePath` provide independent displays.
+
+## Coordinate Conventions
+
+Public `worldX` and `worldY` values follow the world-coordinate system returned by `C_Map.GetWorldPosFromMapPos`: `worldX` runs along the vertical axis of the WoW map, while `worldY` runs along its horizontal axis. Both coordinates are planar; neither represents elevation. This orientation is distinct from UI-map-local coordinates returned by `C_Map.GetPlayerMapPosition` or `C_Map.GetMapPosFromWorldPos`, where `x` is horizontal and `y` is vertical.
+
+Whenever a public API accepts or returns local map coordinates, document that coordinate system explicitly. Do not silently treat local map `x/y` as world `worldX/worldY`; use the WoW map conversion APIs between them.
+
+## Pathfinding API and Proposed Improvements
+
+```lua
+local path, err = LibNavMesh.FindPath(origin, destination)
+```
+
+`FindPath` uses dot access because it does not need a caller-provided receiver. This is deliberate: LibStub gives every consumer the same library table, not a separate library instance for each addon. Dot-versus-colon must be chosen for each function based on whether that function needs `self`, not simply because the function is attached to the library table. Use colon only when receiver state is meaningful; keep per-query scratch data local so one addon's call cannot overwrite another call's state.
+
+`mapID` is the integer ID from the WoW `Map.db2` table that the exporter uses for the exported map coordinate space. The [Wago.tools Map DB2 table](https://wago.tools/db2/Map) lists ID `0` as directory `Azeroth` / Eastern Kingdoms and ID `1` as Kalimdor. This is distinct from a `UIMapID`, such as the zone-map ID returned by [C_Map.GetBestMapForUnit](https://warcraft.wiki.gg/wiki/API:C_Map.GetBestMapForUnit), and from `AreaID`, which identifies a subzone. Do not substitute either of those IDs for the dataset's `mapID`.
+
+- `origin` and `destination` are tables with an integer `mapID` and numeric planar world coordinates: `{ mapID = 0, worldX = number, worldY = number }`. Each endpoint carries its own `mapID` because a route may begin and end on different world maps. `worldX` is the vertical-on-map axis and `worldY` is the horizontal-on-map axis; neither is elevation. Their units, origin, and orientation must match the coordinate frame for that world map.
+
+The prototype resolves each endpoint to a nearby walkable triangle centroid with a maximum planar distance of 25 world units. The endpoint-to-centroid connection is not validated. The tolerance still needs validation with representative terrain and coordinate data.
+
+On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` exposes the actual mutable array of planar points:
+
+```lua
+{
+    { mapID = ..., worldX = ..., worldY = ... }, -- requested origin
+    -- triangle centroids along the route
+    { mapID = ..., worldX = ..., worldY = ... }, -- requested destination
+}
+```
+
+Every returned point includes its numeric `mapID`. The current query uses the compiler's walkability mask, but does not use or return elevation; slope checks happen during compilation. Cross-map and cross-tile routes are not implemented. Exported terrain uses `X, height, Z`; the in-game `worldX` axis corresponds to exported horizontal `Z`, and `worldY` corresponds to exported horizontal `X`. Neither public coordinate is elevation.
+
+Do not assign a different `mapID` to each vertical layer at the same planar location; `mapID` remains the actual exported `Map.db2` coordinate-space ID. Handling ambiguous overlapping surfaces is a future requirement, not a feature of the current terrain-only implementation.
+
+## Getting the Player's Map ID and Planar Coordinates
+
+The documented in-game API chain is `C_Map.GetBestMapForUnit("player")` to get a zone `UIMapID`, `C_Map.GetPlayerMapPosition(uiMapID, "player")` to get its local map position, then `C_Map.GetWorldPosFromMapPos(uiMapID, mapPosition)` to get `continentID, worldPosition`. The Warcraft Wiki lists these APIs for Classic Era 1.15.9. The returned `worldPosition.x` and `worldPosition.y` provide the planar values for the API's `worldX` and `worldY` fields, not terrain elevation; in-game testing confirmed `worldPosition.x` follows the vertical-on-map axis, while `worldPosition.y` follows the horizontal-on-map axis. The export-tile cross-check documented below confirms how these world axes correspond to terrain `X,Z`. `continentID` is the candidate source for the numeric route `mapID`.
+
+Before using those returns directly, verify in the target client that `continentID` matches the exported `Map.db2` ID (`0` for Eastern Kingdoms, `1` for Kalimdor), `worldPosition.x` aligns with exported horizontal `Z`, and `worldPosition.y` aligns with exported horizontal `X`. These APIs may return no position when the map or unit position is unavailable, so the caller must handle absent results.
+
+Run this in chat while outdoors. The printed values are labeled in order: UI map ID, `continentID`, `worldX`, `worldY`, viewer tile X, viewer tile Y.
+
+```text
+/run local u=C_Map.GetBestMapForUnit("player");local p=C_Map.GetPlayerMapPosition(u,"player");local m,w=C_Map.GetWorldPosFromMapPos(u,p);print("ui,map,worldX,worldY,vX,vY",u,m,w.x,w.y,math.floor(32-w.y/533.333),math.floor(32-w.x/533.333))
+```
+
+An in-game check at Brackwell Pumpkin Patch in Elwynn Forest returned `UIMapID = 1429`, `continentID = 0`, and `worldPosition = (-9701.60, -906.54)`, yielding viewer tile `(X=33, Y=50)` and filename `adt_33_50.obj`. Visual inspection in wow.export confirmed that tile, and the file exists in the current export. Its first vertex is `X=-533.333, Z=-9600`, consistent with the world-coordinate axes being transposed relative to exported horizontal `X,Z`.
+
+References: [C_Map.GetBestMapForUnit](https://warcraft.wiki.gg/wiki/API:C_Map.GetBestMapForUnit), [C_Map.GetPlayerMapPosition](https://warcraft.wiki.gg/wiki/API:C_Map.GetPlayerMapPosition), and [C_Map.GetWorldPosFromMapPos](https://warcraft.wiki.gg/wiki/API:C_Map.GetWorldPosFromMapPos).
+
+## Converting World Coordinates to ADT Tile Indices
+
+The exporter names files in its internal `Y_X` order, but the viewer presents coordinates as `(X,Y)` and those axes are transposed when converted to the internal tile indices. For coordinates aligned to the exported terrain frame, calculate `viewerTileX = floor(32 - worldY / TILE_SIZE)` and `viewerTileY = floor(32 - worldX / TILE_SIZE)`, where `TILE_SIZE = 533.333333...`; the matching filename is `adt_<viewerTileX>_<viewerTileY>.obj`. In internal filename/schema order, `tileY = viewerTileX` and `tileX = viewerTileY`.
+
+The relationship was checked against the origins of `adt_25_56.obj`, `adt_25_55.obj`, `adt_24_56.obj`, and `adt_24_55.obj`, and visually confirmed for Brackwell Pumpkin Patch with `adt_33_50.obj`. At tile boundaries, floating-point rounding can select either neighbor, so the runtime should check adjacent tile candidates near a boundary rather than rely on a single rounded result.
+
+On failure, return `nil`, a stable error code, and optionally a diagnostic message:
+
+| Error code | Meaning |
+| --- | --- |
+| `INVALID_ARGUMENT` | A required argument is malformed or out of range. |
+| `NO_COVERAGE` | The compiled navigation data does not cover an endpoint or region required by the query. |
+| `NO_PATH` | Relevant navigation data is available, but no route can be produced, including when an endpoint cannot be matched to walkable terrain, its surface is ambiguous, or the navigation graph has no connection. |
+
+`FindPath` is synchronous: it returns a route or failure immediately and does not wait for or trigger a data load. Most callers only need to check whether `path` is present. Callers that need to react differently can branch on the three stable error codes; the optional diagnostic message may explain endpoint matching failures, but is not a stable value to parse. The library reports failures as return values rather than throwing errors for ordinary query outcomes. It does not own UI or decide how a consumer should display failures.
+
+## Compiled Heightfield Data
+
+The first C++ converter prototype is documented in [heightfield-compiler.md](./heightfield-compiler.md). It emits one Lua data chunk per terrain tile, registered through `LibNavMesh.RegisterTile`. The schema stores 33,025 quantized terrain heights plus a 65,536-slot triangle walkability mask, with fixed triangle topology and neighbor relationships inferred rather than serialized. The compiler calculates slope and stores only the passability bit; the slope threshold is an explicit build argument.
+
+The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It does not implement step-height filtering, clearance, or cross-tile traversal. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
+
+## Decisions To Validate
+
+- Validate the converter on both steep terrain and a tile with missing triangles before choosing a route-test fixture.
+- Cross-map paths require explicit navigation links between map datasets. The initial single-tile terrain slice can only route within its available map coverage; different endpoint `mapID` values do not become connected merely because both datasets exist.
+- Confirm whether the terrain-only fixture has overlapping walkable surfaces. Do not overload `mapID` to distinguish vertical layers; if the planar inputs cannot distinguish the surface, follow the documented `NO_PATH` behavior.
+- Select the internal endpoint tolerance, quantization precision, slope/step/clearance thresholds, and spatial-index cell size from measurable tests.
+- Choose whether generated tile chunks are loaded in the main addon or in dependent, region-specific data addons.
+- Check route behavior at the single tile's boundary before specifying cross-tile connectivity in detail.

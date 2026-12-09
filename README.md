@@ -10,11 +10,61 @@ LibNavMesh is a reusable library for World of Warcraft addons that provides real
 
 ## Installation
 
-Include `LibNavMesh.lua` in your addon and load it before code that uses the library. Retrieve the library through LibStub:
+LibNavMesh requires LibStub to be loaded first. Install it as a standalone addon, or embed the library directory, including `data` and `textures`, at `Libs\LibNavMesh` inside your addon. For an embedded copy, add this line to your addon's TOC after LibStub and before code that uses LibNavMesh:
+
+```text
+Libs\LibNavMesh\LibNavMesh.xml
+```
+
+The XML loads the library and its bundled terrain tiles in order. The standalone addon uses the same XML. Retrieve the library through LibStub:
 
 ```lua
 local LibNavMesh = LibStub("LibNavMesh")
 ```
+
+## Finding and displaying paths
+
+```lua
+local origin = { mapID = 0, worldX = -9117.619, worldY = -443.988 }
+local destination = { mapID = 0, worldX = -9249.615, worldY = -505.066 }
+
+local path, err, message = LibNavMesh.FindPath(origin, destination)
+if not path then
+    print(err, message)
+    return
+end
+
+local display, displayErr, displayMessage = LibNavMesh.ShowPath(path)
+if not display then
+    print(displayErr, displayMessage)
+    return
+end
+
+-- Optional: inspect or edit the actual waypoint list.
+local waypoints = LibNavMesh.GetPathWaypoints(path)
+-- After making edits, redraw all displays of this path:
+local refreshed, refreshErr, refreshMessage = LibNavMesh.RefreshPath(path)
+if not refreshed then
+    print(refreshErr, refreshMessage)
+end
+
+-- Later, remove this display without affecting any other displays.
+LibNavMesh.HidePath(display)
+```
+
+`FindPath` is synchronous and returns an opaque handle for an independent path, or `nil`, an error code (`INVALID_ARGUMENT`, `NO_COVERAGE`, or `NO_PATH`), and a diagnostic message. Pass the handle to other path APIs; do not inspect or modify the handle itself. `GetPathWaypoints(path)` returns the actual mutable array of `{ mapID, worldX, worldY }` positions, not a copy; an unknown handle returns `nil`, `INVALID_ARGUMENT`, and a message. `mapID` is the exported world map ID, not a UI map ID. `worldX` is the vertical-on-map world axis and `worldY` is the horizontal-on-map world axis; neither is elevation.
+
+The current terrain-only implementation searches a graph of walkable triangle centroids within one loaded tile, using planar distance. It does not guarantee the shortest continuous walkable path: endpoint connections are not validated, object collisions and cross-tile routes are not implemented, and display simplification can deviate from the calculated route. Treat it as a prototype rather than a guarantee that a character can follow the line.
+
+`ShowPath(path)` accepts a path handle and returns a unique display handle, or `nil`, `INVALID_ARGUMENT` or `UI_UNAVAILABLE`, and a diagnostic message. Each call creates an independent display, including repeated calls with the same path. A display retains its path until removed. `HidePath(display)` removes only that display and returns `true`; an unknown or already removed display handle returns `nil`, `INVALID_ARGUMENT`, and a message. The caller must retain and remove each display handle when finished.
+
+After editing the actual waypoint list, call `RefreshPath(path)` to redraw all displays of that path. It returns `true`, or `nil`, `INVALID_ARGUMENT`, and a message for an unknown handle or invalid waypoints. The list must remain a contiguous array of at least two valid positions on the same world map. Invalid edits are not drawn; if a map redraw encounters them, the affected displays are hidden and a diagnostic is printed. Map changes, zooming, and other overlay redraws may also use the current waypoints before an explicit refresh. Display simplification and rounding do not change the waypoint list.
+
+For the older single-route convenience workflow, `SetPath(origin, destination)` finds and displays a route and replaces its previous convenience route; `SetDestination(destination)` does the same from the player's current position. Both return `true` or `nil`, an error code, and a message. `ClearDestination()` removes only the convenience route. These calls do not replace or remove displays created with `ShowPath`.
+
+The World Map route overlay uses standalone antialiased, outlined textures and keeps its width approximately constant as the map zoom changes. Its display geometry is simplified and gently rounded in screen space without changing the calculated path. Questie is not required.
+
+When OpenMap's stitched map is active, the overlay uses OpenMap API version 2 or newer for canvas coordinates and drawing above the stitched map art. OpenMap remains optional.
 
 ## Technical documentation
 

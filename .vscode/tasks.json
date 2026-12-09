@@ -1,0 +1,37 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Compile all exported terrain tiles",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}\\tools\\compile_all_tiles.ps1",
+                "-ActiveProduct",
+                "${input:activeProduct}",
+                "-ActiveVersion",
+                "${input:activeVersion}"
+            ],
+            "problemMatcher": [],
+            "runOptions": {
+                "instanceLimit": 1
+            }
+        }
+    ],
+    "inputs": [
+        {
+            "id": "activeProduct",
+            "type": "promptString",
+            "description": "Product to load from the compiled exports (for example, wowf)"
+        },
+        {
+            "id": "activeVersion",
+            "type": "promptString",
+            "description": "Version to load from the compiled exports (for example, 1.60.1.71346)"
+        }
+    ]
+}
