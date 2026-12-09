@@ -24,10 +24,16 @@
 -- LibNavMesh: A library for World of Warcraft addons that provides real-time navigation mesh capabilities.
 ------------------------------------------------------------------------------------------------------------------------
 
-local MAJOR, MINOR = "LibNavMesh", 4
+local MAJOR, MINOR = "LibNavMesh", 1
 local addonName = ...
 assert(LibStub, MAJOR .. " requires LibStub")
 assert(type(addonName) == "string" and addonName ~= "", MAJOR .. " requires the loading addon name")
+
+--- Shared public API table returned by LibStub.
+--- @class LibNavMesh
+--- @field RegisterTile fun(tile: LibNavMesh.CompiledHeightfieldTile): boolean?, LibNavMesh.RegisterTileErrorCode?, string? Register compiled tile data for navigation.
+local LibNavMesh = LibStub:NewLibrary(MAJOR, MINOR)
+if not LibNavMesh then return end -- no upgrade needed
 
 -- Lua local aliases
 local assert = assert
@@ -48,19 +54,28 @@ local GetMapPosFromWorldPos = C_Map.GetMapPosFromWorldPos
 local GetPlayerMapPosition = C_Map.GetPlayerMapPosition
 local GetWorldPosFromMapPos = C_Map.GetWorldPosFromMapPos
 local HookSecureFunc = _G.hooksecurefunc
-local textureDirectory = "Interface\\AddOns\\" .. addonName
-	.. (addonName == MAJOR and "\\textures\\" or "\\Libs\\LibNavMesh\\textures\\")
-local PATH_LINE_TEXTURE = textureDirectory .. "path-line.png"
-local PATH_CAP_TEXTURE = textureDirectory .. "path-cap.png"
 
---- Shared public API table returned by LibStub.
---- @class LibNavMesh
---- @field RegisterTile fun(tile: LibNavMesh.CompiledHeightfieldTile): boolean?, LibNavMesh.RegisterTileErrorCode?, string? Register compiled tile data for navigation.
---- @field _compiledTiles table<integer, table<string, LibNavMesh.CompiledHeightfieldTile>> Internal registered tile data.
-local LibNavMesh = LibStub:NewLibrary(MAJOR, MINOR)
-if not LibNavMesh then
-	return -- no upgrade needed
-end
+-- Constants
+local TILE_GRID_SIDE = 257
+local TILE_TRIANGLE_SLOTS = 65536
+local TILE_CELLS_PER_AXIS = 128
+local TILE_TRIANGLES_PER_TYPE = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS
+local TILE_HEIGHT_SAMPLE_COUNT = 33025
+local TILE_HEIGHT_BYTE_COUNT = TILE_HEIGHT_SAMPLE_COUNT * 2
+local TILE_WALKABLE_BYTE_COUNT = TILE_TRIANGLE_SLOTS / 8
+local TILE_SIZE = 533 + (1 / 3)
+local TILE_GRID_STEP = TILE_SIZE / 256
+local TEXTURE_DIR = "Interface\\AddOns\\" .. addonName .. (addonName == MAJOR and "\\textures\\" or "\\Libs\\LibNavMesh\\textures\\")
+local PATH_LINE_TEXTURE = TEXTURE_DIR .. "path-line.png"
+local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png"
+local PATH_WIDTH = 3
+local PATH_QUAD_SCALE = 16 / 12
+local FIND_PATH_PATTERNS = {
+	{ { 1, 1 }, { 2, 0 }, { 2, 2 } },
+	{ { 0, 2 }, { 1, 1 }, { 2, 2 } },
+	{ { 0, 0 }, { 0, 2 }, { 1, 1 } },
+	{ { 0, 0 }, { 1, 1 }, { 2, 0 } },
+}
 
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
 LibNavMesh.DEBUG = false
@@ -92,18 +107,7 @@ LibNavMesh.DEBUG = false
 ---| "INVALID_ARGUMENT"
 ---| "DUPLICATE_TILE"
 
-local compiledTiles = LibNavMesh._compiledTiles or {}
-LibNavMesh._compiledTiles = compiledTiles
-
-local TILE_GRID_SIDE = 257
-local TILE_TRIANGLE_SLOTS = 65536
-local TILE_CELLS_PER_AXIS = 128
-local TILE_TRIANGLES_PER_TYPE = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS
-local TILE_HEIGHT_SAMPLE_COUNT = 33025
-local TILE_HEIGHT_BYTE_COUNT = TILE_HEIGHT_SAMPLE_COUNT * 2
-local TILE_WALKABLE_BYTE_COUNT = TILE_TRIANGLE_SLOTS / 8
-local TILE_GRID_STEP = 533.3333333333333 / 256
-local TILE_SIZE = 533.3333333333333
+local compiledTiles = {}
 
 --- Check whether a value is a finite number.
 --- @param value any Number value to check.
@@ -446,9 +450,6 @@ local PathOverlayProviderMixin = {}
 --- @class LibNavMesh.CanvasPoint
 --- @field x number
 --- @field y number
-
-local PATH_WIDTH = 3
-local PATH_QUAD_SCALE = 16 / 12
 
 --- Simplify a canvas polyline within a screen-space tolerance, preserving both endpoints.
 --- @param points LibNavMesh.CanvasPoint[] Canvas-local path points.
@@ -915,13 +916,6 @@ end
 ---| "INVALID_ARGUMENT"
 ---| "NO_COVERAGE"
 ---| "NO_PATH"
-
-local FIND_PATH_PATTERNS = {
-	{ { 1, 1 }, { 2, 0 }, { 2, 2 } },
-	{ { 0, 2 }, { 1, 1 }, { 2, 2 } },
-	{ { 0, 0 }, { 0, 2 }, { 1, 1 } },
-	{ { 0, 0 }, { 1, 1 }, { 2, 0 } },
-}
 
 local findPathCentroidCache = {}
 local findPathNeighborCache = {}
@@ -1460,7 +1454,6 @@ end
 ------------------------------------------------------------------------------------------------------------------------
 if LibNavMesh.DEBUG then
 	local DebugProfileStop = debugprofilestop
-	local TILE_SIZE = 533.3333333333333
 	local debugPathHandle --- @type LibNavMesh.PathDisplayHandle?
 
 	--- Clear the debug-only route.

@@ -4,6 +4,7 @@
 - Keep this file focused on instructions for working in the repository; put detailed technical references in `docs/`.
 - In Markdown files, keep each prose paragraph on one source line; do not hard-wrap to a visual width. Let editors soft-wrap prose, while preserving required structure in lists, tables, and code blocks.
 - Preserve compatibility with the World of Warcraft addon environment (Lua 5.1) and follow the existing Lua style.
+- Agents are not authorized to bump project versions, including the LibStub minor version or the addon TOC version.
 - In Lua, keep `if` and its `then` on the same line, and never put `return` on the same line as `if`.
 - Do not remove unused local aliases; they are harmless and may be kept for consistency.
 - Never commit `LibNavMesh.DEBUG` as `true`; keep any local change that enables debugging unstaged.
