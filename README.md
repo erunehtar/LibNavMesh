@@ -28,7 +28,7 @@ local LibNavMesh = LibStub("LibNavMesh")
 local origin = { mapID = 0, worldX = -9117.619, worldY = -443.988 }
 local destination = { mapID = 0, worldX = -9249.615, worldY = -505.066 }
 
-local path, err, message = LibNavMesh.FindPath(origin, destination)
+local path, err, message = LibNavMesh.FindPath(origin, destination, LibNavMesh.PathCost.LEAST_ASCENT)
 if not path then
     print(err, message)
     return
@@ -54,7 +54,9 @@ LibNavMesh.HidePath(display)
 
 `FindPath` is synchronous and returns an opaque handle for an independent path, or `nil`, an error code (`INVALID_ARGUMENT`, `NO_COVERAGE`, or `NO_PATH`), and a diagnostic message. Pass the handle to other path APIs; do not inspect or modify the handle itself. `GetPathWaypoints(path)` returns the actual mutable array of `{ mapID, worldX, worldY }` positions, not a copy; an unknown handle returns `nil`, `INVALID_ARGUMENT`, and a message. `mapID` is the exported world map ID, not a UI map ID. `worldX` is the vertical-on-map world axis and `worldY` is the horizontal-on-map world axis; neither is elevation.
 
-The current terrain-only implementation searches present triangles within one loaded tile, using planar distance and routing through shared-edge midpoints and intermediate triangle centroids. For walking, it blocks uphill movement on surfaces whose steepest slope exceeds 50 degrees, while allowing downhill and level movement; jumping is not modeled. Endpoints must lie on present terrain and all route segments are checked against the same rule. Midpoint and centroid routing can miss viable routes, especially at triangle boundaries; height quantization, object collisions, cross-tile routes, and display simplification also limit accuracy. Treat it as a prototype rather than a guarantee that a character can follow the line.
+The optional third argument selects `LibNavMesh.PathCost.PLANAR_DISTANCE` (the default) or `LibNavMesh.PathCost.LEAST_ASCENT`. The latter minimizes planar distance plus total uphill elevation gain: each yard climbed adds one yard to the cost, and downhill travel does not offset earlier climbs. There is no additional penalty for steepness beyond this elevation gain. An invalid option returns `INVALID_ARGUMENT`. Both criteria apply to the available midpoint-and-centroid routes, not every possible path across the terrain.
+
+The current terrain-only implementation searches present triangles within one loaded tile, routing through shared-edge midpoints and intermediate triangle centroids. For walking, it blocks uphill movement on surfaces whose steepest slope exceeds 50 degrees, while allowing downhill and level movement; jumping is not modeled. Endpoints must lie on present terrain and all route segments are checked against the same rule. Midpoint and centroid routing can miss viable routes, especially at triangle boundaries; height quantization, object collisions, cross-tile routes, and display simplification also limit accuracy. Treat it as a prototype rather than a guarantee that a character can follow the line.
 
 `ShowPath(path)` accepts a path handle and returns a unique display handle, or `nil`, `INVALID_ARGUMENT` or `UI_UNAVAILABLE`, and a diagnostic message. Each call creates an independent display, including repeated calls with the same path. A display retains its path until removed. `HidePath(display)` removes only that display and returns `true`; an unknown or already removed display handle returns `nil`, `INVALID_ARGUMENT`, and a message. The caller must retain and remove each display handle when finished.
 

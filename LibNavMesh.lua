@@ -979,6 +979,13 @@ end
 ---| "NO_COVERAGE"
 ---| "NO_PATH"
 
+--- Route optimization criteria for FindPath; LEAST_ASCENT adds uphill gain to planar distance.
+--- @enum LibNavMesh.PathCost
+LibNavMesh.PathCost = {
+	PLANAR_DISTANCE = "PLANAR_DISTANCE",
+	LEAST_ASCENT = "LEAST_ASCENT",
+}
+
 local findPathCentroidCache = {} --- @type table<string, table<integer, number[]>>
 local findPathNeighborCache = {} --- @type table<string, table<integer, LibNavMesh.FindPathNeighbor[]>>
 local findPathGradientCache = {} --- @type table<string, table<integer, number[]>>
@@ -1295,13 +1302,18 @@ end
 --- Find a terrain route through one compiled tile.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
+--- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
 --- @return LibNavMesh.PathHandle? path Opaque path handle on success.
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
-function LibNavMesh.FindPath(origin, destination)
+function LibNavMesh.FindPath(origin, destination, cost)
 	if not IsValidWorldPosition(origin) or not IsValidWorldPosition(destination) then
 		return nil, "INVALID_ARGUMENT", "origin and destination must include integer mapID and finite worldX/worldY coordinates"
 	end
+	if cost ~= nil and cost ~= LibNavMesh.PathCost.PLANAR_DISTANCE and cost ~= LibNavMesh.PathCost.LEAST_ASCENT then
+		return nil, "INVALID_ARGUMENT", "cost must be a LibNavMesh.PathCost value"
+	end
+	local leastAscent = cost == LibNavMesh.PathCost.LEAST_ASCENT
 	if origin.mapID ~= destination.mapID then
 		return nil, "NO_COVERAGE", "cross-map pathfinding is not implemented"
 	end
@@ -1388,6 +1400,16 @@ function LibNavMesh.FindPath(origin, destination)
 					if currentAllowed and neighborAllowed then
 						local stepCost = math.sqrt(firstX ^ 2 + firstY ^ 2)
 							+ math.sqrt(secondX ^ 2 + secondY ^ 2)
+						if leastAscent then
+							local currentGradientX, currentGradientZ = GetFindPathTriangleGradient(tile, current)
+							local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(tile, neighborID)
+							if currentGradientX == nil or currentGradientZ == nil
+								or neighborGradientX == nil or neighborGradientZ == nil then
+								return nil, "NO_PATH", "terrain triangle has a missing height sample"
+							end
+							stepCost = stepCost + math.max(0, currentGradientX * firstY + currentGradientZ * firstX)
+								+ math.max(0, neighborGradientX * secondY + neighborGradientZ * secondX)
+						end
 						local tentative = gScore[current] + stepCost
 						if not gScore[neighborID] or tentative < gScore[neighborID] then
 							cameFrom[neighborID] = {
@@ -1825,7 +1847,17 @@ if LibNavMesh.DEBUG then
 				slopeText,
 				sample.present and "yes" or "no"
 			))
-		elseif message == "route" then
+		elseif message == "route" or message:match("^route%s") then
+			local argument = message:match("^route%s*(.-)%s*$"):lower()
+			local cost
+			if argument == "" or argument == "planar" then
+				cost = LibNavMesh.PathCost.PLANAR_DISTANCE
+			elseif argument == "ascent" then
+				cost = LibNavMesh.PathCost.LEAST_ASCENT
+			else
+				print("Usage: /libnavmesh route [planar | ascent]")
+				return
+			end
 			local origin = {
 				mapID = 0,
 				worldX = -9117.619,
@@ -1837,7 +1869,7 @@ if LibNavMesh.DEBUG then
 				worldY = -505.066,
 			}
 			local startedAt = DebugProfileStop()
-			local path, errorCode, errorMessage = LibNavMesh.FindPath(origin, destination)
+			local path, errorCode, errorMessage = LibNavMesh.FindPath(origin, destination, cost)
 			local findElapsedMilliseconds = DebugProfileStop() - startedAt
 			if not path then
 				print(string.format(
@@ -1871,7 +1903,8 @@ if LibNavMesh.DEBUG then
 				destination.worldY
 			))
 			print(string.format(
-				"LibNavMesh route: FindPath=%.3f ms; full waypoints=%d; route segments=%d",
+				"LibNavMesh route: cost=%s; FindPath=%.3f ms; full waypoints=%d; route segments=%d",
+				cost,
 				findElapsedMilliseconds,
 				#waypoints,
 				math.max(0, #waypoints - 1)
@@ -1905,7 +1938,7 @@ if LibNavMesh.DEBUG then
 			LibNavMesh.ClearDestination()
 			print("LibNavMesh: path overlay cleared.")
 		else
-			print("Usage: /libnavmesh sample | route | clear")
+			print("Usage: /libnavmesh sample | route [planar | ascent] | clear")
 		end
 	end
 

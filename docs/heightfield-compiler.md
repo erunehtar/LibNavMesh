@@ -50,6 +50,8 @@ The packed height payload is 66,050 bytes per tile, with an additional 8,192 byt
 
 Identical repeated tile registrations succeed so multiple embedded copies can coexist; conflicting data for the same map and tile is rejected. Embedded copies containing older generated tile data must be updated before they can register tiles with the current runtime.
 
-With Lua 5.1 available, run `lua tests\directional-pathfinding.lua` from the repository root to test walking constraints and holes. Run `lua tests\compiler-output.lua <generated-tile.lua> [expected-triangle-count]` to check a generated tile's presence mask.
+With Lua 5.1 available, run `lua tests\directional-pathfinding.lua` from the repository root to test walking constraints and holes, and `lua tests\debug-route.lua` to test debug route argument handling. Run `lua tests\compiler-output.lua <generated-tile.lua> [expected-triangle-count]` to check a generated tile's presence mask.
 
 After reloading the addon in game with debugging enabled, run `/libnavmesh sample` to see the candidate tile and whether its data registered, interpolate terrain height, and report triangle presence and the unsigned steepest surface angle. This diagnostic does not test pathfinding or confirm that a movement threshold matches gameplay.
+
+Run `/libnavmesh route planar` or `/libnavmesh route ascent` to find and display the fixed test route using planar distance or planar distance plus uphill gain, respectively. `/libnavmesh route` defaults to planar distance; the selected cost appears in the output. Use `/libnavmesh clear` to remove the debug route. These commands require debugging to be enabled locally before reloading the addon.

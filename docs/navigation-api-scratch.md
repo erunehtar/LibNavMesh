@@ -34,7 +34,7 @@ Whenever a public API accepts or returns local map coordinates, document that co
 ## Pathfinding API and Proposed Improvements
 
 ```lua
-local path, err = LibNavMesh.FindPath(origin, destination)
+local path, err = LibNavMesh.FindPath(origin, destination, LibNavMesh.PathCost.LEAST_ASCENT)
 ```
 
 `FindPath` uses dot access because it does not need a caller-provided receiver. This is deliberate: LibStub gives every consumer the same library table, not a separate library instance for each addon. Dot-versus-colon must be chosen for each function based on whether that function needs `self`, not simply because the function is attached to the library table. Use colon only when receiver state is meaningful; keep per-query scratch data local so one addon's call cannot overwrite another call's state.
@@ -44,6 +44,8 @@ local path, err = LibNavMesh.FindPath(origin, destination)
 - `origin` and `destination` are tables with an integer `mapID` and numeric planar world coordinates: `{ mapID = 0, worldX = number, worldY = number }`. Each endpoint carries its own `mapID` because a route may begin and end on different world maps. `worldX` is the vertical-on-map axis and `worldY` is the horizontal-on-map axis; neither is elevation. Their units, origin, and orientation must match the coordinate frame for that world map.
 
 The prototype resolves each endpoint to a containing terrain triangle and checks the direction of each segment through shared-edge midpoints and intermediate triangle centroids. Boundary selection and midpoint or centroid routing can exclude otherwise viable routes.
+
+The optional cost criterion defaults to `LibNavMesh.PathCost.PLANAR_DISTANCE`. `LibNavMesh.PathCost.LEAST_ASCENT` minimizes planar distance plus the sum of positive elevation changes along these segments, with equal weight per yard. Descents do not cancel climbs and there is no separate steepness penalty; either criterion is limited to the routes represented by this search.
 
 On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` exposes the actual mutable array of planar points:
 
