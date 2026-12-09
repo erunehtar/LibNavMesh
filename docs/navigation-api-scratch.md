@@ -57,7 +57,7 @@ On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` expose
 }
 ```
 
-Every returned point includes its numeric `mapID`. The current query uses the compiler's triangle-presence mask and quantized heights to reject uphill movement on surfaces steeper than 50 degrees; it does not return elevation. Cross-map and cross-tile routes are not implemented. Exported terrain uses `X, height, Z`; the in-game `worldX` axis corresponds to exported horizontal `Z`, and `worldY` corresponds to exported horizontal `X`. Neither public coordinate is elevation.
+Every returned point includes its numeric `mapID`. The current query uses the compiler's triangle-presence mask and quantized heights to reject uphill movement on surfaces steeper than 50 degrees; it does not return elevation. Cross-tile routes on one map work through shared tile-boundary edges when both tiles are loaded; cross-map routes are not implemented. Exported terrain uses `X, height, Z`; the in-game `worldX` axis corresponds to exported horizontal `Z`, and `worldY` corresponds to exported horizontal `X`. Neither public coordinate is elevation.
 
 Do not assign a different `mapID` to each vertical layer at the same planar location; `mapID` remains the actual exported `Map.db2` coordinate-space ID. Handling ambiguous overlapping surfaces is a future requirement, not a feature of the current terrain-only implementation.
 
@@ -97,7 +97,9 @@ On failure, return `nil`, a stable error code, and optionally a diagnostic messa
 
 The C++ converter prototype is documented in [heightfield-compiler.md](./heightfield-compiler.md). It emits one Lua data chunk per terrain tile, registered through `LibNavMesh.RegisterTile`. The schema stores 33,025 quantized terrain heights plus a 65,536-slot triangle presence mask, with fixed triangle topology and neighbor relationships inferred rather than serialized. The compiler does not classify slope or encode movement rules.
 
-The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It does not implement step-height filtering, clearance, or cross-tile traversal. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
+The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It traverses tile boundaries on the same map, but does not implement step-height filtering or clearance.
+
+In-game testing (debug builds only): `/libnavmesh path new`, `/libnavmesh path add [uiMapId] [x] [y]` (UI-map-local coordinates, as 0-1 fractions or 0-100 percentages; not world coordinates), `/libnavmesh path remove [index]`, `/libnavmesh path close [id]`, `/libnavmesh path select [id]`, `/libnavmesh path delete [id]` and `/libnavmesh path list`. Each consecutive waypoint pair is routed with `FindPath` and the combined route is drawn on the World Map. A closed path rejects further waypoints. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
 
 ## Decisions To Validate
 

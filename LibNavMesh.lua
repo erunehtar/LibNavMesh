@@ -1354,14 +1354,66 @@ local function PopFindPathHeap(heap)
     return result.triangleID
 end
 
---- Find a terrain route through one compiled tile.
+--- A triangle adjacent across a tile boundary.
+--- @class LibNavMesh.FindPathTileNeighbor : LibNavMesh.FindPathNeighbor
+--- @field tile LibNavMesh.CompiledHeightfieldTile Tile containing the adjacent triangle.
+
+--- Find the present triangle across a tile boundary that shares an edge with a boundary triangle.
+--- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Registered tiles of the map.
+--- @param tile LibNavMesh.CompiledHeightfieldTile Tile containing the triangle.
+--- @param triangleID integer Canonical triangle ID within the tile.
+--- @return LibNavMesh.FindPathTileNeighbor? neighbor Adjacent triangle in the neighboring tile, or nil if none exists.
+local function GetCrossTileNeighbor(mapTiles, tile, triangleID)
+    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local last = TILE_CELLS_PER_AXIS - 1
+
+    -- Increasing grid X is increasing worldY and decreasing tileY; increasing grid Z is increasing worldX and decreasing tileX.
+    local neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ
+    local edgeGridX, edgeGridZ
+    if triangleType == 0 and cellX == last then
+        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY - 1, tile.tileX, 2, 0, cellZ
+        edgeGridX, edgeGridZ = TILE_GRID_SIDE - 1, cellZ * 2 + 1
+    elseif triangleType == 2 and cellX == 0 then
+        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY + 1, tile.tileX, 0, last, cellZ
+        edgeGridX, edgeGridZ = 0, cellZ * 2 + 1
+    elseif triangleType == 1 and cellZ == last then
+        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY, tile.tileX - 1, 3, cellX, 0
+        edgeGridX, edgeGridZ = cellX * 2 + 1, TILE_GRID_SIDE - 1
+    elseif triangleType == 3 and cellZ == 0 then
+        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY, tile.tileX + 1, 1, cellX, last
+        edgeGridX, edgeGridZ = cellX * 2 + 1, 0
+    else
+        return nil
+    end
+
+    local neighborTile = mapTiles[neighborTileY .. "_" .. neighborTileX]
+    if not neighborTile then
+        return nil
+    end
+
+    local neighborTriangleID = neighborType * TILE_TRIANGLES_PER_TYPE + neighborCellZ * TILE_CELLS_PER_AXIS + neighborCellX
+    if not FindPathTriangleIsPresent(neighborTile, neighborTriangleID) then
+        return nil
+    end
+    return {
+        tile = neighborTile,
+        triangleID = neighborTriangleID,
+        worldX = tile.originZ + edgeGridZ * tile.gridStep,
+        worldY = tile.originX + edgeGridX * tile.gridStep,
+    }
+end
+
+--- Find a terrain route across the compiled tiles of one map.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
 --- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
 --- @return LibNavMesh.PathHandle? path Opaque path handle on success.
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
-function LibNavMesh.FindPath(origin, destination, cost)
+local function FindPathCore(origin, destination, cost, sliced)
     if not IsValidWorldPosition(origin) or not IsValidWorldPosition(destination) then
         return nil, "INVALID_ARGUMENT", "origin and destination must include integer mapID and finite worldX/worldY coordinates"
     end
@@ -1385,17 +1437,34 @@ function LibNavMesh.FindPath(origin, destination, cost)
 
     local destinationTileY = floor(32 - destination.worldY / TILE_SIZE)
     local destinationTileX = floor(32 - destination.worldX / TILE_SIZE)
-    if destinationTileY ~= tileY or destinationTileX ~= tileX then
-        return nil, "NO_COVERAGE", "cross-tile pathfinding is not implemented"
+    local destinationTile = mapTiles[destinationTileY .. "_" .. destinationTileX]
+    if not destinationTile then
+        return nil, "NO_COVERAGE", "compiled terrain for the destination tile is not loaded"
     end
 
     local originTriangleID = FindContainingTerrainTriangle(tile, origin)
-    local destinationTriangleID = FindContainingTerrainTriangle(tile, destination)
+    local destinationTriangleID = FindContainingTerrainTriangle(destinationTile, destination)
     if not originTriangleID or not destinationTriangleID then
         return nil, "NO_PATH", "one or both endpoints are not on present terrain"
     end
 
-    if originTriangleID == destinationTriangleID then
+    -- Search nodes are global to the map: (tileY * 64 + tileX) * TILE_TRIANGLE_SLOTS + triangleID.
+    local tilesByIndex = {} --- @type table<integer, LibNavMesh.CompiledHeightfieldTile>
+    local function GetNodeKey(nodeTile, triangleID)
+        local tileIndex = nodeTile.tileY * 64 + nodeTile.tileX
+        tilesByIndex[tileIndex] = nodeTile
+        return tileIndex * TILE_TRIANGLE_SLOTS + triangleID
+    end
+
+    local function DecodeNode(node)
+        local triangleID = node % TILE_TRIANGLE_SLOTS
+        return tilesByIndex[(node - triangleID) / TILE_TRIANGLE_SLOTS], triangleID
+    end
+
+    local originNode = GetNodeKey(tile, originTriangleID)
+    local destinationNode = GetNodeKey(destinationTile, destinationTriangleID)
+
+    if originNode == destinationNode then
         local allowed = IsFindPathDirectionAllowed(tile, originTriangleID, destination.worldX - origin.worldX, destination.worldY - origin.worldY)
         if allowed == nil then
             return nil, "NO_PATH", "terrain triangle has a missing height sample"
@@ -1412,49 +1481,66 @@ function LibNavMesh.FindPath(origin, destination, cost)
 
     local gScore = {}
     local fScore = {}
-    local cameFrom = {} --- @type table<integer, LibNavMesh.FindPathNeighbor>
+    local cameFrom = {} --- @type table<integer, {node: integer, worldX: number, worldY: number}>
     local closed = {}
     local heap = {}
-    gScore[originTriangleID] = 0
-    fScore[originTriangleID] = sqrt((destination.worldX - origin.worldX) ^ 2 + (destination.worldY - origin.worldY) ^ 2)
-    PushFindPathHeap(heap, originTriangleID, fScore[originTriangleID])
+    gScore[originNode] = 0
+    fScore[originNode] = sqrt((destination.worldX - origin.worldX) ^ 2 + (destination.worldY - origin.worldY) ^ 2)
+    PushFindPathHeap(heap, originNode, fScore[originNode])
 
-    local goalTriangleID
+    local goalNode
+    local expanded = 0
     while #heap > 0 do
         local current = PopFindPathHeap(heap)
         if not current then
             break
         end
 
-        if current == destinationTriangleID then
-            goalTriangleID = current
+        if current == destinationNode then
+            goalNode = current
             break
         end
 
         if not closed[current] then
             closed[current] = true
-
-            local currentWorldX, currentWorldY
-            if current == originTriangleID then
-                currentWorldX, currentWorldY = origin.worldX, origin.worldY
-            else
-                currentWorldX, currentWorldY = GetFindPathTriangleCentroid(tile, current)
+            expanded = expanded + 1
+            if sliced and expanded % 300 == 0 then
+                coroutine.yield()
             end
 
-            for _, neighbor in ipairs(GetFindPathNeighbors(tile, current)) do
-                local neighborID = neighbor.triangleID
+            local currentTile, currentTriangleID = DecodeNode(current)
+            local currentWorldX, currentWorldY
+            if current == originNode then
+                currentWorldX, currentWorldY = origin.worldX, origin.worldY
+            else
+                currentWorldX, currentWorldY = GetFindPathTriangleCentroid(currentTile, currentTriangleID)
+            end
+
+            local neighbors = {} --- @type LibNavMesh.FindPathTileNeighbor[]
+            for _, neighbor in ipairs(GetFindPathNeighbors(currentTile, currentTriangleID)) do
+                neighbors[#neighbors + 1] = { tile = currentTile, triangleID = neighbor.triangleID, worldX = neighbor.worldX, worldY = neighbor.worldY }
+            end
+            local crossTileNeighbor = GetCrossTileNeighbor(mapTiles, currentTile, currentTriangleID)
+            if crossTileNeighbor then
+                neighbors[#neighbors + 1] = crossTileNeighbor
+            end
+
+            for _, neighbor in ipairs(neighbors) do
+                local neighborTile = neighbor.tile
+                local neighborTriangleID = neighbor.triangleID
+                local neighborID = GetNodeKey(neighborTile, neighborTriangleID)
                 if not closed[neighborID] then
                     local neighborWorldX, neighborWorldY
-                    if neighborID == destinationTriangleID then
+                    if neighborID == destinationNode then
                         neighborWorldX, neighborWorldY = destination.worldX, destination.worldY
                     else
-                        neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(tile, neighborID)
+                        neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
                     end
 
                     local firstX, firstY = neighbor.worldX - currentWorldX, neighbor.worldY - currentWorldY
                     local secondX, secondY = neighborWorldX - neighbor.worldX, neighborWorldY - neighbor.worldY
-                    local currentAllowed = IsFindPathDirectionAllowed(tile, current, firstX, firstY)
-                    local neighborAllowed = IsFindPathDirectionAllowed(tile, neighborID, secondX, secondY)
+                    local currentAllowed = IsFindPathDirectionAllowed(currentTile, currentTriangleID, firstX, firstY)
+                    local neighborAllowed = IsFindPathDirectionAllowed(neighborTile, neighborTriangleID, secondX, secondY)
                     if currentAllowed == nil or neighborAllowed == nil then
                         return nil, "NO_PATH", "terrain triangle has a missing height sample"
                     end
@@ -1463,8 +1549,8 @@ function LibNavMesh.FindPath(origin, destination, cost)
                         local stepCost = sqrt(firstX ^ 2 + firstY ^ 2) + sqrt(secondX ^ 2 + secondY ^ 2)
                         if leastAscent then
                             -- Add uphill gain on each triangle, mapping world X/Y to exported Z/X.
-                            local currentGradientX, currentGradientZ = GetFindPathTriangleGradient(tile, current)
-                            local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(tile, neighborID)
+                            local currentGradientX, currentGradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
+                            local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(neighborTile, neighborTriangleID)
                             if currentGradientX == nil or currentGradientZ == nil or neighborGradientX == nil or neighborGradientZ == nil then
                                 return nil, "NO_PATH", "terrain triangle has a missing height sample"
                             end
@@ -1474,7 +1560,7 @@ function LibNavMesh.FindPath(origin, destination, cost)
                         local tentative = gScore[current] + stepCost
                         if not gScore[neighborID] or tentative < gScore[neighborID] then
                             cameFrom[neighborID] = {
-                                triangleID = current,
+                                node = current,
                                 worldX = neighbor.worldX,
                                 worldY = neighbor.worldY,
                             }
@@ -1490,23 +1576,23 @@ function LibNavMesh.FindPath(origin, destination, cost)
         end
     end
 
-    if not goalTriangleID then
+    if not goalNode then
         return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
     end
 
     local reversedPath = {
         { mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY },
     }
-    local current = goalTriangleID
-    while current ~= originTriangleID do
+    local current = goalNode
+    while current ~= originNode do
         local previous = cameFrom[current]
         reversedPath[#reversedPath + 1] = {
             mapID = origin.mapID, worldX = previous.worldX, worldY = previous.worldY,
         }
-        current = previous.triangleID
+        current = previous.node
 
-        if current ~= originTriangleID then
-            local worldX, worldY = GetFindPathTriangleCentroid(tile, current)
+        if current ~= originNode then
+            local worldX, worldY = GetFindPathTriangleCentroid(DecodeNode(current))
             reversedPath[#reversedPath + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
         end
     end
@@ -1518,6 +1604,56 @@ function LibNavMesh.FindPath(origin, destination, cost)
         path[#path + 1] = reversedPath[index]
     end
     return CreatePathHandle(path), nil
+end
+
+--- Find a terrain route across the compiled tiles of one map, in a single call.
+--- Long routes can exceed the client's script time limit; prefer FindPathAsync for them.
+--- @param origin LibNavMesh.WorldPosition Route origin.
+--- @param destination LibNavMesh.WorldPosition Route destination.
+--- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
+--- @return LibNavMesh.PathHandle? path Opaque path handle on success.
+--- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
+--- @return string? message Diagnostic failure message.
+function LibNavMesh.FindPath(origin, destination, cost)
+    return FindPathCore(origin, destination, cost, false)
+end
+
+local ASYNC_FRAME_BUDGET_MS = 8
+local asyncSearches = {} --- @type {thread: thread, callback: function}[]
+local asyncDriver --- @type Frame?
+
+--- Resume queued searches until the per-frame time budget is spent.
+local function RunAsyncSearches()
+    local startedAt = debugprofilestop()
+    while asyncSearches[1] and debugprofilestop() - startedAt < ASYNC_FRAME_BUDGET_MS do
+        local search = asyncSearches[1]
+        local results = { coroutine.resume(search.thread) }
+        if coroutine.status(search.thread) == "dead" then
+            table.remove(asyncSearches, 1)
+            if results[1] then
+                search.callback(results[2], results[3], results[4])
+            else
+                search.callback(nil, "NO_PATH", tostring(results[2]))
+            end
+        end
+    end
+    if not asyncSearches[1] then
+        asyncDriver:SetScript("OnUpdate", nil)
+    end
+end
+
+--- Find a route spread over several frames so long searches do not hit the script time limit.
+--- @param origin LibNavMesh.WorldPosition Route origin.
+--- @param destination LibNavMesh.WorldPosition Route destination.
+--- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
+--- @param callback fun(path: LibNavMesh.PathHandle?, errorCode: LibNavMesh.FindPathErrorCode?, message: string?) Called once when the search finishes.
+function LibNavMesh.FindPathAsync(origin, destination, cost, callback)
+    asyncSearches[#asyncSearches + 1] = {
+        thread = coroutine.create(function() return FindPathCore(origin, destination, cost, true) end),
+        callback = callback,
+    }
+    asyncDriver = asyncDriver or CreateFrame("Frame")
+    asyncDriver:SetScript("OnUpdate", RunAsyncSearches)
 end
 
 --- Return the perpendicular distance from a point to a finite segment.
@@ -1857,6 +1993,226 @@ if LibNavMesh.DEBUG then
         return worldPosition
     end
 
+    --- A user-built debug path made of UI-map waypoints, routed leg by leg with FindPath.
+    --- @class LibNavMesh.DebugPath
+    --- @field id integer Path index shown in listings.
+    --- @field waypoints LibNavMesh.WorldPosition[] Waypoints in insertion order.
+    --- @field closed boolean Whether further waypoints are rejected.
+    --- @field display LibNavMesh.PathDisplayHandle? Overlay of the routed legs.
+    --- @field refreshToken integer? Identifies the latest routing request so stale results are dropped.
+
+    local debugPaths = {}       --- @type table<integer, LibNavMesh.DebugPath>
+    local nextDebugPathID = 1
+    local currentDebugPath      --- @type LibNavMesh.DebugPath?
+
+    --- Hide a debug path's overlay.
+    --- @param debugPath LibNavMesh.DebugPath Path whose overlay is removed.
+    local function HideDebugPath(debugPath)
+        debugPath.refreshToken = (debugPath.refreshToken or 0) + 1 -- cancel in-flight routing
+        if debugPath.display then
+            LibNavMesh.HidePath(debugPath.display)
+            debugPath.display = nil
+        end
+    end
+
+    --- Route every consecutive waypoint pair over several frames and redraw the path's overlay.
+    --- @param debugPath LibNavMesh.DebugPath Path to route and display.
+    local function RefreshDebugPath(debugPath)
+        HideDebugPath(debugPath)
+        debugPath.refreshToken = (debugPath.refreshToken or 0) + 1
+        local token = debugPath.refreshToken
+        local waypoints = {}
+        for index, waypoint in ipairs(debugPath.waypoints) do
+            waypoints[index] = waypoint
+        end
+        if #waypoints < 2 then
+            return
+        end
+
+        local route = { { mapID = waypoints[1].mapID, worldX = waypoints[1].worldX, worldY = waypoints[1].worldY } }
+        local startedAt = DebugProfileStop()
+        local function RouteLeg(leg)
+            if token ~= debugPath.refreshToken then
+                return -- superseded by a newer edit
+            end
+
+            if leg >= #waypoints then
+                local handle, errorCode, message = LibNavMesh.ShowPath(CreatePathHandle(route))
+                if not handle then
+                    print(string.format("LibNavMesh path %d: overlay failed: %s: %s", debugPath.id, tostring(errorCode), tostring(message)))
+                    return
+                end
+                debugPath.display = handle
+                print(string.format("LibNavMesh path %d: routed %d legs, %d points in %.0f ms. Open the World Map to view it.",
+                    debugPath.id, #waypoints - 1, #route, DebugProfileStop() - startedAt))
+                return
+            end
+
+            LibNavMesh.FindPathAsync(waypoints[leg], waypoints[leg + 1], nil, function(legPath, errorCode, message)
+                if token ~= debugPath.refreshToken then
+                    return
+                end
+
+                if not legPath then
+                    print(string.format("LibNavMesh path %d: leg %d -> %d failed: %s: %s", debugPath.id, leg, leg + 1, tostring(errorCode), tostring(message)))
+                    return
+                end
+
+                local legWaypoints = assert(LibNavMesh.GetPathWaypoints(legPath))
+                for index = 2, #legWaypoints do
+                    route[#route + 1] = legWaypoints[index]
+                end
+                RouteLeg(leg + 1)
+            end)
+        end
+        print(string.format("LibNavMesh path %d: routing %d legs...", debugPath.id, #waypoints - 1))
+        RouteLeg(1)
+    end
+
+    --- Parse a path ID argument, defaulting to the current path.
+    --- @param argument string? Optional path ID text.
+    --- @return LibNavMesh.DebugPath? debugPath Matching path, or nil after printing why none applies.
+    local function ResolveDebugPath(argument)
+        local debugPath = currentDebugPath
+        if argument ~= nil then
+            debugPath = debugPaths[tonumber(argument)]
+        end
+        if not debugPath then
+            print("LibNavMesh path: no such path. Use /libnavmesh path new or /libnavmesh path list.")
+        end
+        return debugPath
+    end
+
+    --- Handle the "path" family of debug commands.
+    --- @param arguments string[] Whitespace-separated arguments after "path".
+    local function HandleDebugPathCommand(arguments)
+        local action = (arguments[1] or ""):lower()
+        if action == "new" then
+            local debugPath = { id = nextDebugPathID, waypoints = {}, closed = false }
+            nextDebugPathID = nextDebugPathID + 1
+            debugPaths[debugPath.id] = debugPath
+            currentDebugPath = debugPath
+            print(string.format("LibNavMesh path %d created and selected. Add waypoints with /libnavmesh path add [uiMapId] [x] [y].", debugPath.id))
+        elseif action == "add" then
+            local debugPath = currentDebugPath
+            if not debugPath then
+                print("LibNavMesh path: no path selected. Use /libnavmesh path new first.")
+                return
+            end
+
+            if debugPath.closed then
+                print(string.format("LibNavMesh path %d is closed. Use /libnavmesh path new to start another path.", debugPath.id))
+                return
+            end
+
+            local uiMapID, x, y
+            if #arguments == 1 or #arguments == 3 then
+                -- Without a map ID, use the map the player is currently in.
+                uiMapID = GetBestMapForUnit("player")
+                if not uiMapID then
+                    print("LibNavMesh path: the player's current map is unavailable.")
+                    return
+                end
+
+                if #arguments == 1 then
+                    local playerPosition = GetPlayerMapPosition(uiMapID, "player")
+                    if not playerPosition then
+                        print("LibNavMesh path: the player's map position is unavailable.")
+                        return
+                    end
+                    x, y = playerPosition.x, playerPosition.y
+                else
+                    x, y = tonumber(arguments[2]), tonumber(arguments[3])
+                end
+            else
+                uiMapID, x, y = tonumber(arguments[2]), tonumber(arguments[3]), tonumber(arguments[4])
+            end
+            if not uiMapID or not x or not y or #arguments == 2 or #arguments > 4 then
+                print("Usage: /libnavmesh path add [uiMapId] [x] [y]  (uiMapId optional; x and y are map-local, 0-1 or 0-100)")
+                return
+            end
+
+            -- Accept coordinates as fractions or as the percentages shown on the map.
+            if x > 1 or y > 1 then
+                x, y = x / 100, y / 100
+            end
+            if x < 0 or x > 1 or y < 0 or y > 1 then
+                print("LibNavMesh path: x and y must be within the map (0-1 or 0-100).")
+                return
+            end
+
+            local mapID, worldPosition = GetWorldPosFromMapPos(uiMapID, CreateVector2D(x, y))
+            if not mapID or not worldPosition then
+                print(string.format("LibNavMesh path: UI map %d has no world position for (%.4f, %.4f).", uiMapID, x, y))
+                return
+            end
+
+            local waypoint = { mapID = mapID, worldX = worldPosition.x, worldY = worldPosition.y }
+            if #debugPath.waypoints > 0 and debugPath.waypoints[1].mapID ~= mapID then
+                print(string.format("LibNavMesh path: waypoint is on map %d but path %d is on map %d; cross-map paths are not supported.", mapID, debugPath.id, debugPath.waypoints[1].mapID))
+                return
+            end
+
+            debugPath.waypoints[#debugPath.waypoints + 1] = waypoint
+            print(string.format("LibNavMesh path %d: waypoint %d = map %d worldX=%.3f worldY=%.3f tile=adt_%d_%d",
+                debugPath.id, #debugPath.waypoints, mapID, waypoint.worldX, waypoint.worldY,
+                floor(32 - waypoint.worldY / TILE_SIZE), floor(32 - waypoint.worldX / TILE_SIZE)))
+            RefreshDebugPath(debugPath)
+        elseif action == "remove" then
+            local debugPath = currentDebugPath
+            local index = tonumber(arguments[2])
+            if not debugPath then
+                print("LibNavMesh path: no path selected. Use /libnavmesh path new first.")
+            elseif not index or index ~= floor(index) or index < 1 or index > #debugPath.waypoints then
+                print(string.format("Usage: /libnavmesh path remove [index]  (path %d has %d waypoints)", debugPath.id, #debugPath.waypoints))
+            else
+                table.remove(debugPath.waypoints, index)
+                print(string.format("LibNavMesh path %d: removed waypoint %d; %d remaining.", debugPath.id, index, #debugPath.waypoints))
+                RefreshDebugPath(debugPath)
+            end
+        elseif action == "close" then
+            local debugPath = ResolveDebugPath(arguments[2])
+            if debugPath then
+                debugPath.closed = true
+                print(string.format("LibNavMesh path %d closed with %d waypoints.", debugPath.id, #debugPath.waypoints))
+            end
+        elseif action == "select" then
+            local debugPath = ResolveDebugPath(arguments[2])
+            if debugPath then
+                currentDebugPath = debugPath
+                print(string.format("LibNavMesh path %d selected.", debugPath.id))
+            end
+        elseif action == "delete" then
+            local debugPath = ResolveDebugPath(arguments[2])
+            if debugPath then
+                HideDebugPath(debugPath)
+                debugPaths[debugPath.id] = nil
+                if currentDebugPath == debugPath then
+                    currentDebugPath = nil
+                end
+                print(string.format("LibNavMesh path %d deleted.", debugPath.id))
+            end
+        elseif action == "list" then
+            local count = 0
+            for id = 1, nextDebugPathID - 1 do
+                local debugPath = debugPaths[id]
+                if debugPath then
+                    count = count + 1
+                    print(string.format("LibNavMesh path %d%s: %s, %d waypoints%s", id, debugPath == currentDebugPath and " (selected)" or "",
+                        debugPath.closed and "closed" or "open", #debugPath.waypoints, debugPath.display and ", displayed" or ""))
+                    for index, waypoint in ipairs(debugPath.waypoints) do
+                        print(string.format("  %d: map %d worldX=%.3f worldY=%.3f", index, waypoint.mapID, waypoint.worldX, waypoint.worldY))
+                    end
+                end
+            end
+            if count == 0 then
+                print("LibNavMesh path: no paths.")
+            end
+        else
+            print("Usage: /libnavmesh path new | add [uiMapId] [x] [y] | remove [index] | close [id] | select [id] | delete [id] | list")
+        end
+    end
+
     --- Run in-game commands for testing coordinates and the path overlay.
     --- @param message string Command text passed by SlashCmdList.
     local function HandleLibNavMeshSlashCommand(message)
@@ -1937,12 +2293,22 @@ if LibNavMesh.DEBUG then
                 end
             end
             print("LibNavMesh route: fixture route set. Open the World Map to view it.")
+        elseif message == "path" or message:match("^path%s") then
+            local arguments = {}
+            for token in message:gmatch("%S+") do
+                arguments[#arguments + 1] = token
+            end
+            table.remove(arguments, 1)
+            HandleDebugPathCommand(arguments)
         elseif message == "clear" then
             ClearDebugOverlay()
             LibNavMesh.ClearDestination()
+            for _, debugPath in pairs(debugPaths) do
+                HideDebugPath(debugPath)
+            end
             print("LibNavMesh: path overlay cleared.")
         else
-            print("Usage: /libnavmesh sample | route [planar | ascent] | clear")
+            print("Usage: /libnavmesh sample | route [planar | ascent] | path ... | clear")
         end
     end
 

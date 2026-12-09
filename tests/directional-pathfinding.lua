@@ -232,4 +232,33 @@ local flatLow = assert(library.FindPath(flatOrigin, flatDestination, library.Pat
 local _, flatPlanarDistance = routeMetrics(flatPlanar, 0.3)
 local flatAscent, flatLowDistance = routeMetrics(flatLow, 0.3)
 assert(flatAscent == 0 and math.abs(flatPlanarDistance - flatLowDistance) < 0.000001)
+local function makeFullTile(mapID, tileY, tileX)
+    local tile = makeTile(mapID, 0, allTriangles)
+    tile.tileY, tile.tileX = tileY, tileX
+    tile.originX = (31 - tileY) * 533 + (31 - tileY) / 3
+    tile.originZ = (31 - tileX) * 533 + (31 - tileX) / 3
+    tile.triangleCount = 65536
+    tile.trianglePresenceMask = nil
+    return tile
+end
+
+for _, tileCoordinates in ipairs({ { 31, 31 }, { 30, 31 }, { 31, 30 } }) do
+    assert(library.RegisterTile(makeFullTile(20, tileCoordinates[1], tileCoordinates[2])))
+end
+local tileSpan = 256
+local function crossPoint(gridX, gridZ)
+    return point(20, gridX, gridZ)
+end
+local acrossY = assert(library.FindPath(crossPoint(tileSpan - 3, 100), crossPoint(tileSpan + 3, 100)))
+local acrossYWaypoints = assert(library.GetPathWaypoints(acrossY))
+assert(acrossYWaypoints[#acrossYWaypoints].worldY > tileSpan * gridStep)
+expectPath(crossPoint(tileSpan + 3, 100), crossPoint(tileSpan - 3, 100), true)
+expectPath(crossPoint(100, tileSpan - 3), crossPoint(100, tileSpan + 3), true)
+expectPath(crossPoint(100, tileSpan + 3), crossPoint(100, tileSpan - 3), true)
+expectPath(crossPoint(tileSpan + 3, 100), crossPoint(100, tileSpan + 3), true)
+
+-- The tile beyond the gap is not loaded.
+local uncovered, uncoveredCode = library.FindPath(crossPoint(100, 100), crossPoint(100, 2 * tileSpan + 10))
+assert(uncovered == nil and uncoveredCode == "NO_COVERAGE")
+
 print("directional pathfinding tests passed")
