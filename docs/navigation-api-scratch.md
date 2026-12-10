@@ -47,12 +47,24 @@ The prototype resolves each endpoint to a containing terrain triangle and checks
 
 The optional cost criterion defaults to `LibNavMesh.PathCost.PLANAR_DISTANCE`. `LibNavMesh.PathCost.LEAST_ASCENT` minimizes planar distance plus the sum of positive elevation changes along these segments, with equal weight per yard. Descents do not cancel climbs and there is no separate steepness penalty; either criterion is limited to the routes represented by this search.
 
+### Route-Quality Goals
+
+These are goals for future work, not additional guarantees of the current prototype. For acceleration, compare against the existing fine-triangle search using the same registered tiles, endpoints, movement rules, and cost criterion.
+
+- Evaluate the trade-off between route quality and speed rather than requiring exact reference cost. A roughly 15-yard difference on the reported 7,512-yard route is a point of reference, not a hard limit; measure results before deciding what is acceptable. The reference optimizes only the current centroid-and-edge-midpoint graph, not all continuous paths over the terrain.
+- Preserve the reference search's route availability and existing error-code semantics: an optimization must not turn a valid route into `NO_PATH`, report a route that violates the reference movement rules, or change `NO_COVERAGE` into `NO_PATH`. Unexpected search failures must remain distinguishable from `NO_PATH`. If acceleration data is unavailable or incompatible, use the reference search.
+- Preserve the directional walking rule on every traversed triangle: uphill movement is blocked when that triangle's steepest slope exceeds 50 degrees, while downhill and level movement remain allowed. Do not treat an entire steep triangle as categorically impassable. These are terrain-model constraints, not proof that a player can follow the route in game.
+- Compare accelerated and reference searches on identical inputs, including arbitrary endpoints, both directions, holes, steep slopes, tile seams, disconnected terrain, and both cost criteria. Report both costs and their difference, and validate reachability and reconstructed segment constraints separately from cost.
+- Measure search time, reconstruction time, preprocessing time, generated-data size, and runtime memory alongside route cost. Include the long cross-tile route reported in game and distinguish desktop benchmarks from in-game results.
+
+Path smoothing is applied to the returned route: shortcuts are checked leaf by leaf against the directional movement rule and, for `LEAST_ASCENT`, must not increase length plus ascent relative to the route they replace. Smoothing can therefore return a shorter route than the raw search graph. Display-only simplification does not change the returned path.
+
 On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` exposes the actual mutable array of planar points:
 
 ```lua
 {
     { mapID = ..., worldX = ..., worldY = ... }, -- requested origin
-    -- triangle centroids along the route
+    -- smoothed route points; steep terrain keeps extra bends
     { mapID = ..., worldX = ..., worldY = ... }, -- requested destination
 }
 ```
@@ -95,7 +107,7 @@ On failure, return `nil`, a stable error code, and optionally a diagnostic messa
 
 ## Compiled Heightfield Data
 
-The C++ converter prototype is documented in [heightfield-compiler.md](./heightfield-compiler.md). It emits one Lua data chunk per terrain tile, registered through `LibNavMesh.RegisterTile`. The schema stores 33,025 quantized terrain heights plus a 65,536-slot triangle presence mask, with fixed triangle topology and neighbor relationships inferred rather than serialized. The compiler does not classify slope or encode movement rules.
+The C++ converter prototype is documented in [heightfield-compiler.md](./heightfield-compiler.md). It emits one Lua data chunk per terrain tile, registered through `LibNavMesh.RegisterTile`. Each tile stores 33,025 quantized terrain heights, a 65,536-slot triangle presence mask when needed, and an adaptive level map computed from slope and triangle presence. Neighbor relationships are inferred rather than serialized.
 
 The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It traverses tile boundaries on the same map, but does not implement step-height filtering or clearance.
 

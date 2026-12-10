@@ -59,14 +59,21 @@ $maps = @(
                 foreach ($map in Get-ChildItem -LiteralPath $mapsPath -Directory | Sort-Object Name) {
                     $tiles = @(Get-ChildItem -LiteralPath $map.FullName -File -Filter 'adt_*.obj' | Sort-Object Name)
                     if ($tiles.Count -gt 0) {
-                        if (-not $mapIDs.ContainsKey($map.Name)) {
-                            throw "Unknown map '$($map.Name)'; add its world map ID to tools\compile_all_tiles.ps1."
+                        # Blizzard names a few maps (azeroth, kalimdor); every other folder is named by its numeric map ID.
+                        if ($mapIDs.ContainsKey($map.Name)) {
+                            $mapID = $mapIDs[$map.Name]
+                        }
+                        elseif ($map.Name -match '^\d+$') {
+                            $mapID = [int] $map.Name
+                        }
+                        else {
+                            throw "Unknown map '$($map.Name)'; name its folder by numeric map ID or add it to `$mapIDs in tools\compile_all_tiles.ps1."
                         }
                         [PSCustomObject]@{
                             Product = $product.Name
                             Version = $version.Name
                             Map = $map.Name
-                            MapID = $mapIDs[$map.Name]
+                            MapID = $mapID
                             Tiles = $tiles
                         }
                     }

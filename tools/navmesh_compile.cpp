@@ -9,7 +9,6 @@
 #include <iostream>
 #include <limits>
 #include <map>
-#include <numeric>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -32,6 +31,8 @@ constexpr double kTileSize = 533.3333333333333;
 constexpr double kGridStep = kTileSize / 256.0;
 constexpr double kGridTolerance = 0.01;
 constexpr double kDuplicateHeightTolerance = 0.01;
+constexpr double kAdaptiveSlopeMargin = 1.0 - 1e-9;
+constexpr int kAdaptiveMaxLevel = 7;
 constexpr std::uint16_t kMissingHeight = 65535;
 
 using Point2 = std::pair<int, int>;
@@ -95,6 +96,12 @@ const std::array<Pattern, kTriangleTypeCount> kPatterns = {{
 bool IsFinite(double value)
 {
     return std::isfinite(value);
+}
+
+bool SameFilePath(const fs::path& first, const fs::path& second)
+{
+    return fs::absolute(first).lexically_normal() == fs::absolute(second).lexically_normal()
+        || (fs::exists(first) && fs::exists(second) && fs::equivalent(first, second));
 }
 
 std::string Usage()
@@ -170,11 +177,10 @@ Options ParseArguments(int argc, char** argv)
     {
         Fail("all arguments are required\n" + Usage());
     }
-    if (fs::absolute(options.input) == fs::absolute(options.output))
+    if (SameFilePath(options.input, options.output))
     {
         Fail("input and output paths must be different");
     }
-
     return options;
 }
 
@@ -432,6 +438,120 @@ std::string FormatNumber(double value)
     return output.str();
 }
 
+std::vector<std::uint8_t> BuildAdaptiveLevelMap(
+    const std::vector<bool>& occupiedSlots,
+    const std::vector<std::uint8_t>& heightBytes,
+    double heightMinimum,
+    double heightScale)
+{
+    const std::array<FaceShape, kTriangleTypeCount> patterns = {{
+        {{{1, 1}, {2, 0}, {2, 2}}},
+        {{{0, 2}, {1, 1}, {2, 2}}},
+        {{{0, 0}, {0, 2}, {1, 1}}},
+        {{{0, 0}, {1, 1}, {2, 0}}},
+    }};
+    const double maxGradientSquared = std::pow(std::tan(50.0 * std::acos(-1.0) / 180.0), 2) * kAdaptiveSlopeMargin;
+    std::array<std::vector<bool>, kAdaptiveMaxLevel + 1> flat;
+
+    const auto blockIsFlat = [&](int cellX, int cellZ, int size)
+    {
+        for (int type = 0; type < kTriangleTypeCount; ++type)
+        {
+            if (size == 1 && !occupiedSlots[type * kTrianglesPerType + cellZ * kCellsPerAxis + cellX])
+            {
+                return false;
+            }
+            const FaceShape& points = patterns[type];
+            std::array<double, 3> heights{};
+            for (std::size_t i = 0; i < points.size(); ++i)
+            {
+                const int gridX = cellX * 2 + points[i].first * size;
+                const int gridZ = cellZ * 2 + points[i].second * size;
+                const std::size_t offset = HeightSampleIndex(gridX, gridZ) * 2;
+                const unsigned int encoded = heightBytes[offset] + static_cast<unsigned int>(heightBytes[offset + 1]) * 256;
+                if (encoded == kMissingHeight)
+                {
+                    return false;
+                }
+                heights[i] = heightMinimum + encoded * heightScale;
+            }
+            const double step = kGridStep * size;
+            const double ax = (points[1].first - points[0].first) * step;
+            const double az = (points[1].second - points[0].second) * step;
+            const double bx = (points[2].first - points[0].first) * step;
+            const double bz = (points[2].second - points[0].second) * step;
+            const double determinant = ax * bz - bx * az;
+            const double gradientX = ((heights[1] - heights[0]) * bz - (heights[2] - heights[0]) * az) / determinant;
+            const double gradientZ = (ax * (heights[2] - heights[0]) - bx * (heights[1] - heights[0])) / determinant;
+            if (!IsFinite(gradientX) || !IsFinite(gradientZ) || gradientX * gradientX + gradientZ * gradientZ > maxGradientSquared)
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    flat[0].resize(kTrianglesPerType);
+    for (int z = 0; z < kCellsPerAxis; ++z)
+    {
+        for (int x = 0; x < kCellsPerAxis; ++x)
+        {
+            flat[0][z * kCellsPerAxis + x] = blockIsFlat(x, z, 1);
+        }
+    }
+    for (int level = 1; level <= kAdaptiveMaxLevel; ++level)
+    {
+        const int size = 1 << level;
+        const int count = kCellsPerAxis / size;
+        const int belowCount = count * 2;
+        flat[level].resize(count * count);
+        for (int z = 0; z < count; ++z)
+        {
+            for (int x = 0; x < count; ++x)
+            {
+                const int index = z * 2 * belowCount + x * 2;
+                flat[level][z * count + x] =
+                    flat[level - 1][index] && flat[level - 1][index + 1]
+                    && flat[level - 1][index + belowCount] && flat[level - 1][index + belowCount + 1]
+                    && blockIsFlat(x * size, z * size, size);
+            }
+        }
+    }
+
+    std::vector<std::uint8_t> levels(kTrianglesPerType);
+    const auto assign = [&](const auto& self, int level, int blockX, int blockZ) -> void
+    {
+        const int size = 1 << level;
+        const int count = kCellsPerAxis / size;
+        if (level == 0 || flat[level][blockZ * count + blockX])
+        {
+            for (int z = blockZ * size; z < (blockZ + 1) * size; ++z)
+            {
+                for (int x = blockX * size; x < (blockX + 1) * size; ++x)
+                {
+                    levels[z * kCellsPerAxis + x] = static_cast<std::uint8_t>(level);
+                }
+            }
+            return;
+        }
+        for (int dz = 0; dz < 2; ++dz)
+        {
+            for (int dx = 0; dx < 2; ++dx)
+            {
+                self(self, level - 1, blockX * 2 + dx, blockZ * 2 + dz);
+            }
+        }
+    };
+    assign(assign, kAdaptiveMaxLevel, 0, 0);
+
+    std::vector<std::uint8_t> packed(kTrianglesPerType / 2);
+    for (std::size_t i = 0; i < packed.size(); ++i)
+    {
+        packed[i] = static_cast<std::uint8_t>(levels[i * 2] + levels[i * 2 + 1] * 16);
+    }
+    return packed;
+}
+
 void WriteLuaFile(
     const Options& options,
     int tileY,
@@ -443,7 +563,8 @@ void WriteLuaFile(
     double maximumGridError,
     std::size_t faceCount,
     const std::vector<std::uint8_t>& heightBytes,
-    const std::vector<std::uint8_t>& trianglePresenceMask)
+    const std::vector<std::uint8_t>& trianglePresenceMask,
+    const std::vector<std::uint8_t>& adaptiveLevelMap)
 {
     const fs::path outputDirectory = options.output.parent_path();
     if (!outputDirectory.empty())
@@ -485,6 +606,7 @@ void WriteLuaFile(
     {
         WriteByteString(output, "trianglePresenceMask", trianglePresenceMask);
     }
+    WriteByteString(output, "adaptiveLevelMap", adaptiveLevelMap);
     output << "})\n"
         << "if not success then\n"
         << "    error(\"LibNavMesh tile registration failed: \" .. tostring(errorCode) .. \": \" .. tostring(errorMessage))\n"
@@ -521,11 +643,18 @@ void Compile(const Options& options)
         minimumHeight = std::min(minimumHeight, vertex.y);
         maximumHeight = std::max(maximumHeight, vertex.y);
     }
-    if (std::abs((maximumX - minimumX) - kTileSize) > 0.02
-        || std::abs((maximumZ - minimumZ) - kTileSize) > 0.02)
+    if (vertices.empty()
+        || maximumX - minimumX > kTileSize + 0.02
+        || maximumZ - minimumZ > kTileSize + 0.02)
     {
-        Fail("input terrain bounds do not match the supported 533.333-unit tile size");
+        Fail("input terrain bounds exceed the supported 533.333-unit tile size");
     }
+    // Tiles missing terrain chunks span less than a full tile, so place the lattice by the tile index.
+    // Full tiles keep their own minimum as the origin.
+    const double nominalX = (31 - tileY) * kTileSize;
+    const double nominalZ = (31 - tileX) * kTileSize;
+    minimumX -= std::llround((minimumX - nominalX) / kGridStep) * kGridStep;
+    minimumZ -= std::llround((minimumZ - nominalZ) / kGridStep) * kGridStep;
     if (faces.size() > static_cast<std::size_t>(kTriangleSlotCount))
     {
         Fail("input has more triangles than the supported tile topology");
@@ -685,6 +814,8 @@ void Compile(const Options& options)
         }
     }
 
+    const std::vector<std::uint8_t> adaptiveLevelMap =
+        BuildAdaptiveLevelMap(occupiedSlots, heightBytes, minimumHeight, heightScale);
     const std::size_t holeCount = kTriangleSlotCount - faces.size();
     WriteLuaFile(
         options,
@@ -697,7 +828,8 @@ void Compile(const Options& options)
         maximumGridError,
         faces.size(),
         heightBytes,
-        trianglePresenceMask);
+        trianglePresenceMask,
+        adaptiveLevelMap);
 
     const std::uintmax_t outputBytes = fs::file_size(options.output);
     std::cout << "Tile: adt_" << tileY << "_" << tileX << '\n'
@@ -712,7 +844,7 @@ void Compile(const Options& options)
         << "Maximum height quantization error: " << maximumHeightError << '\n'
         << "Maximum horizontal grid reconstruction error: " << maximumGridError << '\n'
         << "Packed payload bytes: " << heightBytes.size()
-            + (faces.size() < kTriangleSlotCount ? trianglePresenceMask.size() : 0) << '\n'
+            + (faces.size() < kTriangleSlotCount ? trianglePresenceMask.size() : 0) + adaptiveLevelMap.size() << '\n'
         << "Lua output bytes: " << outputBytes << '\n'
         << "Output: " << options.output.string() << '\n';
 }

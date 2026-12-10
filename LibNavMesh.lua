@@ -41,14 +41,20 @@ end
 local abs = math.abs
 local assert = assert
 local byte = string.byte
+local char = string.char
+local concat = table.concat
 local error = error
 local floor = math.floor
 local huge = math.huge
 local max = math.max
 local min = math.min
+local pairs = pairs
 local print = print
 local rad = math.rad
+local rep = string.rep
+local sort = table.sort
 local sqrt = math.sqrt
+local sub = string.sub
 local tan = math.tan
 local tonumber = tonumber
 local tostring = tostring
@@ -73,12 +79,24 @@ local TILE_TRIANGLES_PER_TYPE = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS
 local TILE_HEIGHT_SAMPLE_COUNT = 33025
 local TILE_HEIGHT_BYTE_COUNT = TILE_HEIGHT_SAMPLE_COUNT * 2
 local TILE_PRESENCE_BYTE_COUNT = TILE_TRIANGLE_SLOTS / 8
+local ADAPTIVE_LEVEL_MAP_BYTE_COUNT = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS / 2
+local ADAPTIVE_LEVEL_SIZES = { [0] = 1, 2, 4, 8, 16, 32, 64, 128 }
 local FULL_TILE_PRESENCE_MASK = string.rep("\255", TILE_PRESENCE_BYTE_COUNT)
 local TILE_SIZE = 533 + (1 / 3)
 local TILE_GRID_STEP = TILE_SIZE / 256
 local TILE_GRID_STEP_TOLERANCE = 0.000001
 local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floating-point rounding.
 local MAX_UPHILL_GRADIENT_SQUARED = tan(rad(50)) ^ 2
+local PATH_RELAX_MAX_PASSES = 400
+local PATH_RELAX_TOLERANCE = 0.01 -- Stop straightening once no waypoint moves farther than this many yards.
+local PATH_PORTAL_INSET = 0.5 -- Keep waypoints this far inside a shared edge so segments never run along a triangle boundary.
+local PATH_SMOOTH_PROBE_STEP = 0.0001 -- Yards past a leaf boundary used to identify the next leaf.
+local PATH_SMOOTH_TIE_TOLERANCE = 0.000001 -- Treat a segment this close to a triangle diagonal as lying on both triangles.
+local PATH_SMOOTH_COST_TOLERANCE = 0.000001 -- Yards of rounding slack when comparing a shortcut with the route it replaces.
+local PATH_SMOOTH_ASCENT_WINDOW = 64 -- Waypoints a least-ascent shortcut may skip.
+local PATH_SMOOTH_MAX_REFINEMENTS = 4 -- Extra exhaustive smoothing passes over an already smoothed route.
+local PATH_SMOOTH_SEAM_TOLERANCE = 0.01 -- Grid units a probe may overshoot a tile edge and still count as inside it.
+local PATH_SMOOTH_YIELD_INTERVAL = 500 -- Segment tests between yields of a sliced search.
 local TEXTURE_DIR = "Interface\\AddOns\\" .. addonName .. (addonName == MAJOR and "\\textures\\" or "\\Libs\\LibNavMesh\\textures\\")
 local PATH_LINE_TEXTURE = TEXTURE_DIR .. "path-line.png"
 local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png"
@@ -140,6 +158,7 @@ LibNavMesh.DEBUG = false
 --- @field maxGridError number Maximum source-coordinate error when snapped to the grid.
 --- @field heightSamples string Little-endian uint16 heights; 65535 denotes an absent sample.
 --- @field trianglePresenceMask string? LSB-first bitset of present canonical triangles; omitted when all triangles are present.
+--- @field adaptiveLevelMap string? Two precomputed quadtree cell levels per byte, or nil for fine traversal.
 
 --- Stable registration errors returned for generated tile data.
 --- @alias LibNavMesh.RegisterTileErrorCode
@@ -149,7 +168,11 @@ LibNavMesh.DEBUG = false
 --- Registered tiles indexed by map ID, then tile key.
 --- @type table<integer, table<string, LibNavMesh.CompiledHeightfieldTile>>
 local compiledTiles = {}
+local adaptiveLevelMaps = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledHeightfieldTile, string>
+local adaptiveMaps = {} --- @type table<integer, boolean>
 local findPathTopologyDisabled = {} --- @type table<integer, boolean>
+local findPathCentroidCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
+local findPathGradientCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
 
 --- Check whether a value is a finite number.
 --- @param value any Number value to check.
@@ -196,6 +219,27 @@ local function GetHeightSample(tile, gridX, gridZ)
         return nil
     end
     return tile.heightMinimum + encodedHeight * tile.heightScale
+end
+
+--- Return the adaptive level and aligned leaf origin for a fine cell.
+--- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
+--- @param cellX integer Fine cell X.
+--- @param cellZ integer Fine cell Z.
+--- @return integer level Quadtree level; zero means an original-resolution cell.
+--- @return integer leafX Aligned fine-cell X origin.
+--- @return integer leafZ Aligned fine-cell Z origin.
+--- @return integer size Leaf size in fine cells per axis.
+local function GetAdaptiveCell(tile, cellX, cellZ)
+    local levelMap = adaptiveLevelMaps[tile]
+    if not levelMap then
+        return 0, cellX, cellZ, 1
+    end
+
+    local cellIndex = cellZ * TILE_CELLS_PER_AXIS + cellX
+    local packed = byte(levelMap, floor(cellIndex / 2) + 1)
+    local level = cellIndex % 2 == 0 and packed % 16 or floor(packed / 16)
+    local size = ADAPTIVE_LEVEL_SIZES[level]
+    return level, cellX - cellX % size, cellZ - cellZ % size, size
 end
 
 --- Return barycentric weights when a point is inside a triangle.
@@ -266,6 +310,8 @@ function LibNavMesh.RegisterTile(tile)
         or (tile.triangleCount < TILE_TRIANGLE_SLOTS
             and (type(tile.trianglePresenceMask) ~= "string"
                 or #tile.trianglePresenceMask ~= TILE_PRESENCE_BYTE_COUNT))
+        or (tile.adaptiveLevelMap ~= nil
+            and (type(tile.adaptiveLevelMap) ~= "string" or #tile.adaptiveLevelMap ~= ADAPTIVE_LEVEL_MAP_BYTE_COUNT))
     if invalidTile then
         return nil, "INVALID_ARGUMENT", "tile metadata or packed data does not match schema version 1"
     end
@@ -292,6 +338,7 @@ function LibNavMesh.RegisterTile(tile)
             and existing.heightScale == tile.heightScale
             and existing.maxGridError == tile.maxGridError
             and existing.heightSamples == tile.heightSamples
+            and existing.adaptiveLevelMap == tile.adaptiveLevelMap
             and (existing.trianglePresenceMask == tile.trianglePresenceMask
                 or tile.triangleCount == TILE_TRIANGLE_SLOTS)
         if identical then
@@ -301,6 +348,11 @@ function LibNavMesh.RegisterTile(tile)
     end
 
     mapTiles[tileKey] = tile
+    if tile.adaptiveLevelMap then
+        adaptiveLevelMaps[tile] = tile.adaptiveLevelMap
+        adaptiveMaps[tile.mapID] = true
+        findPathTopologyDisabled[tile.mapID] = true
+    end
     if abs(tile.originX) > FIND_PATH_HEURISTIC_MAX_ORIGIN or abs(tile.originZ) > FIND_PATH_HEURISTIC_MAX_ORIGIN then
         findPathTopologyDisabled[tile.mapID] = true
     end
@@ -714,9 +766,9 @@ local function GetPathTexture(view, textures, index, asset)
         texture:SetTexture(asset, "CLAMP", "CLAMP", "LINEAR")
         texture:SetSnapToPixelGrid(false)
         texture:SetTexelSnappingBias(0)
-        texture:SetVertexColor(1, 0.2, 0.1, 1)
         textures[index] = texture
     end
+    texture:SetVertexColor(1, 0.2, 0.1, 1)
     texture:Show()
     return texture
 end
@@ -1060,14 +1112,23 @@ end
 ---| "NO_PATH"
 ---| "SEARCH_FAILED"
 
-local findPathCentroidCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
-local findPathGradientCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
-
 --- Test whether a triangle slot contains source terrain.
 --- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
 --- @param triangleID integer Canonical triangle ID.
 --- @return boolean present Whether the triangle exists.
 local function FindPathTriangleIsPresent(tile, triangleID)
+    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local level, leafX, leafZ, size = GetAdaptiveCell(tile, cellX, cellZ)
+    if cellX ~= leafX or cellZ ~= leafZ then
+        return false
+    end
+    if level > 0 then
+        return true
+    end
+
     if tile.trianglePresenceMask == nil then
         return true
     end
@@ -1091,19 +1152,23 @@ local function GetFindPathTriangleGradient(tile, triangleID)
     local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
     local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
     local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local _, leafX, leafZ, size = GetAdaptiveCell(tile, cellX, cellZ)
+    if cellX ~= leafX or cellZ ~= leafZ then
+        return nil
+    end
     local pattern = FIND_PATH_PATTERNS[triangleType + 1]
     local a, b, c = pattern[1], pattern[2], pattern[3]
-    local heightA = GetHeightSample(tile, cellX * 2 + a[1], cellZ * 2 + a[2])
-    local heightB = GetHeightSample(tile, cellX * 2 + b[1], cellZ * 2 + b[2])
-    local heightC = GetHeightSample(tile, cellX * 2 + c[1], cellZ * 2 + c[2])
+    local heightA = GetHeightSample(tile, cellX * 2 + a[1] * size, cellZ * 2 + a[2] * size)
+    local heightB = GetHeightSample(tile, cellX * 2 + b[1] * size, cellZ * 2 + b[2] * size)
+    local heightC = GetHeightSample(tile, cellX * 2 + c[1] * size, cellZ * 2 + c[2] * size)
     if heightA == nil or heightB == nil or heightC == nil then
         return nil
     end
 
-    local ax = (b[1] - a[1]) * tile.gridStep
-    local az = (b[2] - a[2]) * tile.gridStep
-    local bx = (c[1] - a[1]) * tile.gridStep
-    local bz = (c[2] - a[2]) * tile.gridStep
+    local ax = (b[1] - a[1]) * tile.gridStep * size
+    local az = (b[2] - a[2]) * tile.gridStep * size
+    local bx = (c[1] - a[1]) * tile.gridStep * size
+    local bz = (c[2] - a[2]) * tile.gridStep * size
     local determinant = ax * bz - bx * az
     local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
     local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
@@ -1147,8 +1212,9 @@ local function GetFindPathTriangleCentroid(tile, triangleID)
     local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
     local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
     local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-    local gridX = (cellX * 6 + FIND_PATH_CENTROID_X_SUM[triangleType + 1]) / 3
-    local gridZ = (cellZ * 6 + FIND_PATH_CENTROID_Z_SUM[triangleType + 1]) / 3
+    local _, leafX, leafZ, size = GetAdaptiveCell(tile, cellX, cellZ)
+    local gridX = leafX * 2 + FIND_PATH_CENTROID_X_SUM[triangleType + 1] / 3 * size
+    local gridZ = leafZ * 2 + FIND_PATH_CENTROID_Z_SUM[triangleType + 1] / 3 * size
 
     local worldX = tile.originZ + gridZ * tile.gridStep
     local worldY = tile.originX + gridX * tile.gridStep
@@ -1185,11 +1251,12 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
                     local cellInBounds = nearbyCellX >= 0 and nearbyCellX < TILE_CELLS_PER_AXIS
                         and nearbyCellZ >= 0 and nearbyCellZ < TILE_CELLS_PER_AXIS
                     if cellInBounds then
+                        local _, leafX, leafZ, size = GetAdaptiveCell(tile, nearbyCellX, nearbyCellZ)
                         for triangleType = 0, 3 do
-                            local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + nearbyCellZ * TILE_CELLS_PER_AXIS + nearbyCellX
+                            local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
                             local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-                            local x = gridX - nearbyCellX * 2
-                            local z = gridZ - nearbyCellZ * 2
+                            local x = (gridX - leafX * 2) / size
+                            local z = (gridZ - leafZ * 2) / size
                             if GetTriangleWeights(x, z, pattern[1], pattern[2], pattern[3]) ~= nil and FindPathTriangleIsPresent(tile, triangleID) then
                                 local centroidWorldX, centroidWorldY = GetFindPathTriangleCentroid(tile, triangleID)
                                 local deltaWorldX = worldPosition.worldX - centroidWorldX
@@ -1339,10 +1406,87 @@ local function GetCrossTileNeighbor(mapTiles, tile, triangleType, cellX, cellZ)
     end
 
     local neighborTriangleID = neighborType * TILE_TRIANGLES_PER_TYPE + neighborCellZ * TILE_CELLS_PER_AXIS + neighborCellX
-    if not FindPathTriangleIsPresent(neighborTile, neighborTriangleID) then
+    -- A fine neighbor cell can lie inside a merged leaf, whose canonical triangle carries the presence information.
+    local _, leafX, leafZ = GetAdaptiveCell(neighborTile, neighborCellX, neighborCellZ)
+    if not FindPathTriangleIsPresent(neighborTile, neighborType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX) then
         return nil
     end
     return neighborTile, neighborTriangleID, tile.originZ + edgeGridZ * tile.gridStep, tile.originX + edgeGridX * tile.gridStep
+end
+
+--- Visit every adjacent adaptive triangle and the midpoint of its shared edge.
+--- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Registered tiles of the map.
+--- @param tile LibNavMesh.CompiledHeightfieldTile Current tile.
+--- @param triangleID integer Current canonical triangle ID.
+--- @param callback fun(neighborTile: LibNavMesh.CompiledHeightfieldTile, neighborID: integer, edgeWorldX: number, edgeWorldY: number, halfWorldX: number, halfWorldY: number) Half extents of the shared edge along each world axis.
+local function VisitAdaptiveNeighbors(mapTiles, tile, triangleID, callback)
+    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local _, leafX, leafZ, size = GetAdaptiveCell(tile, cellX, cellZ)
+    local entries = FIND_PATH_NEIGHBORS[triangleType + 1]
+
+    for index = 1, 3 do
+        local entry = entries[index]
+        local neighborType, deltaX, deltaZ = entry[1], entry[2], entry[3]
+        if deltaX == 0 and deltaZ == 0 then
+            local neighborID = neighborType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
+            if FindPathTriangleIsPresent(tile, neighborID) then
+                callback(tile, neighborID,
+                    tile.originZ + (leafZ * 4 + entry[5] * size) * tile.gridStep / 2,
+                    tile.originX + (leafX * 4 + entry[4] * size) * tile.gridStep / 2, 0, 0)
+            end
+        else
+            local horizontal = deltaX ~= 0
+            local first = horizontal and leafZ or leafX
+            local last = first + size
+            local previousNeighborID
+            local segment = first
+            while segment < last do
+                local nextSegment = segment + 1
+                local fineX = horizontal and (leafX + (deltaX > 0 and size or -1)) or segment
+                local fineZ = horizontal and segment or (leafZ + (deltaZ > 0 and size or -1))
+                local neighborTile, fineNeighborID
+                if fineX >= 0 and fineX < TILE_CELLS_PER_AXIS and fineZ >= 0 and fineZ < TILE_CELLS_PER_AXIS then
+                    fineNeighborID = neighborType * TILE_TRIANGLES_PER_TYPE + fineZ * TILE_CELLS_PER_AXIS + fineX
+                    neighborTile = tile
+                else
+                    local currentX = horizontal and (deltaX > 0 and leafX + size - 1 or leafX) or segment
+                    local currentZ = horizontal and segment or (deltaZ > 0 and leafZ + size - 1 or leafZ)
+                    neighborTile, fineNeighborID = GetCrossTileNeighbor(mapTiles, tile, triangleType, currentX, currentZ)
+                end
+
+                if neighborTile and fineNeighborID then
+                    local fineNeighborType = floor(fineNeighborID / TILE_TRIANGLES_PER_TYPE)
+                    local fineLocalID = fineNeighborID - fineNeighborType * TILE_TRIANGLES_PER_TYPE
+                    local fineCellZ = floor(fineLocalID / TILE_CELLS_PER_AXIS)
+                    local fineCellX = fineLocalID - fineCellZ * TILE_CELLS_PER_AXIS
+                    local _, neighborX, neighborZ, neighborSize = GetAdaptiveCell(neighborTile, fineCellX, fineCellZ)
+                    local neighborID = fineNeighborType * TILE_TRIANGLES_PER_TYPE + neighborZ * TILE_CELLS_PER_AXIS + neighborX
+                    nextSegment = min(last, (horizontal and neighborZ or neighborX) + neighborSize)
+                    if neighborID ~= previousNeighborID and FindPathTriangleIsPresent(neighborTile, neighborID) then
+                        local overlapStart = max(first, horizontal and neighborZ or neighborX)
+                        local overlapEnd = min(last, (horizontal and neighborZ or neighborX) + neighborSize)
+                        local edgeX, edgeY
+                        local halfExtent = (overlapEnd - overlapStart) * tile.gridStep
+                        if horizontal then
+                            local edgeCellX = deltaX > 0 and leafX + size or leafX
+                            edgeX = tile.originZ + (overlapStart + overlapEnd) * tile.gridStep
+                            edgeY = tile.originX + edgeCellX * 2 * tile.gridStep
+                        else
+                            local edgeCellZ = deltaZ > 0 and leafZ + size or leafZ
+                            edgeX = tile.originZ + edgeCellZ * 2 * tile.gridStep
+                            edgeY = tile.originX + (overlapStart + overlapEnd) * tile.gridStep
+                        end
+                        callback(neighborTile, neighborID, edgeX, edgeY, horizontal and halfExtent or 0, horizontal and 0 or halfExtent)
+                    end
+                    previousNeighborID = neighborID
+                end
+                segment = nextSegment
+            end
+        end
+    end
 end
 
 --- Destination information for the topology-based search lower bound.
@@ -1394,6 +1538,27 @@ end
 --- @param destination LibNavMesh.WorldPosition Route destination.
 --- @return boolean possible True if an incoming transition is permitted or cannot be evaluated.
 local function HasFindPathIncoming(mapTiles, destinationTile, destinationTriangleID, originTile, originTriangleID, origin, destination)
+    if adaptiveMaps[destinationTile.mapID] then
+        local possible = false
+        VisitAdaptiveNeighbors(mapTiles, destinationTile, destinationTriangleID, function(neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY)
+            if possible then
+                return
+            end
+            local neighborWorldX, neighborWorldY
+            if neighborTile == originTile and neighborTriangleID == originTriangleID then
+                neighborWorldX, neighborWorldY = origin.worldX, origin.worldY
+            else
+                neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
+            end
+            local neighborAllowed = IsFindPathDirectionAllowed(neighborTile, neighborTriangleID, edgeWorldX - neighborWorldX, edgeWorldY - neighborWorldY)
+            local destinationAllowed = IsFindPathDirectionAllowed(destinationTile, destinationTriangleID, destination.worldX - edgeWorldX, destination.worldY - edgeWorldY)
+            if neighborAllowed == nil or destinationAllowed == nil or (neighborAllowed and destinationAllowed) then
+                possible = true
+            end
+        end)
+        return possible
+    end
+
     local triangleType = floor(destinationTriangleID / TILE_TRIANGLES_PER_TYPE)
     local localTriangleID = destinationTriangleID - triangleType * TILE_TRIANGLES_PER_TYPE
     local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
@@ -1434,6 +1599,312 @@ local function HasFindPathIncoming(mapTiles, destinationTile, destinationTriangl
         end
     end
     return false
+end
+
+--- Axis-aligned shared edge on which a route waypoint may slide.
+--- @class LibNavMesh.PathPortal
+--- @field centerX number Edge center on the vertical-on-map axis.
+--- @field centerY number Edge center on the horizontal-on-map axis.
+--- @field halfX number Half extent along worldX.
+--- @field halfY number Half extent along worldY.
+
+--- Slide portal waypoints along their edges toward the straight line between their neighbors.
+--- @param path LibNavMesh.Waypoints Route waypoints, modified in place.
+--- @param portals table<integer, LibNavMesh.PathPortal> Movable waypoints by path index.
+local function StraightenPortals(path, portals)
+    local indices = {}
+    for index in pairs(portals) do
+        indices[#indices + 1] = index
+    end
+    sort(indices)
+
+    for pass = 1, PATH_RELAX_MAX_PASSES do
+        local moved = 0
+        for step = 1, #indices do
+            -- Alternate sweep direction so corrections propagate both ways.
+            local index = indices[pass % 2 == 1 and step or #indices - step + 1]
+            local portal, point = portals[index], path[index]
+            local before, after = path[index - 1], path[index + 1]
+            local worldX, worldY
+            if portal.halfX > 0 then
+                local reach = portal.halfX - min(PATH_PORTAL_INSET, portal.halfX / 2)
+                local span = after.worldY - before.worldY
+                local fraction = abs(span) > 0.000001 and max(0, min(1, (portal.centerY - before.worldY) / span)) or 0.5
+                worldX = max(portal.centerX - reach, min(portal.centerX + reach, before.worldX + fraction * (after.worldX - before.worldX)))
+                worldY = portal.centerY
+            else
+                local reach = portal.halfY - min(PATH_PORTAL_INSET, portal.halfY / 2)
+                local span = after.worldX - before.worldX
+                local fraction = abs(span) > 0.000001 and max(0, min(1, (portal.centerX - before.worldX) / span)) or 0.5
+                worldX = portal.centerX
+                worldY = max(portal.centerY - reach, min(portal.centerY + reach, before.worldY + fraction * (after.worldY - before.worldY)))
+            end
+            moved = max(moved, abs(worldX - point.worldX), abs(worldY - point.worldY))
+            point.worldX, point.worldY = worldX, worldY
+        end
+        if moved < PATH_RELAX_TOLERANCE then
+            break
+        end
+    end
+end
+
+--- Choose the point on an axis-aligned edge that minimizes the route length from a start point to the goal.
+--- @param startX number Start on the vertical-on-map axis.
+--- @param startY number Start on the horizontal-on-map axis.
+--- @param goalX number Goal on the vertical-on-map axis.
+--- @param goalY number Goal on the horizontal-on-map axis.
+--- @param centerX number Edge center on the vertical-on-map axis.
+--- @param centerY number Edge center on the horizontal-on-map axis.
+--- @param halfX number Half extent along worldX.
+--- @param halfY number Half extent along worldY.
+--- @return number worldX Crossing point on the vertical-on-map axis.
+--- @return number worldY Crossing point on the horizontal-on-map axis.
+local function GetPortalCrossing(startX, startY, goalX, goalY, centerX, centerY, halfX, halfY)
+    -- Reflect the goal across the edge line when both points are on the same side, then intersect the straight line.
+    if halfX > 0 then
+        local reach = halfX - min(PATH_PORTAL_INSET, halfX / 2)
+        local startSide, goalSide = startY - centerY, goalY - centerY
+        if startSide * goalSide > 0 then
+            goalSide = -goalSide
+        end
+        local span = goalSide - startSide
+        local fraction = abs(span) > 0.000001 and max(0, min(1, -startSide / span)) or 0.5
+        return max(centerX - reach, min(centerX + reach, startX + fraction * (goalX - startX))), centerY
+    end
+    local reach = halfY - min(PATH_PORTAL_INSET, halfY / 2)
+    local startSide, goalSide = startX - centerX, goalX - centerX
+    if startSide * goalSide > 0 then
+        goalSide = -goalSide
+    end
+    local span = goalSide - startSide
+    local fraction = abs(span) > 0.000001 and max(0, min(1, -startSide / span)) or 0.5
+    return centerX, max(centerY - reach, min(centerY + reach, startY + fraction * (goalY - startY)))
+end
+
+--- Test whether walking a straight segment stays on present terrain and never climbs a steep triangle.
+--- The walk visits each leaf the segment crosses and splits it at the leaf's diagonals, so the cost follows the mesh resolution.
+--- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
+--- @param startX number Segment start on the vertical-on-map axis.
+--- @param startY number Segment start on the horizontal-on-map axis.
+--- @param endX number Segment end on the vertical-on-map axis.
+--- @param endY number Segment end on the horizontal-on-map axis.
+--- @return boolean walkable Whether the whole segment is allowed.
+--- @return number ascent Uphill gain along the segment, summed per triangle like the search cost.
+local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
+    local deltaX, deltaY = endX - startX, endY - startY
+    local length = sqrt(deltaX * deltaX + deltaY * deltaY)
+    if length < PATH_SMOOTH_PROBE_STEP then
+        return true, 0
+    end
+
+    local ascent = 0
+    local probeStep = PATH_SMOOTH_PROBE_STEP / length
+    local tile --- @type LibNavMesh.CompiledHeightfieldTile?
+    local progress = 0
+    while progress < 1 do
+        local probe = min(1, progress + probeStep)
+        local worldX, worldY = startX + probe * deltaX, startY + probe * deltaY
+        local gridX, gridZ
+        if tile then
+            gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
+        end
+        if not tile or gridX < 0 or gridX >= TILE_GRID_SIDE - 1 or gridZ < 0 or gridZ >= TILE_GRID_SIDE - 1 then
+            tile = mapTiles[floor(32 - worldY / TILE_SIZE) .. "_" .. floor(32 - worldX / TILE_SIZE)]
+            if not tile then
+                return (1 - progress) * length < 0.01, ascent
+            end
+            gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
+            -- Seam points can fall a hair outside the tile that owns them, so clamp tiny overshoots.
+            if gridX < 0 and gridX > -PATH_SMOOTH_SEAM_TOLERANCE then
+                gridX = 0
+            elseif gridX >= TILE_GRID_SIDE - 1 and gridX < TILE_GRID_SIDE - 1 + PATH_SMOOTH_SEAM_TOLERANCE then
+                gridX = TILE_GRID_SIDE - 1 - PATH_SMOOTH_TIE_TOLERANCE
+            end
+            if gridZ < 0 and gridZ > -PATH_SMOOTH_SEAM_TOLERANCE then
+                gridZ = 0
+            elseif gridZ >= TILE_GRID_SIDE - 1 and gridZ < TILE_GRID_SIDE - 1 + PATH_SMOOTH_SEAM_TOLERANCE then
+                gridZ = TILE_GRID_SIDE - 1 - PATH_SMOOTH_TIE_TOLERANCE
+            end
+            if gridX < 0 or gridX >= TILE_GRID_SIDE - 1 or gridZ < 0 or gridZ >= TILE_GRID_SIDE - 1 then
+                return false, 0
+            end
+        end
+
+        local _, leafX, leafZ, size = GetAdaptiveCell(tile, min(floor(gridX / 2), TILE_LAST_CELL), min(floor(gridZ / 2), TILE_LAST_CELL))
+        local gridDeltaX, gridDeltaZ = deltaY / tile.gridStep, deltaX / tile.gridStep
+        local leafGridX, leafGridZ = leafX * 2, leafZ * 2
+        local exit = 1 - probe
+        if gridDeltaX > 0 then
+            exit = min(exit, (leafGridX + size * 2 - gridX) / gridDeltaX)
+        elseif gridDeltaX < 0 then
+            exit = min(exit, (leafGridX - gridX) / gridDeltaX)
+        end
+        if gridDeltaZ > 0 then
+            exit = min(exit, (leafGridZ + size * 2 - gridZ) / gridDeltaZ)
+        elseif gridDeltaZ < 0 then
+            exit = min(exit, (leafGridZ - gridZ) / gridDeltaZ)
+        end
+        local leafEnd = probe + max(exit, probeStep)
+
+        -- Leaf-local offsets from the center; both diagonals of the leaf split it into its four triangles.
+        local offsetX, offsetZ = (gridX - leafGridX) / size - 1, (gridZ - leafGridZ) / size - 1
+        local slopeX, slopeZ = gridDeltaX / size, gridDeltaZ / size
+        local bounds = { progress, nil, nil, min(leafEnd, 1) }
+        local count = 1
+        if abs(slopeX - slopeZ) > 0.000000000001 then
+            local crossing = probe + (offsetZ - offsetX) / (slopeX - slopeZ)
+            if crossing > progress and crossing < bounds[4] then
+                count = count + 1
+                bounds[count] = crossing
+            end
+        end
+        if abs(slopeX + slopeZ) > 0.000000000001 then
+            local crossing = probe - (offsetX + offsetZ) / (slopeX + slopeZ)
+            if crossing > progress and crossing < bounds[4] then
+                count = count + 1
+                bounds[count] = crossing
+                if count == 3 and bounds[2] > bounds[3] then
+                    bounds[2], bounds[3] = bounds[3], bounds[2]
+                end
+            end
+        end
+        bounds[count + 1] = bounds[4]
+
+        for index = 1, count do
+            local middle = (bounds[index] + bounds[index + 1]) / 2 - probe
+            local x, z = offsetX + middle * slopeX, offsetZ + middle * slopeZ
+            local absX, absZ = abs(x), abs(z)
+            local counted = false
+            for triangleType = 0, 3 do
+                local inside
+                if triangleType == 0 then
+                    inside = x >= absZ - PATH_SMOOTH_TIE_TOLERANCE
+                elseif triangleType == 1 then
+                    inside = z >= absX - PATH_SMOOTH_TIE_TOLERANCE
+                elseif triangleType == 2 then
+                    inside = -x >= absZ - PATH_SMOOTH_TIE_TOLERANCE
+                else
+                    inside = -z >= absX - PATH_SMOOTH_TIE_TOLERANCE
+                end
+                if inside then
+                    local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
+                    if not FindPathTriangleIsPresent(tile, triangleID) then
+                        return false, 0
+                    end
+                    local allowed = IsFindPathDirectionAllowed(tile, triangleID, deltaX, deltaY)
+                    if not allowed then
+                        return false, 0
+                    end
+                    if not counted then
+                        counted = true
+                        local gradientX, gradientZ = GetFindPathTriangleGradient(tile, triangleID)
+                        ascent = ascent + max(0, gradientX * deltaY + gradientZ * deltaX) * (bounds[index + 1] - bounds[index])
+                    end
+                end
+            end
+        end
+        progress = bounds[count + 1]
+    end
+    return true, ascent
+end
+
+--- Drop waypoints that a straight, walkable segment makes unnecessary.
+--- @param path LibNavMesh.Waypoints Route waypoints.
+--- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
+--- @param leastAscent boolean Whether a shortcut must also not add to the route's length plus ascent.
+--- @param sliced boolean Whether to yield periodically.
+--- @param reportProgress boolean? Whether yields carry progress data.
+--- @param exhaustive boolean? Whether to try every later waypoint, since reachability is not monotonic along a route.
+--- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
+local function SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress, exhaustive)
+    local count = #path
+    local goal = path[count]
+    local tests = 0
+    local function GetSegmentCost(from, to)
+        local a, b = path[from], path[to]
+        local walkable, ascent = IsSegmentWalkable(mapTiles, a.worldX, a.worldY, b.worldX, b.worldY)
+        return walkable, sqrt((b.worldX - a.worldX) ^ 2 + (b.worldY - a.worldY) ^ 2) + ascent
+    end
+
+    -- Original cost up to each waypoint, so ascent-weighted shortcuts can be compared with the route they replace.
+    local routeCost = { 0 }
+    if leastAscent then
+        for index = 2, count do
+            local _, cost = GetSegmentCost(index - 1, index)
+            routeCost[index] = routeCost[index - 1] + cost
+        end
+    end
+
+    local function IsWalkable(from, to)
+        tests = tests + 1
+        if sliced and tests % PATH_SMOOTH_YIELD_INTERVAL == 0 then
+            if reportProgress then
+                coroutine.yield(tests, sqrt((goal.worldX - path[from].worldX) ^ 2 + (goal.worldY - path[from].worldY) ^ 2))
+            else
+                coroutine.yield()
+            end
+        end
+        local walkable, cost = GetSegmentCost(from, to)
+        return walkable and (not leastAscent or cost <= routeCost[to] - routeCost[from] + PATH_SMOOTH_COST_TOLERANCE)
+    end
+
+    local smoothed = { path[1] }
+    local index = 1
+    while index < count do
+        -- Grow the reach exponentially, then bisect between the last reachable waypoint and the first blocked one.
+        local reachable, blocked, jump = index + 1, nil, 2
+        if leastAscent or exhaustive then
+            -- Reachability and ascent-weighted costs are not monotonic along the route, so look back from the farthest waypoint in a window.
+            for candidate = min(count, index + (exhaustive and count or PATH_SMOOTH_ASCENT_WINDOW)), index + 2, -1 do
+                if IsWalkable(index, candidate) then
+                    reachable = candidate
+                    break
+                end
+            end
+            jump = nil
+        end
+        while jump and reachable < count do
+            local candidate = min(count, index + jump)
+            if IsWalkable(index, candidate) then
+                reachable = candidate
+                jump = jump * 2
+            else
+                blocked = candidate
+                break
+            end
+        end
+        while blocked and blocked - reachable > 1 do
+            local middle = floor((reachable + blocked) / 2)
+            if IsWalkable(index, middle) then
+                reachable = middle
+            else
+                blocked = middle
+            end
+        end
+        index = reachable
+        smoothed[#smoothed + 1] = path[index]
+    end
+    return smoothed
+end
+
+--- Drop waypoints that a straight, walkable segment makes unnecessary.
+--- The first pass is fast but can stop at a blocked probe; repeat passes try every later waypoint until the route stops shrinking.
+--- @param path LibNavMesh.Waypoints Route waypoints.
+--- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
+--- @param leastAscent boolean Whether a shortcut must also not add to the route's length plus ascent.
+--- @param sliced boolean Whether to yield periodically.
+--- @param reportProgress boolean? Whether yields carry progress data.
+--- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
+local function SmoothPath(path, mapTiles, leastAscent, sliced, reportProgress)
+    path = SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress)
+    for _ = 1, PATH_SMOOTH_MAX_REFINEMENTS do
+        local refined = SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress, true)
+        if #refined >= #path then
+            break
+        end
+        path = refined
+    end
+    return path
 end
 
 --- Find a terrain route across the compiled tiles of one map.
@@ -1530,7 +2001,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     } --- @type LibNavMesh.FindPathHeuristicGoal
 
     local gScore = {}
-    local cameFrom = {} --- @type table<integer, {node: integer, worldX: number, worldY: number}>
+    local cameFrom = {} --- @type table<integer, {node: integer, worldX: number, worldY: number, halfX: number?, halfY: number?, centerX: number?, centerY: number?}>
     local closed = {}
     local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
     gScore[originNode] = 0
@@ -1575,70 +2046,111 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
             local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
             local currentGradientX, currentGradientZ, currentSteep
-            for index = 1, 4 do
-                local neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY
-                if index <= 3 then
-                    neighborTile = currentTile
-                    neighborTriangleID, edgeWorldX, edgeWorldY = GetFindPathNeighbor(currentTile, cellX, cellZ, FIND_PATH_NEIGHBORS[triangleType + 1][index])
-                else
-                    neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY = GetCrossTileNeighbor(mapTiles, currentTile, triangleType, cellX, cellZ)
+            local adaptive = adaptiveMaps[origin.mapID]
+            -- Adaptive leaves without a steepness limit are priced from their entry point, since the centroid can be hundreds of yards off the route.
+            if adaptive and current ~= originNode then
+                local gradientX, gradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
+                if gradientX ~= nil and gradientZ ~= nil and gradientX * gradientX + gradientZ * gradientZ <= MAX_UPHILL_GRADIENT_SQUARED then
+                    currentGradientX, currentGradientZ, currentSteep = gradientX, gradientZ, false
+                    currentWorldX, currentWorldY = cameFrom[current].worldX, cameFrom[current].worldY
+                end
+            end
+            local neighborError
+            local function VisitNeighbor(neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY, halfWorldX, halfWorldY)
+                if neighborError then
+                    return
+                end
+                local neighborID = GetNodeKey(neighborTile, neighborTriangleID)
+                if closed[neighborID] then
+                    return
                 end
 
-                if neighborTile and neighborTriangleID then
-                    local neighborID = GetNodeKey(neighborTile, neighborTriangleID)
-                    if not closed[neighborID] then
-                        local neighborWorldX, neighborWorldY
-                        if neighborID == destinationNode then
-                            neighborWorldX, neighborWorldY = destination.worldX, destination.worldY
-                        else
-                            neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
-                        end
+                local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(neighborTile, neighborTriangleID)
+                if neighborGradientX == nil or neighborGradientZ == nil then
+                    neighborError = "terrain triangle has a missing height sample"
+                    return
+                end
+                local neighborSteep = neighborGradientX * neighborGradientX + neighborGradientZ * neighborGradientZ > MAX_UPHILL_GRADIENT_SQUARED
 
-                        local firstX, firstY = edgeWorldX - currentWorldX, edgeWorldY - currentWorldY
-                        local secondX, secondY = neighborWorldX - edgeWorldX, neighborWorldY - edgeWorldY
-                        if currentGradientX == nil then
-                            currentGradientX, currentGradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
-                            if currentGradientX == nil or currentGradientZ == nil then
-                                return nil, "NO_PATH", "terrain triangle has a missing height sample"
-                            end
-                            currentSteep = currentGradientX * currentGradientX + currentGradientZ * currentGradientZ > MAX_UPHILL_GRADIENT_SQUARED
-                        end
+                if currentGradientX == nil then
+                    currentGradientX, currentGradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
+                    if currentGradientX == nil or currentGradientZ == nil then
+                        neighborError = "terrain triangle has a missing height sample"
+                        return
+                    end
+                    currentSteep = currentGradientX * currentGradientX + currentGradientZ * currentGradientZ > MAX_UPHILL_GRADIENT_SQUARED
+                end
 
-                        local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(neighborTile, neighborTriangleID)
-                        if neighborGradientX == nil or neighborGradientZ == nil then
-                            return nil, "NO_PATH", "terrain triangle has a missing height sample"
-                        end
+                -- Only portals between two unrestricted triangles may move; steep ones stay at the edge midpoint so the goal does not pull them off course.
+                local centerWorldX, centerWorldY = edgeWorldX, edgeWorldY
+                if adaptive and not currentSteep and not neighborSteep and (halfWorldX > 0 or halfWorldY > 0) then
+                    edgeWorldX, edgeWorldY = GetPortalCrossing(currentWorldX, currentWorldY, destination.worldX, destination.worldY,
+                        edgeWorldX, edgeWorldY, halfWorldX, halfWorldY)
+                end
 
-                        local currentUphill = currentGradientX * firstY + currentGradientZ * firstX
-                        local neighborUphill = neighborGradientX * secondY + neighborGradientZ * secondX
-                        local neighborSteep = neighborGradientX * neighborGradientX + neighborGradientZ * neighborGradientZ > MAX_UPHILL_GRADIENT_SQUARED
-                        if not (currentSteep and currentUphill > 0) and not (neighborSteep and neighborUphill > 0) then
-                            local stepCost = sqrt(firstX ^ 2 + firstY ^ 2) + sqrt(secondX ^ 2 + secondY ^ 2)
-                            if leastAscent then
-                                -- Add uphill gain on each triangle, mapping world X/Y to exported Z/X.
-                                stepCost = stepCost + max(0, currentUphill) + max(0, neighborUphill)
-                            end
+                local neighborWorldX, neighborWorldY
+                if neighborID == destinationNode then
+                    neighborWorldX, neighborWorldY = destination.worldX, destination.worldY
+                elseif adaptive and not neighborSteep then
+                    neighborWorldX, neighborWorldY = edgeWorldX, edgeWorldY
+                else
+                    neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
+                end
 
-                            local tentative = gScore[current] + stepCost
-                            if not gScore[neighborID] or tentative < gScore[neighborID] then
-                                cameFrom[neighborID] = {
-                                    node = current,
-                                    worldX = edgeWorldX,
-                                    worldY = edgeWorldY,
-                                }
-                                gScore[neighborID] = tentative
-                                local neighborToGoalX = destination.worldX - neighborWorldX
-                                local neighborToGoalY = destination.worldY - neighborWorldY
-                                local heuristic = sqrt(neighborToGoalX * neighborToGoalX + neighborToGoalY * neighborToGoalY)
-                                -- Very large tile origins can lose the grid precision required by the topology bound.
-                                if neighborID ~= destinationNode and not findPathTopologyDisabled[origin.mapID] then
-                                    heuristic = max(heuristic, GetFindPathTopologyHeuristic(neighborTile, neighborTriangleID, heuristicGoal))
-                                end
-                                PushFindPathHeap(heap, neighborID, tentative + heuristic)
-                            end
+                local firstX, firstY = edgeWorldX - currentWorldX, edgeWorldY - currentWorldY
+                local secondX, secondY = neighborWorldX - edgeWorldX, neighborWorldY - edgeWorldY
+
+                local currentUphill = currentGradientX * firstY + currentGradientZ * firstX
+                local neighborUphill = neighborGradientX * secondY + neighborGradientZ * secondX
+                if not (currentSteep and currentUphill > 0) and not (neighborSteep and neighborUphill > 0) then
+                    local stepCost = sqrt(firstX ^ 2 + firstY ^ 2) + sqrt(secondX ^ 2 + secondY ^ 2)
+                    if leastAscent then
+                        -- Add uphill gain on each triangle, mapping world X/Y to exported Z/X.
+                        stepCost = stepCost + max(0, currentUphill) + max(0, neighborUphill)
+                    end
+
+                    local tentative = gScore[current] + stepCost
+                    if not gScore[neighborID] or tentative < gScore[neighborID] then
+                        cameFrom[neighborID] = {
+                            node = current,
+                            worldX = edgeWorldX,
+                            worldY = edgeWorldY,
+                            halfX = halfWorldX,
+                            halfY = halfWorldY,
+                            centerX = centerWorldX,
+                            centerY = centerWorldY,
+                        }
+                        gScore[neighborID] = tentative
+                        local neighborToGoalX = destination.worldX - neighborWorldX
+                        local neighborToGoalY = destination.worldY - neighborWorldY
+                        local heuristic = sqrt(neighborToGoalX * neighborToGoalX + neighborToGoalY * neighborToGoalY)
+                        -- Very large tile origins can lose the grid precision required by the topology bound.
+                        if neighborID ~= destinationNode and not findPathTopologyDisabled[origin.mapID] then
+                            heuristic = max(heuristic, GetFindPathTopologyHeuristic(neighborTile, neighborTriangleID, heuristicGoal))
                         end
+                        PushFindPathHeap(heap, neighborID, tentative + heuristic)
                     end
                 end
+            end
+
+            if adaptive then
+                VisitAdaptiveNeighbors(mapTiles, currentTile, currentTriangleID, VisitNeighbor)
+            else
+                for index = 1, 4 do
+                    local neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY
+                    if index <= 3 then
+                        neighborTile = currentTile
+                        neighborTriangleID, edgeWorldX, edgeWorldY = GetFindPathNeighbor(currentTile, cellX, cellZ, FIND_PATH_NEIGHBORS[triangleType + 1][index])
+                    else
+                        neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY = GetCrossTileNeighbor(mapTiles, currentTile, triangleType, cellX, cellZ)
+                    end
+                    if neighborTile and neighborTriangleID then
+                        VisitNeighbor(neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY)
+                    end
+                end
+            end
+            if neighborError then
+                return nil, "NO_PATH", neighborError
             end
         end
     end
@@ -1647,29 +2159,59 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
     end
 
-    local reversedPath = {
-        { mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY },
-    }
+    local hops = {}
     local current = goalNode
     while current ~= originNode do
-        local previous = cameFrom[current]
-        reversedPath[#reversedPath + 1] = {
-            mapID = origin.mapID, worldX = previous.worldX, worldY = previous.worldY,
-        }
-        current = previous.node
+        hops[#hops + 1] = current
+        current = cameFrom[current].node
+    end
 
-        if current ~= originNode then
-            local worldX, worldY = GetFindPathTriangleCentroid(DecodeNode(current))
-            reversedPath[#reversedPath + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
-        end
+    -- Triangles without a steepness limit allow any direction, so their centroids are skipped and their shared edges can slide.
+    local straighten = adaptiveMaps[origin.mapID]
+    local function IsFreeTriangle(node)
+        local gradientX, gradientZ = GetFindPathTriangleGradient(DecodeNode(node))
+        return gradientX ~= nil and gradientZ ~= nil and gradientX * gradientX + gradientZ * gradientZ <= MAX_UPHILL_GRADIENT_SQUARED
     end
 
     local path = {
         { mapID = origin.mapID, worldX = origin.worldX, worldY = origin.worldY },
     }
-    for index = #reversedPath, 1, -1 do
-        path[#path + 1] = reversedPath[index]
+    local portals = {} --- @type table<integer, LibNavMesh.PathPortal>
+    for index = #hops, 1, -1 do
+        local node = hops[index]
+        local previous = cameFrom[node]
+        local point = { mapID = origin.mapID, worldX = previous.worldX, worldY = previous.worldY }
+        path[#path + 1] = point
+        if straighten and (previous.halfX ~= 0 or previous.halfY ~= 0) and IsFreeTriangle(previous.node) and IsFreeTriangle(node) then
+            portals[#path] = { halfX = previous.halfX, halfY = previous.halfY, centerX = previous.centerX, centerY = previous.centerY }
+        end
+
+        if node ~= goalNode then
+            -- Entering and leaving through the same edge line would run the route along a triangle boundary, so step just inside the triangle.
+            local following = cameFrom[hops[index - 1]]
+            local alongX = previous.halfY ~= 0 and following.halfY ~= 0 and previous.centerX == following.centerX
+            local alongY = previous.halfX ~= 0 and following.halfX ~= 0 and previous.centerY == following.centerY
+            if (alongX or alongY) and straighten and IsFreeTriangle(node) then
+                local centroidX, centroidY = GetFindPathTriangleCentroid(DecodeNode(node))
+                local worldX, worldY = (previous.worldX + following.worldX) / 2, (previous.worldY + following.worldY) / 2
+                if alongX then
+                    worldX = worldX + (centroidX > previous.centerX and PATH_PORTAL_INSET or -PATH_PORTAL_INSET)
+                else
+                    worldY = worldY + (centroidY > previous.centerY and PATH_PORTAL_INSET or -PATH_PORTAL_INSET)
+                end
+                path[#path + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
+            elseif not (straighten and IsFreeTriangle(node)) then
+                local worldX, worldY = GetFindPathTriangleCentroid(DecodeNode(node))
+                path[#path + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
+            end
+        end
     end
+    path[#path + 1] = { mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY }
+
+    if straighten then
+        StraightenPortals(path, portals)
+    end
+    path = SmoothPath(path, mapTiles, leastAscent, sliced, reportProgress)
     return CreatePathHandle(path), nil
 end
 
