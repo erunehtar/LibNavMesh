@@ -99,7 +99,7 @@ The C++ converter prototype is documented in [heightfield-compiler.md](./heightf
 
 The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It traverses tile boundaries on the same map, but does not implement step-height filtering or clearance.
 
-In-game testing (debug builds only): `/libnavmesh path new`, `/libnavmesh path add [uiMapId] [x] [y]` (UI-map-local coordinates, as 0-1 fractions or 0-100 percentages; not world coordinates), `/libnavmesh path remove [index]`, `/libnavmesh path close [id]`, `/libnavmesh path select [id]`, `/libnavmesh path delete [id]` and `/libnavmesh path list`. Each consecutive waypoint pair is routed with `FindPath` and the combined route is drawn on the World Map. A closed path rejects further waypoints. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
+In-game testing (debug builds only): `/libnavmesh path new`, `/libnavmesh path add [uiMapId] [x] [y]` (UI-map-local coordinates, as 0-1 fractions or 0-100 percentages; not world coordinates), `/libnavmesh path remove [index]`, `/libnavmesh path close [id]`, `/libnavmesh path select [id]`, `/libnavmesh path delete [id]` and `/libnavmesh path list`. Each consecutive waypoint pair is routed with `FindPathAsync` and the combined route is drawn on the World Map. On completion, the reported planar length sums the distances between all unsimplified route points, across every leg. A closed path rejects further waypoints. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
 
 ## Decisions To Validate
 

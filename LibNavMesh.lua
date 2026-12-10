@@ -2108,6 +2108,7 @@ if LibNavMesh.DEBUG then
         end
 
         local route = { { mapID = waypoints[1].mapID, worldX = waypoints[1].worldX, worldY = waypoints[1].worldY } }
+        local routeLength = 0
         local startedAt = DebugProfileStop()
         local function RouteLeg(leg)
             if token ~= debugPath.refreshToken then
@@ -2121,8 +2122,8 @@ if LibNavMesh.DEBUG then
                     return
                 end
                 debugPath.display = handle
-                print(string.format("LibNavMesh path %d: routed %d legs, %d points in %.0f ms. Open the World Map to view it.",
-                    debugPath.id, #waypoints - 1, #route, DebugProfileStop() - startedAt))
+                print(string.format("LibNavMesh path %d: routed %d legs, %d points, %.1f yd planar in %.0f ms. Open the World Map to view it.",
+                    debugPath.id, #waypoints - 1, #route, routeLength, DebugProfileStop() - startedAt))
                 return
             end
 
@@ -2138,7 +2139,10 @@ if LibNavMesh.DEBUG then
 
                 local legWaypoints = assert(LibNavMesh.GetPathWaypoints(legPath))
                 for index = 2, #legWaypoints do
-                    route[#route + 1] = legWaypoints[index]
+                    local previous, waypoint = route[#route], legWaypoints[index]
+                    local deltaX, deltaY = waypoint.worldX - previous.worldX, waypoint.worldY - previous.worldY
+                    routeLength = routeLength + sqrt(deltaX * deltaX + deltaY * deltaY)
+                    route[#route + 1] = waypoint
                 end
                 RouteLeg(leg + 1)
             end, function(expanded, distanceToGoal)

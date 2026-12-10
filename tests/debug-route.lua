@@ -6,7 +6,7 @@ LibStub = {
 }
 C_Map = {
     GetBestMapForUnit = function() return nil end,
-    GetWorldPosFromMapPos = function(_, position) return 0, position end,
+    GetWorldPosFromMapPos = function(_, position) return 0, { x = position.x * 100, y = position.y * 100 } end,
 }
 CreateVector2D = function(x, y) return { x = x, y = y } end
 SlashCmdList = {}
@@ -74,20 +74,37 @@ for _, message in ipairs(messages) do
 end
 assert(reportedCost)
 
-local reportProgress
-library.FindPathAsync = function(_, _, _, _, progressCallback)
-    reportProgress = progressCallback
+local pending
+library.GetPathWaypoints = function(path) return path end
+library.FindPathAsync = function(origin, destination, _, callback, progressCallback)
+    pending = { origin = origin, destination = destination, callback = callback, progress = progressCallback }
 end
 command("path new")
 command("path add 1 0.1 0.2")
 command("path add 1 0.2 0.3")
-assert(reportProgress)
+assert(pending and pending.progress)
+local reportProgress = pending.progress
 clock = 2345
 reportProgress(900, 123.4)
 assert(messages[#messages] == "LibNavMesh path 1: leg 1/1: searched 900 triangles; search point 123 yd from goal (straight line); 2.3 s elapsed...")
+command("path add 1 0.5 0.7")
+local countAfterEdit = #messages
+reportProgress(1200, 100)
+assert(#messages == countAfterEdit)
+local firstLeg = pending
+firstLeg.callback({
+    firstLeg.origin,
+    { mapID = 0, worldX = 13, worldY = 24 },
+    firstLeg.destination,
+})
+local secondLeg = pending
+assert(secondLeg ~= firstLeg)
+clock = 3000
+secondLeg.callback({ secondLeg.origin, secondLeg.destination })
+assert(messages[#messages] == "LibNavMesh path 1: routed 2 legs, 4 points, 64.2 yd planar in 655 ms. Open the World Map to view it.")
 command("path delete")
 local countAfterDelete = #messages
-reportProgress(1200, 100)
+secondLeg.progress(1200, 100)
 assert(#messages == countAfterDelete)
 
 print = originalPrint
