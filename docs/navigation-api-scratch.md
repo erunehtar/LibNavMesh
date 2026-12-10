@@ -71,7 +71,7 @@ Use `ascent` for least-ascent routing and `sample` instead of `none` for Lua-ins
 
 On Windows with Lua 5.1 and 736 Azeroth tiles, three paired runs of the rounded forward planar route had median query times of 4.243 s before and 3.242 s after the search optimizations. All 23 waypoint coordinates matched exactly. The before/after end-of-query memory deltas were approximately 402/325 MiB, excluding the registered tiles; they include uncollected allocations and are not peak measurements. A sliced run produced the same route and 1,285 yields in each version. Reverse planar and both ascent directions also matched exactly.
 
-For the reported route in the live client, the user measured 10,625 ms before and 8,548 ms after, with both logs reporting 23 points and 5,430.0 yd. Those rounded summaries do not establish exact waypoint equality.
+For the reported route in the live client, the user measured 10,625 ms before and 8,548 ms after, with both logs reporting 23 points and 5,430.0 yd. A subsequent unsliced, single-frame run reported 5,444 ms. These individual measurements include different scheduling and run-to-run effects; the rounded summaries do not establish exact waypoint equality.
 
 The desktop baseline's sampled instruction counts were 9,283 in adaptive-neighbor enumeration, 7,652 in adaptive-cell decoding, 7,190 in neighbor evaluation, 6,219 in heap popping, and 5,169 in gradient computation. These are sample counts, not milliseconds. The comparisons do not establish equivalence for every possible query.
 
@@ -131,9 +131,21 @@ The C++ converter prototype is documented in [heightfield-compiler.md](./heightf
 
 The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It traverses tile boundaries on the same map, but does not implement step-height filtering or clearance.
 
-In-game testing (debug builds only): `/libnavmesh path new`, `/libnavmesh path add [uiMapId] [x] [y]` (UI-map-local coordinates, as 0-1 fractions or 0-100 percentages; not world coordinates), `/libnavmesh path remove [index]`, `/libnavmesh path close [id]`, `/libnavmesh path select [id]`, `/libnavmesh path delete [id]`, `/libnavmesh path list`, and `/libnavmesh path dump [id]`. Each consecutive waypoint pair is routed with `FindPathAsync` and the combined route is drawn on the World Map. On completion, the reported planar length sums the distances between all unsimplified route points, across every leg. A closed path rejects further waypoints. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
+In-game testing (debug builds only): `/libnavmesh path new`, `/libnavmesh path mode <async|sync|sliced>`, `/libnavmesh path add [uiMapId] [x] [y]` (UI-map-local coordinates, as 0-1 fractions or 0-100 percentages; not world coordinates), `/libnavmesh path remove [index]`, `/libnavmesh path close [id]`, `/libnavmesh path select [id]`, `/libnavmesh path delete [id]`, `/libnavmesh path list`, and `/libnavmesh path dump [id]`. Each consecutive waypoint pair is routed and the combined route is drawn on the World Map. On completion, the reported planar length sums the distances between all unsimplified route points, across every leg. A closed path rejects further waypoints. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
 
 `path dump` prints the input waypoints and completed route points as map ID and full-precision world coordinates. It reports when a route is unavailable or still running. Enable `/chatlog` before dumping to save the output in the client's chat log. Debug paths are in memory and are lost on UI reload, so a dump command added after a path was created cannot recover that earlier path after reloading.
+
+The default `async` mode spreads searches across frames. Set `sync` before adding the second waypoint to time the unsliced search in one frame, or set `sliced` to resume the same coroutine immediately without frame scheduling. Both report search-only elapsed time and yield count; garbage collection and operating-system scheduling can still affect timings. They can freeze the client or hit its script time limit; use them only for debugging. Changing mode affects the next routing, not one already in progress. Reload before each comparison to reset library caches; other consumers can warm them again.
+
+```text
+/libnavmesh path new
+/libnavmesh path mode sync
+/libnavmesh path add 1429 33.4 52.0
+/libnavmesh path add 1428 29.8 47.2
+/libnavmesh path close 1
+```
+
+Replace `sync` with `sliced` to measure coroutine yielding without frame delays, or omit the mode line for normal asynchronous routing. Compare dumped waypoints as well as timings; equal route lengths alone do not prove equal routes.
 
 ## Decisions To Validate
 

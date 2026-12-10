@@ -43,6 +43,9 @@ local assert = assert
 local byte = string.byte
 local char = string.char
 local concat = table.concat
+local coroutineCreate = coroutine.create
+local coroutineResume = coroutine.resume
+local coroutineStatus = coroutine.status
 local error = error
 local floor = math.floor
 local huge = math.huge
@@ -2668,6 +2671,7 @@ if LibNavMesh.DEBUG then
     --- @field id integer Path index shown in listings.
     --- @field waypoints LibNavMesh.WorldPosition[] Waypoints in insertion order.
     --- @field closed boolean Whether further waypoints are rejected.
+    --- @field mode "async"|"sync"|"sliced" Debug routing mode.
     --- @field display LibNavMesh.PathDisplayHandle? Overlay of the routed legs.
     --- @field route LibNavMesh.Waypoints? Last successfully displayed route.
     --- @field refreshToken integer? Identifies the latest routing request so stale results are dropped.
@@ -2687,7 +2691,7 @@ if LibNavMesh.DEBUG then
         end
     end
 
-    --- Route every consecutive waypoint pair over several frames and redraw the path's overlay.
+    --- Route every consecutive waypoint pair and redraw the path's overlay.
     --- @param debugPath LibNavMesh.DebugPath Path to route and display.
     local function RefreshDebugPath(debugPath)
         HideDebugPath(debugPath)
@@ -2703,6 +2707,8 @@ if LibNavMesh.DEBUG then
 
         local route = { { mapID = waypoints[1].mapID, worldX = waypoints[1].worldX, worldY = waypoints[1].worldY } }
         local routeLength = 0
+        local mode = debugPath.mode
+        local searchMilliseconds, yields = 0, 0
         local startedAt = DebugProfileStop()
         local function RouteLeg(leg)
             if token ~= debugPath.refreshToken then
@@ -2719,10 +2725,14 @@ if LibNavMesh.DEBUG then
                 debugPath.route = route
                 print(string.format("LibNavMesh path %d: routed %d legs, %d points, %.1f yd planar in %.0f ms. Open the World Map to view it.",
                     debugPath.id, #waypoints - 1, #route, routeLength, DebugProfileStop() - startedAt))
+                if mode ~= "async" then
+                    print(string.format("LibNavMesh path %d: %s search took %.0f ms without frame scheduling; %d coroutine yields.",
+                        debugPath.id, mode, searchMilliseconds, yields))
+                end
                 return
             end
 
-            LibNavMesh.FindPathAsync(waypoints[leg], waypoints[leg + 1], nil, function(legPath, errorCode, message)
+            local function FinishLeg(legPath, errorCode, message)
                 if token ~= debugPath.refreshToken then
                     return
                 end
@@ -2740,12 +2750,37 @@ if LibNavMesh.DEBUG then
                     route[#route + 1] = waypoint
                 end
                 RouteLeg(leg + 1)
-            end, function(expanded, distanceToGoal)
-                if token == debugPath.refreshToken then
-                    print(string.format("LibNavMesh path %d: leg %d/%d: searched %d triangles; search point %.0f yd from goal (straight line); %.1f s elapsed...",
-                        debugPath.id, leg, #waypoints - 1, expanded, distanceToGoal, (DebugProfileStop() - startedAt) / 1000))
+            end
+
+            if mode == "async" then
+                LibNavMesh.FindPathAsync(waypoints[leg], waypoints[leg + 1], nil, FinishLeg, function(expanded, distanceToGoal)
+                    if token == debugPath.refreshToken then
+                        print(string.format("LibNavMesh path %d: leg %d/%d: searched %d triangles; search point %.0f yd from goal (straight line); %.1f s elapsed...",
+                            debugPath.id, leg, #waypoints - 1, expanded, distanceToGoal, (DebugProfileStop() - startedAt) / 1000))
+                    end
+                end)
+            else
+                local legPath, errorCode, message
+                local legStartedAt = DebugProfileStop()
+                if mode == "sync" then
+                    legPath, errorCode, message = LibNavMesh.FindPath(waypoints[leg], waypoints[leg + 1])
+                else
+                    local thread = coroutineCreate(function() return FindPathCore(waypoints[leg], waypoints[leg + 1], nil, true, true) end)
+                    while true do
+                        local ok, result, code, diagnostic = coroutineResume(thread)
+                        if not ok then
+                            errorCode, message = "SEARCH_FAILED", tostring(result)
+                            break
+                        elseif coroutineStatus(thread) == "dead" then
+                            legPath, errorCode, message = result, code, diagnostic
+                            break
+                        end
+                        yields = yields + 1
+                    end
                 end
-            end)
+                searchMilliseconds = searchMilliseconds + DebugProfileStop() - legStartedAt
+                FinishLeg(legPath, errorCode, message)
+            end
         end
         print(string.format("LibNavMesh path %d: routing %d legs...", debugPath.id, #waypoints - 1))
         RouteLeg(1)
@@ -2770,7 +2805,7 @@ if LibNavMesh.DEBUG then
     local function HandleDebugPathCommand(arguments)
         local action = (arguments[1] or ""):lower()
         if action == "new" then
-            local debugPath = { id = nextDebugPathID, waypoints = {}, closed = false }
+            local debugPath = { id = nextDebugPathID, waypoints = {}, closed = false, mode = "async" }
             nextDebugPathID = nextDebugPathID + 1
             debugPaths[debugPath.id] = debugPath
             currentDebugPath = debugPath
@@ -2840,6 +2875,20 @@ if LibNavMesh.DEBUG then
                 debugPath.id, #debugPath.waypoints, mapID, waypoint.worldX, waypoint.worldY,
                 floor(32 - waypoint.worldY / TILE_SIZE), floor(32 - waypoint.worldX / TILE_SIZE)))
             RefreshDebugPath(debugPath)
+        elseif action == "mode" then
+            local mode = (arguments[2] or ""):lower()
+            if (mode ~= "async" and mode ~= "sync" and mode ~= "sliced") or #arguments ~= 2 then
+                print("Usage: /libnavmesh path mode <async|sync|sliced>")
+                return
+            end
+            local debugPath = ResolveDebugPath()
+            if debugPath then
+                debugPath.mode = mode
+                print(string.format("LibNavMesh path %d: routing mode %s applies to the next routing.", debugPath.id, mode))
+                if mode ~= "async" then
+                    print("LibNavMesh path: this mode runs in one frame and may freeze the client or hit the script time limit.")
+                end
+            end
         elseif action == "remove" then
             local debugPath = currentDebugPath
             local index = tonumber(arguments[2])
@@ -2907,7 +2956,7 @@ if LibNavMesh.DEBUG then
                 print("LibNavMesh path: no paths.")
             end
         else
-            print("Usage: /libnavmesh path new | add [uiMapId] [x] [y] | remove [index] | close [id] | select [id] | delete [id] | dump [id] | list")
+            print("Usage: /libnavmesh path new | mode <async|sync|sliced> | add [uiMapId] [x] [y] | remove [index] | close [id] | select [id] | delete [id] | dump [id] | list")
         end
     end
 

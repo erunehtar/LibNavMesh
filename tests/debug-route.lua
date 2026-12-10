@@ -26,6 +26,7 @@ local replacements
 source, replacements = source:gsub("LibNavMesh%.DEBUG = %a+", "LibNavMesh.DEBUG = true", 1)
 assert(replacements == 1)
 assert((loadstring or load)(source, "@LibNavMesh.lua"))("LibNavMesh")
+local realFindPath, realGetPathWaypoints = library.FindPath, library.GetPathWaypoints
 
 local calls = {}
 local hidden = 0
@@ -115,6 +116,92 @@ command("path delete")
 local countAfterDelete = #messages
 secondLeg.progress(1200, 100)
 assert(#messages == countAfterDelete)
+
+command("path mode sync")
+assert(messages[#messages] == "LibNavMesh path: no such path. Use /libnavmesh path new or /libnavmesh path list.")
+command("path new")
+command("path mode invalid")
+assert(messages[#messages] == "Usage: /libnavmesh path mode <async|sync|sliced>")
+command("path mode sync")
+assert(messages[#messages]:find("may freeze", 1, true))
+clock = 10000
+library.FindPath = function(origin, destination, cost)
+    assert(cost == nil)
+    clock = clock + 125
+    return { origin, destination }
+end
+command("path add 1 0.1 0.2")
+command("path add 1 0.2 0.3")
+assert(messages[#messages - 1] == "LibNavMesh path 2: routed 1 legs, 2 points, 14.1 yd planar in 125 ms. Open the World Map to view it.")
+assert(messages[#messages] == "LibNavMesh path 2: sync search took 125 ms without frame scheduling; 0 coroutine yields.")
+command("path close 2")
+assert(messages[#messages] == "LibNavMesh path 2 closed with 2 waypoints.")
+
+local function upvalue(fn, wanted)
+    for index = 1, math.huge do
+        local name, value = debug.getupvalue(fn, index)
+        assert(name, "missing upvalue: " .. wanted)
+        if name == wanted then
+            return value, index
+        end
+    end
+end
+local handler = upvalue(command, "HandleDebugPathCommand")
+local refresh = upvalue(handler, "RefreshDebugPath")
+local originalCore, coreIndex = upvalue(refresh, "FindPathCore")
+debug.setupvalue(refresh, coreIndex, function(origin, destination, cost, sliced, reportProgress)
+    assert(cost == nil and sliced and reportProgress)
+    clock = clock + 40
+    coroutine.yield()
+    coroutine.yield()
+    clock = clock + 60
+    return { origin, destination }
+end)
+command("path new")
+command("path mode sliced")
+command("path add 1 0.1 0.2")
+command("path add 1 0.2 0.3")
+assert(messages[#messages] == "LibNavMesh path 3: sliced search took 100 ms without frame scheduling; 2 coroutine yields.")
+command("path dump 3")
+assert(messages[#messages] == "route 2: 0 20 30")
+
+debug.setupvalue(refresh, coreIndex, function() error("forced sliced failure") end)
+command("path new")
+command("path mode sliced")
+command("path add 1 0.1 0.2")
+command("path add 1 0.2 0.3")
+assert(messages[#messages]:find("SEARCH_FAILED", 1, true))
+assert(messages[#messages]:find("forced sliced failure", 1, true))
+debug.setupvalue(refresh, coreIndex, originalCore)
+
+library.FindPath, library.GetPathWaypoints = realFindPath, realGetPathWaypoints
+assert(library.RegisterTile({
+    schemaVersion = 1, sourceProduct = "test", sourceBuild = "test", mapID = 0,
+    tileY = 31, tileX = 31, gridSide = 257, triangleSlots = 65536, triangleCount = 65536,
+    originX = 0, originZ = 0, gridStep = (533 + 1 / 3) / 256, heightMinimum = 0, heightScale = 1,
+    maxGridError = 0, heightSamples = string.rep("\0", 66050),
+}))
+local function routedPoints(mode, id)
+    command("path new")
+    command("path mode " .. mode)
+    command("path add 1 0.1 0.2")
+    command("path add 1 0.2 0.3")
+    local firstMessage = #messages
+    command("path dump " .. id)
+    local points = {}
+    for index = firstMessage + 1, #messages do
+        if messages[index]:find("^route %d+:") then
+            points[#points + 1] = messages[index]
+        end
+    end
+    return points
+end
+local syncPoints = routedPoints("sync", 5)
+local slicedPoints = routedPoints("sliced", 6)
+assert(#syncPoints >= 2 and #syncPoints == #slicedPoints)
+for index, point in ipairs(syncPoints) do
+    assert(point == slicedPoints[index])
+end
 
 print = originalPrint
 print("debug route command tests passed")
