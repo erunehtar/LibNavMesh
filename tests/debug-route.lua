@@ -4,9 +4,14 @@ LibStub = {
         return library
     end,
 }
-C_Map = { GetBestMapForUnit = function() return nil end }
+C_Map = {
+    GetBestMapForUnit = function() return nil end,
+    GetWorldPosFromMapPos = function(_, position) return 0, position end,
+}
+CreateVector2D = function(x, y) return { x = x, y = y } end
 SlashCmdList = {}
-debugprofilestop = function() return 0 end
+local clock = 0
+debugprofilestop = function() return clock end
 
 local messages = {}
 local originalPrint = print
@@ -68,5 +73,22 @@ for _, message in ipairs(messages) do
     end
 end
 assert(reportedCost)
+
+local reportProgress
+library.FindPathAsync = function(_, _, _, _, progressCallback)
+    reportProgress = progressCallback
+end
+command("path new")
+command("path add 1 0.1 0.2")
+command("path add 1 0.2 0.3")
+assert(reportProgress)
+clock = 2345
+reportProgress(900, 123.4)
+assert(messages[#messages] == "LibNavMesh path 1: leg 1/1: searched 900 triangles; search point 123 yd from goal (straight line); 2.3 s elapsed...")
+command("path delete")
+local countAfterDelete = #messages
+reportProgress(1200, 100)
+assert(#messages == countAfterDelete)
+
 print = originalPrint
 print("debug route command tests passed")

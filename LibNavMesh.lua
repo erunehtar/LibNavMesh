@@ -57,6 +57,7 @@ local type = type
 -- WoW API local aliases
 local CreateFromMixins = _G.CreateFromMixins
 local CreateVector2D = _G.CreateVector2D
+local DebugProfileStop = _G.debugprofilestop
 local GetBestMapForUnit = C_Map.GetBestMapForUnit
 local GetMapPosFromWorldPos = C_Map.GetMapPosFromWorldPos
 local GetPlayerMapPosition = C_Map.GetPlayerMapPosition
@@ -67,6 +68,7 @@ local HookSecureFunc = _G.hooksecurefunc
 local TILE_GRID_SIDE = 257
 local TILE_TRIANGLE_SLOTS = 65536
 local TILE_CELLS_PER_AXIS = 128
+local TILE_LAST_CELL = TILE_CELLS_PER_AXIS - 1
 local TILE_TRIANGLES_PER_TYPE = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS
 local TILE_HEIGHT_SAMPLE_COUNT = 33025
 local TILE_HEIGHT_BYTE_COUNT = TILE_HEIGHT_SAMPLE_COUNT * 2
@@ -75,12 +77,16 @@ local FULL_TILE_PRESENCE_MASK = string.rep("\255", TILE_PRESENCE_BYTE_COUNT)
 local TILE_SIZE = 533 + (1 / 3)
 local TILE_GRID_STEP = TILE_SIZE / 256
 local TILE_GRID_STEP_TOLERANCE = 0.000001
+local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floating-point rounding.
 local MAX_UPHILL_GRADIENT_SQUARED = tan(rad(50)) ^ 2
 local TEXTURE_DIR = "Interface\\AddOns\\" .. addonName .. (addonName == MAJOR and "\\textures\\" or "\\Libs\\LibNavMesh\\textures\\")
 local PATH_LINE_TEXTURE = TEXTURE_DIR .. "path-line.png"
 local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png"
 local PATH_WIDTH = 3
 local PATH_QUAD_SCALE = 16 / 12
+local PATH_MIN_SEGMENT_LENGTH = 4
+local ASYNC_FRAME_BUDGET_MS = 8
+local ASYNC_PROGRESS_INTERVAL_MS = 1000
 local FIND_PATH_PATTERNS = {
     { { 1, 1 }, { 2, 0 }, { 2, 2 } },
     { { 0, 2 }, { 1, 1 }, { 2, 2 } },
@@ -104,6 +110,13 @@ local FIND_PATH_HEURISTIC_X = { 1, 0, -1, 0 }
 local FIND_PATH_HEURISTIC_Z = { 0, 1, 0, -1 }
 local FIND_PATH_HEURISTIC_DIAGONAL = { 1, 1, 0, 0 }
 local FIND_PATH_HEURISTIC_OTHER_DIAGONAL = { 1, 0, 0, 1 }
+
+--- Route optimization criteria for FindPath; LEAST_ASCENT adds uphill gain to planar distance.
+--- @enum LibNavMesh.PathCost
+LibNavMesh.PathCost = {
+    PLANAR_DISTANCE = "PLANAR_DISTANCE",
+    LEAST_ASCENT = "LEAST_ASCENT",
+}
 
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
 LibNavMesh.DEBUG = false
@@ -203,8 +216,7 @@ local function GetTriangleWeights(x, z, a, b, c)
     local weightA = ((b[2] - c[2]) * (x - c[1]) + (c[1] - b[1]) * (z - c[2])) / denominator
     local weightB = ((c[2] - a[2]) * (x - c[1]) + (a[1] - c[1]) * (z - c[2])) / denominator
     local weightC = 1 - weightA - weightB
-    local epsilon = 0.0000001 -- Include edge points despite floating-point rounding.
-    if weightA < -epsilon or weightB < -epsilon or weightC < -epsilon then
+    if weightA < -TRIANGLE_WEIGHT_EPSILON or weightB < -TRIANGLE_WEIGHT_EPSILON or weightC < -TRIANGLE_WEIGHT_EPSILON then
         return nil
     end
     return weightA, weightB, weightC
@@ -1046,13 +1058,7 @@ end
 ---| "INVALID_ARGUMENT"
 ---| "NO_COVERAGE"
 ---| "NO_PATH"
-
---- Route optimization criteria for FindPath; LEAST_ASCENT adds uphill gain to planar distance.
---- @enum LibNavMesh.PathCost
-LibNavMesh.PathCost = {
-    PLANAR_DISTANCE = "PLANAR_DISTANCE",
-    LEAST_ASCENT = "LEAST_ASCENT",
-}
+---| "SEARCH_FAILED"
 
 local findPathCentroidCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
 local findPathGradientCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
@@ -1308,22 +1314,20 @@ end
 --- @return number? worldX Shared edge midpoint on WoW's vertical-on-map axis.
 --- @return number? worldY Shared edge midpoint on WoW's horizontal-on-map axis.
 local function GetCrossTileNeighbor(mapTiles, tile, triangleType, cellX, cellZ)
-    local last = TILE_CELLS_PER_AXIS - 1
-
     -- Increasing grid X is increasing worldY and decreasing tileY; increasing grid Z is increasing worldX and decreasing tileX.
     local neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ
     local edgeGridX, edgeGridZ
-    if triangleType == 0 and cellX == last then
+    if triangleType == 0 and cellX == TILE_LAST_CELL then
         neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY - 1, tile.tileX, 2, 0, cellZ
         edgeGridX, edgeGridZ = TILE_GRID_SIDE - 1, cellZ * 2 + 1
     elseif triangleType == 2 and cellX == 0 then
-        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY + 1, tile.tileX, 0, last, cellZ
+        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY + 1, tile.tileX, 0, TILE_LAST_CELL, cellZ
         edgeGridX, edgeGridZ = 0, cellZ * 2 + 1
-    elseif triangleType == 1 and cellZ == last then
+    elseif triangleType == 1 and cellZ == TILE_LAST_CELL then
         neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY, tile.tileX - 1, 3, cellX, 0
         edgeGridX, edgeGridZ = cellX * 2 + 1, TILE_GRID_SIDE - 1
     elseif triangleType == 3 and cellZ == 0 then
-        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY, tile.tileX + 1, 1, cellX, last
+        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY, tile.tileX + 1, 1, cellX, TILE_LAST_CELL
         edgeGridX, edgeGridZ = cellX * 2 + 1, 0
     else
         return nil
@@ -1380,14 +1384,68 @@ local function GetFindPathTopologyHeuristic(tile, triangleID, goal)
     return max(axisX, axisZ, diagonal, otherDiagonal) - goal.centroidOffset
 end
 
+--- Check whether a different triangle can enter the destination using the forward walking rules.
+--- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Registered tiles of the map.
+--- @param destinationTile LibNavMesh.CompiledHeightfieldTile Destination tile.
+--- @param destinationTriangleID integer Destination triangle ID.
+--- @param originTile LibNavMesh.CompiledHeightfieldTile Origin tile.
+--- @param originTriangleID integer Origin triangle ID.
+--- @param origin LibNavMesh.WorldPosition Route origin.
+--- @param destination LibNavMesh.WorldPosition Route destination.
+--- @return boolean possible True if an incoming transition is permitted or cannot be evaluated.
+local function HasFindPathIncoming(mapTiles, destinationTile, destinationTriangleID, originTile, originTriangleID, origin, destination)
+    local triangleType = floor(destinationTriangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = destinationTriangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    for index = 1, 4 do
+        local neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY
+        if index <= 3 then
+            neighborTile = destinationTile
+            neighborTriangleID, edgeWorldX, edgeWorldY = GetFindPathNeighbor(destinationTile, cellX, cellZ, FIND_PATH_NEIGHBORS[triangleType + 1][index])
+        else
+            neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY = GetCrossTileNeighbor(mapTiles, destinationTile, triangleType, cellX, cellZ)
+            if neighborTile and neighborTriangleID then
+                -- The forward search uses the midpoint in the neighboring tile, which can differ at an imperfect seam.
+                local neighborType = floor(neighborTriangleID / TILE_TRIANGLES_PER_TYPE)
+                local neighborLocalID = neighborTriangleID - neighborType * TILE_TRIANGLES_PER_TYPE
+                local neighborCellZ = floor(neighborLocalID / TILE_CELLS_PER_AXIS)
+                local neighborCellX = neighborLocalID - neighborCellZ * TILE_CELLS_PER_AXIS
+                local backTile, backTriangleID
+                backTile, backTriangleID, edgeWorldX, edgeWorldY = GetCrossTileNeighbor(mapTiles, neighborTile, neighborType, neighborCellX, neighborCellZ)
+                if backTile ~= destinationTile or backTriangleID ~= destinationTriangleID then
+                    return true
+                end
+            end
+        end
+
+        if neighborTile and neighborTriangleID then
+            local neighborWorldX, neighborWorldY
+            if neighborTile == originTile and neighborTriangleID == originTriangleID then
+                neighborWorldX, neighborWorldY = origin.worldX, origin.worldY
+            else
+                neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
+            end
+            local neighborAllowed = IsFindPathDirectionAllowed(neighborTile, neighborTriangleID, edgeWorldX - neighborWorldX, edgeWorldY - neighborWorldY)
+            local destinationAllowed = IsFindPathDirectionAllowed(destinationTile, destinationTriangleID, destination.worldX - edgeWorldX, destination.worldY - edgeWorldY)
+            if neighborAllowed == nil or destinationAllowed == nil or (neighborAllowed and destinationAllowed) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 --- Find a terrain route across the compiled tiles of one map.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
 --- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
+--- @param sliced boolean Whether to yield during the search.
+--- @param reportProgress? boolean Whether to include progress data in yields.
 --- @return LibNavMesh.PathHandle? path Opaque path handle on success.
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
-local function FindPathCore(origin, destination, cost, sliced)
+local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     if not IsValidWorldPosition(origin) or not IsValidWorldPosition(destination) then
         return nil, "INVALID_ARGUMENT", "origin and destination must include integer mapID and finite worldX/worldY coordinates"
     end
@@ -1453,6 +1511,10 @@ local function FindPathCore(origin, destination, cost, sliced)
         }), nil
     end
 
+    if not HasFindPathIncoming(mapTiles, destinationTile, destinationTriangleID, tile, originTriangleID, origin, destination) then
+        return nil, "NO_PATH", "no permitted walking transition enters the destination triangle"
+    end
+
     local goalType = floor(destinationTriangleID / TILE_TRIANGLES_PER_TYPE)
     local goalLocalID = destinationTriangleID - goalType * TILE_TRIANGLES_PER_TYPE
     local goalCellZ = floor(goalLocalID / TILE_CELLS_PER_AXIS)
@@ -1491,16 +1553,21 @@ local function FindPathCore(origin, destination, cost, sliced)
         if not closed[current] then
             closed[current] = true
             expanded = expanded + 1
-            if sliced and expanded % 300 == 0 then
-                coroutine.yield()
-            end
-
             local currentTile, currentTriangleID = DecodeNode(current)
             local currentWorldX, currentWorldY
             if current == originNode then
                 currentWorldX, currentWorldY = origin.worldX, origin.worldY
             else
                 currentWorldX, currentWorldY = GetFindPathTriangleCentroid(currentTile, currentTriangleID)
+            end
+
+            if sliced and expanded % 300 == 0 then
+                if reportProgress then
+                    local deltaX, deltaY = destination.worldX - currentWorldX, destination.worldY - currentWorldY
+                    coroutine.yield(expanded, sqrt(deltaX * deltaX + deltaY * deltaY))
+                else
+                    coroutine.yield()
+                end
             end
 
             local triangleType = floor(currentTriangleID / TILE_TRIANGLES_PER_TYPE)
@@ -1618,14 +1685,18 @@ function LibNavMesh.FindPath(origin, destination, cost)
     return FindPathCore(origin, destination, cost, false)
 end
 
-local ASYNC_FRAME_BUDGET_MS = 8
-local asyncSearches = {} --- @type {thread: thread, callback: function}[]
+--- @class LibNavMesh.AsyncSearch
+--- @field thread thread Search coroutine.
+--- @field callback fun(path: LibNavMesh.PathHandle?, errorCode: LibNavMesh.FindPathErrorCode?, message: string?) Completion callback.
+--- @field progressCallback? fun(expanded: integer, distanceToGoal: number) Progress callback.
+--- @field nextProgressAt number Earliest time for the next progress notification.
+local asyncSearches = {} --- @type LibNavMesh.AsyncSearch[]
 local asyncDriver --- @type Frame?
 
 --- Resume queued searches until the per-frame time budget is spent.
 local function RunAsyncSearches()
-    local startedAt = debugprofilestop()
-    while asyncSearches[1] and debugprofilestop() - startedAt < ASYNC_FRAME_BUDGET_MS do
+    local startedAt = DebugProfileStop()
+    while asyncSearches[1] and DebugProfileStop() - startedAt < ASYNC_FRAME_BUDGET_MS do
         local search = asyncSearches[1]
         local results = { coroutine.resume(search.thread) }
         if coroutine.status(search.thread) == "dead" then
@@ -1633,7 +1704,13 @@ local function RunAsyncSearches()
             if results[1] then
                 search.callback(results[2], results[3], results[4])
             else
-                search.callback(nil, "NO_PATH", tostring(results[2]))
+                search.callback(nil, "SEARCH_FAILED", tostring(results[2]))
+            end
+        elseif search.progressCallback then
+            local now = DebugProfileStop()
+            if now >= search.nextProgressAt then
+                search.nextProgressAt = now + ASYNC_PROGRESS_INTERVAL_MS
+                search.progressCallback(results[2], results[3])
             end
         end
     end
@@ -1647,10 +1724,13 @@ end
 --- @param destination LibNavMesh.WorldPosition Route destination.
 --- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
 --- @param callback fun(path: LibNavMesh.PathHandle?, errorCode: LibNavMesh.FindPathErrorCode?, message: string?) Called once when the search finishes.
-function LibNavMesh.FindPathAsync(origin, destination, cost, callback)
+--- @param progressCallback? fun(expanded: integer, distanceToGoal: number) Called at most once per second with search count and straight-line distance.
+function LibNavMesh.FindPathAsync(origin, destination, cost, callback, progressCallback)
     asyncSearches[#asyncSearches + 1] = {
-        thread = coroutine.create(function() return FindPathCore(origin, destination, cost, true) end),
+        thread = coroutine.create(function() return FindPathCore(origin, destination, cost, true, progressCallback ~= nil) end),
         callback = callback,
+        progressCallback = progressCallback,
+        nextProgressAt = progressCallback and DebugProfileStop() + ASYNC_PROGRESS_INTERVAL_MS or 0,
     }
     asyncDriver = asyncDriver or CreateFrame("Frame")
     asyncDriver:SetScript("OnUpdate", RunAsyncSearches)
@@ -1721,13 +1801,12 @@ SimplifyPathForOverlay = function(path)
     simplified[#simplified + 1] = path[#path]
 
     -- Skip short route vertices and join the retained points into longer segments.
-    local minimumSegmentLength = 4
     local lengthFiltered = { simplified[1] }
     for index = 2, #simplified - 1 do
         local previous = lengthFiltered[#lengthFiltered]
         local deltaX = simplified[index].worldX - previous.worldX
         local deltaY = simplified[index].worldY - previous.worldY
-        if sqrt(deltaX * deltaX + deltaY * deltaY) >= minimumSegmentLength then
+        if sqrt(deltaX * deltaX + deltaY * deltaY) >= PATH_MIN_SEGMENT_LENGTH then
             lengthFiltered[#lengthFiltered + 1] = simplified[index]
         end
     end
@@ -1736,7 +1815,7 @@ SimplifyPathForOverlay = function(path)
     local previous = lengthFiltered[#lengthFiltered]
     local deltaX = finalPoint.worldX - previous.worldX
     local deltaY = finalPoint.worldY - previous.worldY
-    if sqrt(deltaX * deltaX + deltaY * deltaY) >= minimumSegmentLength or #lengthFiltered == 1 then
+    if sqrt(deltaX * deltaX + deltaY * deltaY) >= PATH_MIN_SEGMENT_LENGTH or #lengthFiltered == 1 then
         lengthFiltered[#lengthFiltered + 1] = finalPoint
     elseif lengthFiltered[#lengthFiltered] ~= finalPoint then
         lengthFiltered[#lengthFiltered] = finalPoint
@@ -1836,7 +1915,6 @@ end
 -- Debugging and testing region
 ------------------------------------------------------------------------------------------------------------------------
 if LibNavMesh.DEBUG then
-    local DebugProfileStop = debugprofilestop
     local debugPathHandle --- @type LibNavMesh.PathDisplayHandle?
 
     --- Clear the debug-only route.
@@ -2063,6 +2141,11 @@ if LibNavMesh.DEBUG then
                     route[#route + 1] = legWaypoints[index]
                 end
                 RouteLeg(leg + 1)
+            end, function(expanded, distanceToGoal)
+                if token == debugPath.refreshToken then
+                    print(string.format("LibNavMesh path %d: leg %d/%d: searched %d triangles; search point %.0f yd from goal (straight line); %.1f s elapsed...",
+                        debugPath.id, leg, #waypoints - 1, expanded, distanceToGoal, (DebugProfileStop() - startedAt) / 1000))
+                end
             end)
         end
         print(string.format("LibNavMesh path %d: routing %d legs...", debugPath.id, #waypoints - 1))

@@ -6,6 +6,11 @@ LibStub = {
 }
 C_Map = {}
 SlashCmdList = {}
+local clock = 0
+debugprofilestop = function()
+    clock = clock + 5
+    return clock
+end
 assert(loadfile("LibNavMesh.lua"))("LibNavMesh")
 
 local gridStep = (533 + 1 / 3) / 256
@@ -293,28 +298,98 @@ local update
 CreateFrame = function()
     return { SetScript = function(_, _, handler) update = handler end }
 end
-local clock = 0
-debugprofilestop = function()
-    clock = clock + 5
-    return clock
-end
-local asyncOrigin, asyncDestination = crossPoint(100, 100), crossPoint(tileSpan + 3, 100)
+local asyncOrigin, asyncDestination = crossPoint(100, 100), crossPoint(tileSpan + 3, 150)
 local syncWaypoints = assert(library.GetPathWaypoints(assert(library.FindPath(asyncOrigin, asyncDestination))))
 local asyncWaypoints
+local progress = {}
 library.FindPathAsync(asyncOrigin, asyncDestination, nil, function(result, errorCode, message)
     assert(result, tostring(errorCode) .. ": " .. tostring(message))
     asyncWaypoints = assert(library.GetPathWaypoints(result))
+end, function(expanded, distanceToGoal)
+    progress[#progress + 1] = { time = clock, expanded = expanded, distanceToGoal = distanceToGoal }
 end)
 local frames = 0
 while update do
     frames = frames + 1
     assert(frames < 1000)
     update()
+    if frames == 1 then
+        assert(#progress == 0)
+    end
+    clock = clock + 1000
 end
-assert(frames > 1 and asyncWaypoints and #asyncWaypoints == #syncWaypoints)
+assert(frames > 1 and #progress > 0 and asyncWaypoints and #asyncWaypoints == #syncWaypoints)
+for index, report in ipairs(progress) do
+    assert(report.expanded > 0 and report.expanded % 300 == 0)
+    assert(type(report.distanceToGoal) == "number" and report.distanceToGoal > 0)
+    if index > 1 then
+        assert(report.expanded > progress[index - 1].expanded and report.time - progress[index - 1].time >= 1000)
+    end
+end
 for index, waypoint in ipairs(asyncWaypoints) do
     assert(waypoint.worldX == syncWaypoints[index].worldX and waypoint.worldY == syncWaypoints[index].worldY)
 end
+
+local corridor = {}
+for cellX = 0, 120 do
+    for triangleType = 0, 2 do
+        corridor[#corridor + 1] = triangleID(triangleType, cellX, 0)
+    end
+end
+assert(library.RegisterTile(makeTile(24, 0, corridor)))
+clock = 0
+local corridorExpanded, corridorDistance, corridorFinished
+library.FindPathAsync(point(24, 1 / 3, 1), point(24, 240 + 5 / 3, 1), nil, function(result)
+    assert(result)
+    corridorFinished = true
+end, function(expanded, distanceToGoal)
+    corridorExpanded, corridorDistance = expanded, distanceToGoal
+end)
+clock = 1000
+update()
+assert(corridorExpanded == 300 and math.abs(corridorDistance - 42 * gridStep) < 0.000001)
+while update do
+    update()
+end
+assert(corridorFinished)
+
+local isolated = makeTile(21, 0, allTriangles, false, function(gridX, gridZ)
+    if gridX == 11 and gridZ == 11 then
+        return 4
+    end
+    return 0
+end)
+isolated.triangleCount = 65536
+isolated.trianglePresenceMask = nil
+assert(library.RegisterTile(isolated))
+local isolatedCode, isolatedMessage
+library.FindPathAsync(point(21, 1, 1), point(21, 11, 11), nil, function(result, errorCode, message)
+    assert(result == nil)
+    isolatedCode, isolatedMessage = errorCode, message
+end)
+assert(update)
+update()
+assert(not update and isolatedCode == "NO_PATH" and isolatedMessage:find("transition enters", 1, true))
+
+local descending = makeTile(22, 0, { 0, 16384 }, false, function(gridX)
+    return 6 - math.tan(math.rad(51)) * math.min(gridX, 2) * gridStep
+end, 0.00011)
+assert(library.RegisterTile(descending))
+expectPath(point(22, 1.2, 1), point(22, 1.6, 1.8), true)
+
+assert(library.RegisterTile(makeTile(23, 0, allTriangles, true)))
+local missingPath, missingCode, missingMessage = library.FindPath(point(23, 1.6, 1), point(23, 0.3, 0.9))
+assert(missingPath == nil and missingCode == "NO_PATH" and missingMessage:find("missing height", 1, true))
+
+local failureCode, failureMessage
+local brokenOrigin = setmetatable({}, { __index = function() error("forced async failure") end })
+library.FindPathAsync(brokenOrigin, point(21, 11, 11), nil, function(result, errorCode, message)
+    assert(result == nil)
+    failureCode, failureMessage = errorCode, message
+end)
+assert(update)
+update()
+assert(not update and failureCode == "SEARCH_FAILED" and failureMessage:find("forced async failure", 1, true))
 
 -- The tile beyond the gap is not loaded.
 local uncovered, uncoveredCode = library.FindPath(crossPoint(100, 100), crossPoint(100, 2 * tileSpan + 10))

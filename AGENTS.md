@@ -14,6 +14,8 @@
 ## Code style and formatting
 
 - Use spaces for indentation; do not use tabs.
+- Keep Lua constants in the constants section at the top of the file, except debug-only constants, which may remain with debug code.
+- Alias every Lua standard-library or WoW API function used by a file at the top of that file for performance.
 - In Markdown files, keep each prose paragraph on one source line; do not hard-wrap to a visual width. Let editors soft-wrap prose, while preserving required structure in lists, tables, and code blocks.
 - Follow the existing Lua style.
 - Wrap Lua lines only when the unwrapped line would exceed 180 characters; tables and chains of logical or bitwise operators may use multi-line layouts regardless of length.
