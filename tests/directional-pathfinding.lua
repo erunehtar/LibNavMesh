@@ -365,6 +365,50 @@ for index, waypoint in ipairs(asyncWaypoints) do
     assert(waypoint.worldX == syncWaypoints[index].worldX and waypoint.worldY == syncWaypoints[index].worldY)
 end
 
+local adaptiveTile = makeFullTile(70, 31, 31)
+adaptiveTile.adaptiveLevelMap = string.rep("\0", 8192)
+assert(library.RegisterTile(adaptiveTile))
+local core
+for index = 1, math.huge do
+    local name, value = debug.getupvalue(library.FindPath, index)
+    assert(name, "missing FindPathCore upvalue")
+    if name == "FindPathCore" then
+        core = value
+        break
+    end
+end
+local concurrentCases = {
+    { origin = point(70, 20, 20), destination = point(70, 200, 180), cost = library.PathCost.PLANAR_DISTANCE },
+    { origin = point(70, 200, 20), destination = point(70, 20, 180), cost = library.PathCost.LEAST_ASCENT },
+}
+for _, case in ipairs(concurrentCases) do
+    case.expected = assert(library.GetPathWaypoints(assert(library.FindPath(case.origin, case.destination, case.cost))))
+    local activeCase = case
+    case.thread = coroutine.create(function() return core(activeCase.origin, activeCase.destination, activeCase.cost, true, false) end)
+    case.yields = 0
+end
+local active = #concurrentCases
+while active > 0 do
+    for _, case in ipairs(concurrentCases) do
+        if coroutine.status(case.thread) ~= "dead" then
+            local ok, result = coroutine.resume(case.thread)
+            assert(ok, tostring(result))
+            if coroutine.status(case.thread) == "dead" then
+                local actual = assert(library.GetPathWaypoints(assert(result)))
+                assert(#actual == #case.expected)
+                for index, waypoint in ipairs(actual) do
+                    assert(waypoint.mapID == case.expected[index].mapID)
+                    assert(waypoint.worldX == case.expected[index].worldX and waypoint.worldY == case.expected[index].worldY)
+                end
+                active = active - 1
+            else
+                case.yields = case.yields + 1
+            end
+        end
+    end
+end
+assert(concurrentCases[1].yields > 0 and concurrentCases[2].yields > 0)
+
 local corridor = {}
 for cellX = 0, 120 do
     for triangleType = 0, 2 do

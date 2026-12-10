@@ -57,6 +57,26 @@ These are goals for future work, not additional guarantees of the current protot
 - Compare accelerated and reference searches on identical inputs, including arbitrary endpoints, both directions, holes, steep slopes, tile seams, disconnected terrain, and both cost criteria. Report both costs and their difference, and validate reachability and reconstructed segment constraints separately from cost.
 - Measure search time, reconstruction time, preprocessing time, generated-data size, and runtime memory alongside route cost. Include the long cross-tile route reported in game and distinguish desktop benchmarks from in-game results.
 
+### Reproducing pathfinding measurements
+
+`tools\benchmark_pathfinding.lua` loads the registered tiles and runs the production pathfinder without frame scheduling. It prints query timing and memory to stderr, and every waypoint with 17 significant digits to stdout. Compare stdout from the original and modified library using the same Lua runtime, tiles, and unrounded endpoint coordinates; the optional four coordinates follow the profiling argument. `sync` performs one unsliced search, while `sliced` resumes immediately after each yield and does not simulate frame delays.
+
+```powershell
+lua tools\benchmark_pathfinding.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync none > before.txt
+lua tools\benchmark_pathfinding.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync none > after.txt
+Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
+```
+
+Use `ascent` for least-ascent routing and `sample` instead of `none` for Lua-instruction sampling. Sampling adds overhead and attributes instructions to the executing Lua function, not time spent inside native calls. Timings are desktop measurements, not WoW frame times, and the reported memory delta is not a peak. The defaults reproduce the rounded coordinates from the reported route, not necessarily the exact in-game inputs.
+
+On Windows with Lua 5.1 and 736 Azeroth tiles, three paired runs of the rounded forward planar route had median query times of 4.243 s before and 3.242 s after the search optimizations. All 23 waypoint coordinates matched exactly. The before/after end-of-query memory deltas were approximately 402/325 MiB, excluding the registered tiles; they include uncollected allocations and are not peak measurements. A sliced run produced the same route and 1,285 yields in each version. Reverse planar and both ascent directions also matched exactly.
+
+For the reported route in the live client, the user measured 10,625 ms before and 8,548 ms after, with both logs reporting 23 points and 5,430.0 yd. Those rounded summaries do not establish exact waypoint equality.
+
+The desktop baseline's sampled instruction counts were 9,283 in adaptive-neighbor enumeration, 7,652 in adaptive-cell decoding, 7,190 in neighbor evaluation, 6,219 in heap popping, and 5,169 in gradient computation. These are sample counts, not milliseconds. The comparisons do not establish equivalence for every possible query.
+
+In a separate Lua 5.1 microbenchmark of three million iterations, the index-and-sum loop took 0.037 s, numeric table lookup 0.057 s, lookup using a string retrieved from another table 0.101 s, lookup after converting the index with `tostring` 0.788 s, and locally aliased `string.byte` 0.091 s. These include loop and indexing costs and are not interchangeable operations or in-game measurements. Search-node keys are already numeric; the string tile keys are used at tile lookup and seams, not for each heap operation.
+
 Path smoothing is applied to the returned route: shortcuts are checked leaf by leaf against the directional movement rule and, for `LEAST_ASCENT`, must not increase length plus ascent relative to the route they replace. Smoothing can therefore return a shorter route than the raw search graph. Display-only simplification does not change the returned path.
 
 On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` exposes the actual mutable array of planar points:
@@ -111,7 +131,9 @@ The C++ converter prototype is documented in [heightfield-compiler.md](./heightf
 
 The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It traverses tile boundaries on the same map, but does not implement step-height filtering or clearance.
 
-In-game testing (debug builds only): `/libnavmesh path new`, `/libnavmesh path add [uiMapId] [x] [y]` (UI-map-local coordinates, as 0-1 fractions or 0-100 percentages; not world coordinates), `/libnavmesh path remove [index]`, `/libnavmesh path close [id]`, `/libnavmesh path select [id]`, `/libnavmesh path delete [id]` and `/libnavmesh path list`. Each consecutive waypoint pair is routed with `FindPathAsync` and the combined route is drawn on the World Map. On completion, the reported planar length sums the distances between all unsimplified route points, across every leg. A closed path rejects further waypoints. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
+In-game testing (debug builds only): `/libnavmesh path new`, `/libnavmesh path add [uiMapId] [x] [y]` (UI-map-local coordinates, as 0-1 fractions or 0-100 percentages; not world coordinates), `/libnavmesh path remove [index]`, `/libnavmesh path close [id]`, `/libnavmesh path select [id]`, `/libnavmesh path delete [id]`, `/libnavmesh path list`, and `/libnavmesh path dump [id]`. Each consecutive waypoint pair is routed with `FindPathAsync` and the combined route is drawn on the World Map. On completion, the reported planar length sums the distances between all unsimplified route points, across every leg. A closed path rejects further waypoints. Keep `worldX/worldY` distinct from the exporter's `X/Z` axes when consuming the heightfield.
+
+`path dump` prints the input waypoints and completed route points as map ID and full-precision world coordinates. It reports when a route is unavailable or still running. Enable `/chatlog` before dumping to save the output in the client's chat log. Debug paths are in memory and are lost on UI reload, so a dump command added after a path was created cannot recover that earlier path after reloading.
 
 ## Decisions To Validate
 

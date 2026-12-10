@@ -83,6 +83,8 @@ command("path new")
 command("path add 1 0.1 0.2")
 command("path add 1 0.2 0.3")
 assert(pending and pending.progress)
+command("path dump")
+assert(messages[#messages] == "LibNavMesh path 1: route is unavailable or still routing.")
 local reportProgress = pending.progress
 clock = 2345
 reportProgress(900, 123.4)
@@ -92,9 +94,10 @@ local countAfterEdit = #messages
 reportProgress(1200, 100)
 assert(#messages == countAfterEdit)
 local firstLeg = pending
+local preciseWorldX = 13 + 2 ^ -40
 firstLeg.callback({
     firstLeg.origin,
-    { mapID = 0, worldX = 13, worldY = 24 },
+    { mapID = 0, worldX = preciseWorldX, worldY = 24 },
     firstLeg.destination,
 })
 local secondLeg = pending
@@ -102,6 +105,12 @@ assert(secondLeg ~= firstLeg)
 clock = 3000
 secondLeg.callback({ secondLeg.origin, secondLeg.destination })
 assert(messages[#messages] == "LibNavMesh path 1: routed 2 legs, 4 points, 64.2 yd planar in 655 ms. Open the World Map to view it.")
+command("path dump 1")
+assert(messages[#messages - 8] == "LibNavMesh path 1: 3 input waypoints")
+assert(messages[#messages - 7] == "input 1: 0 10 20")
+assert(messages[#messages - 4] == "LibNavMesh path 1: 4 route points")
+assert(messages[#messages - 2] == string.format("route 2: 0 %.17g 24", preciseWorldX))
+assert(messages[#messages] == "route 4: 0 50 70")
 command("path delete")
 local countAfterDelete = #messages
 secondLeg.progress(1200, 100)

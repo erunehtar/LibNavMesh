@@ -139,4 +139,99 @@ local reverseSeamPath = assert(library.FindPath(
 local reverseSeamWaypoints = assert(library.GetPathWaypoints(reverseSeamPath))
 assert(#reverseSeamWaypoints >= 2)
 
+local function upvalue(fn, wanted)
+    for index = 1, math.huge do
+        local name, value = debug.getupvalue(fn, index)
+        assert(name, "missing upvalue: " .. wanted)
+        if name == wanted then
+            return value
+        end
+    end
+end
+
+local gradient = upvalue(upvalue(library.FindPath, "FindPathCore"), "GetFindPathTriangleGradient")
+local patterns = {
+    { { 1, 1 }, { 2, 0 }, { 2, 2 } },
+    { { 0, 2 }, { 1, 1 }, { 2, 2 } },
+    { { 0, 0 }, { 0, 2 }, { 1, 1 } },
+    { { 0, 0 }, { 1, 1 }, { 2, 0 } },
+}
+local encodedSamples = {}
+for index = 0, 33024 do
+    local encoded = index % 997 == 0 and 65535 or (index * 37 + 19) % 60000
+    encodedSamples[index + 1] = string.char(encoded % 256, math.floor(encoded / 256))
+end
+local sampleData = table.concat(encodedSamples)
+local function referenceIndex(x, z)
+    return math.floor(z / 2) * 257 + (z % 2 == 0 and math.floor(x / 2) or 129 + math.floor((x - 1) / 2))
+end
+local function referenceHeight(testTile, x, z)
+    local index = referenceIndex(x, z)
+    local low, high = string.byte(testTile.heightSamples, index * 2 + 1, index * 2 + 2)
+    local encoded = low + high * 256
+    if encoded ~= 65535 then
+        return testTile.heightMinimum + encoded * testTile.heightScale
+    end
+end
+
+local heightOffsets = upvalue(gradient, "FIND_PATH_HEIGHT_OFFSETS")
+for level = 0, 7 do
+    local size = 2 ^ level
+    for cellZ = 0, 127, size do
+        for cellX = 0, 127, size do
+            for triangleType = 1, 4 do
+                for index, vertex in ipairs(patterns[triangleType]) do
+                    local expected = referenceIndex(cellX * 2 + vertex[1] * size, cellZ * 2 + vertex[2] * size)
+                    assert(cellZ * 257 + cellX + heightOffsets[level][triangleType][index] == expected)
+                end
+            end
+        end
+    end
+end
+
+local missing = 0
+for level = 0, 7 do
+    local size = 2 ^ level
+    local testTile = tileCopy(tile, 50 + level, 31, 31, 0, 0)
+    testTile.heightSamples, testTile.heightMinimum, testTile.heightScale = sampleData, -123.5, 0.003
+    testTile.adaptiveLevelMap = string.rep(string.char(level * 17), 8192)
+    assert(library.RegisterTile(testTile))
+    for _, cellZ in ipairs({ 0, math.floor(64 / size) * size, 128 - size }) do
+        for _, cellX in ipairs({ 0, math.floor(64 / size) * size, 128 - size }) do
+            for triangleType = 0, 3 do
+                local a, b, c = (unpack or table.unpack)(patterns[triangleType + 1])
+                local heightA = referenceHeight(testTile, cellX * 2 + a[1] * size, cellZ * 2 + a[2] * size)
+                local heightB = referenceHeight(testTile, cellX * 2 + b[1] * size, cellZ * 2 + b[2] * size)
+                local heightC = referenceHeight(testTile, cellX * 2 + c[1] * size, cellZ * 2 + c[2] * size)
+                local actualX, actualZ = gradient(testTile, triangleType * 16384 + cellZ * 128 + cellX)
+                if heightA == nil or heightB == nil or heightC == nil then
+                    assert(actualX == nil and actualZ == nil)
+                    missing = missing + 1
+                else
+                    local ax, az = (b[1] - a[1]) * gridStep * size, (b[2] - a[2]) * gridStep * size
+                    local bx, bz = (c[1] - a[1]) * gridStep * size, (c[2] - a[2]) * gridStep * size
+                    local determinant = ax * bz - bx * az
+                    assert(actualX == ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant)
+                    assert(actualZ == (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant)
+                end
+            end
+        end
+    end
+end
+assert(missing > 0)
+
+-- A level map may be inconsistent: presence must be checked at the aligned leaf, not the queried fine cell.
+local inconsistentTile = tileCopy(tile, 60, 31, 31, 0, 0)
+inconsistentTile.triangleCount = 1
+inconsistentTile.trianglePresenceMask = string.rep("\0", 8192)
+inconsistentTile.adaptiveLevelMap = string.char(16) .. string.rep("\0", 8191)
+assert(library.RegisterTile(inconsistentTile))
+local visitNeighbors = upvalue(upvalue(library.FindPath, "FindPathCore"), "VisitAdaptiveNeighbors")
+local mapTiles = upvalue(library.RegisterTile, "compiledTiles")[60]
+for _, triangleID in ipairs({ 32768 + 2, 1 }) do
+    visitNeighbors(mapTiles, inconsistentTile, triangleID, function(_, neighborID)
+        assert(neighborID ~= 0 and neighborID ~= 16384 and neighborID ~= 32768 and neighborID ~= 49152)
+    end)
+end
+
 print("adaptive mesh tests passed")
