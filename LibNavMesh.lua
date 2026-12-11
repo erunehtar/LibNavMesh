@@ -66,6 +66,7 @@ local tostring = tostring
 local type = type
 
 -- WoW API local aliases
+local CreateFrame = _G.CreateFrame
 local CreateFromMixins = _G.CreateFromMixins
 local CreateVector2D = _G.CreateVector2D
 local DebugProfileStop = _G.debugprofilestop
@@ -1132,7 +1133,7 @@ end
 --- Find and display a route from the player's current position.
 --- @param destinationWorldPosition LibNavMesh.WorldPosition Goal point on the player's current exported map.
 --- @return boolean? success True on success; nil when the request fails.
---- @return LibNavMesh.SetDestinationErrorCode? errorCode Stable failure code, or nil on success.
+--- @return LibNavMesh.FindPathErrorCode|LibNavMesh.SetDestinationErrorCode? errorCode Stable failure code, or nil on success.
 --- @return string? message Diagnostic for a failure, or nil on success.
 function LibNavMesh.SetDestination(destinationWorldPosition)
     if not IsValidWorldPosition(destinationWorldPosition) then
@@ -1920,8 +1921,7 @@ local function SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress, e
     local smoothed = { path[1] }
     local index = 1
     while index < count do
-        -- Grow the reach exponentially, then bisect between the last reachable waypoint and the first blocked one.
-        local reachable, blocked, jump = index + 1, nil, 2
+        local reachable = index + 1
         if leastAscent or exhaustive then
             -- Reachability and ascent-weighted costs are not monotonic along the route, so look back from the farthest waypoint in a window.
             for candidate = min(count, index + (exhaustive and count or PATH_SMOOTH_ASCENT_WINDOW)), index + 2, -1 do
@@ -1930,24 +1930,27 @@ local function SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress, e
                     break
                 end
             end
-            jump = nil
-        end
-        while jump and reachable < count do
-            local candidate = min(count, index + jump)
-            if IsWalkable(index, candidate) then
-                reachable = candidate
-                jump = jump * 2
-            else
-                blocked = candidate
-                break
+        else
+            -- Grow the reach exponentially, then bisect between the last reachable waypoint and the first blocked one.
+            local jump = 2
+            local blocked ---@type integer?
+            while reachable < count do
+                local candidate = min(count, index + jump)
+                if IsWalkable(index, candidate) then
+                    reachable = candidate
+                    jump = jump * 2
+                else
+                    blocked = candidate
+                    break
+                end
             end
-        end
-        while blocked and blocked - reachable > 1 do
-            local middle = floor((reachable + blocked) / 2)
-            if IsWalkable(index, middle) then
-                reachable = middle
-            else
-                blocked = middle
+            while blocked and blocked - reachable > 1 do
+                local middle = floor((reachable + blocked) / 2)
+                if IsWalkable(index, middle) then
+                    reachable = middle
+                else
+                    blocked = middle
+                end
             end
         end
         index = reachable
@@ -2351,7 +2354,9 @@ local function RunAsyncSearches()
         end
     end
     if not asyncSearches[1] then
-        asyncDriver:SetScript("OnUpdate", nil)
+        if asyncDriver then
+            asyncDriver:SetScript("OnUpdate", nil)
+        end
     end
 end
 
