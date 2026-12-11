@@ -51,25 +51,22 @@ end
 local command = assert(SlashCmdList.LIBNAVMESH)
 command("route")
 assert(#calls == 1 and calls[1].cost == library.PathCost.PLANAR_DISTANCE)
-command("route planar")
-assert(#calls == 2 and calls[2].cost == library.PathCost.PLANAR_DISTANCE)
-command("route   ASCENT  ")
-assert(#calls == 3 and calls[3].cost == library.PathCost.LEAST_ASCENT)
-assert(calls[3].origin.worldX == calls[1].origin.worldX)
-assert(calls[3].destination.worldY == calls[1].destination.worldY)
-assert(hidden == 2)
-
 local messageCount = #messages
-command("route invalid")
-assert(#calls == 3 and hidden == 2)
-assert(messages[messageCount + 1] == "Usage: /libnavmesh route [planar | ascent]")
-command("route planar extra")
-assert(#calls == 3 and hidden == 2)
-assert(messages[#messages] == "Usage: /libnavmesh route [planar | ascent]")
+command("route planar")
+assert(#calls == 1 and hidden == 0)
+assert(messages[messageCount + 1] == "Usage: /libnavmesh route")
+command("route   ASCENT  ")
+assert(#calls == 1 and hidden == 0)
+assert(messages[#messages] == "Usage: /libnavmesh route")
+command("route ")
+assert(#calls == 2 and calls[2].cost == library.PathCost.PLANAR_DISTANCE)
+assert(calls[2].origin.worldX == calls[1].origin.worldX)
+assert(calls[2].destination.worldY == calls[1].destination.worldY)
+assert(hidden == 1)
 
 local reportedCost = false
 for _, message in ipairs(messages) do
-    if message:find("cost=LEAST_ASCENT", 1, true) then
+    if message:find("cost=PLANAR_DISTANCE", 1, true) then
         reportedCost = true
     end
 end

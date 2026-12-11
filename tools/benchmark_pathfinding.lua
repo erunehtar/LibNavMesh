@@ -1,4 +1,4 @@
--- usage: lua tools\benchmark_pathfinding.lua <library.lua> <data-dir> <planar|ascent> <sync|sliced> <sample|none|trace> [trace-file] [originX originY goalX goalY]
+-- usage: lua tools\benchmark_pathfinding.lua <library.lua> <data-dir> <planar> <sync|sliced> <sample|none|trace> [trace-file] [originX originY goalX goalY]
 local assert = assert
 local clock = os.clock
 local collectgarbage = collectgarbage
@@ -26,10 +26,10 @@ local write = io.write
 
 local source = assert(arg[1], "expected library source path")
 local dataDirectory = assert(arg[2], "expected data directory")
-local costName = assert(arg[3], "expected planar or ascent")
+local costName = assert(arg[3], "expected planar")
 local execution = assert(arg[4], "expected sync or sliced")
 local profiling = assert(arg[5], "expected sample, none, or trace")
-assert(costName == "planar" or costName == "ascent")
+assert(costName == "planar")
 assert(execution == "sync" or execution == "sliced")
 assert(profiling == "sample" or profiling == "none" or profiling == "trace")
 local tracePath = profiling == "trace" and assert(arg[6], "expected trace file") or nil
@@ -100,7 +100,7 @@ for line in lines(dataDirectory .. "\\tiles.xml") do
 end
 assert(count > 0, "no tiles loaded")
 local loadTime = clock() - loadStarted
-local cost = costName == "ascent" and library.PathCost.LEAST_ASCENT or library.PathCost.PLANAR_DISTANCE
+local cost = library.PathCost.PLANAR_DISTANCE
 local samples = {}
 local function sample()
     local info = getinfo(2, "Sn")

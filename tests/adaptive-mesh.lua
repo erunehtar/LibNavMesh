@@ -149,7 +149,9 @@ local function upvalue(fn, wanted)
     end
 end
 
-local gradient = upvalue(upvalue(library.FindPath, "FindPathCore"), "GetFindPathTriangleGradient")
+local core = upvalue(library.FindPath, "FindPathCore")
+local getSearchLeaf = upvalue(core, "GetSearchLeaf")
+local gradient = upvalue(getSearchLeaf, "GetFindPathTriangleGradient")
 local patterns = {
     { { 1, 1 }, { 2, 0 }, { 2, 2 } },
     { { 0, 2 }, { 1, 1 }, { 2, 2 } },
@@ -226,12 +228,26 @@ inconsistentTile.triangleCount = 1
 inconsistentTile.trianglePresenceMask = string.rep("\0", 8192)
 inconsistentTile.adaptiveLevelMap = string.char(16) .. string.rep("\0", 8191)
 assert(library.RegisterTile(inconsistentTile))
-local visitNeighbors = upvalue(upvalue(library.FindPath, "FindPathCore"), "VisitAdaptiveNeighbors")
-local mapTiles = upvalue(library.RegisterTile, "compiledTiles")[60]
-for _, triangleID in ipairs({ 32768 + 2, 1 }) do
-    visitNeighbors(mapTiles, inconsistentTile, triangleID, function(_, neighborID)
+local collectPortals = upvalue(core, "CollectSearchPortals")
+local tilesByIndex = upvalue(library.RegisterTile, "compiledTilesByIndex")[60]
+local function newContext()
+    return {
+        tiles = tilesByIndex, leaves = {}, portalX = {}, portalY = {},
+        portalLeafA = {}, portalSideA = {}, portalLeafB = {}, portalSideB = {},
+    }
+end
+local tileBase = (31 * 64 + 31) * 65536
+-- Cell 1 lies inside the level-1 leaf at cell 0, so it is not a leaf of its own.
+assert(getSearchLeaf(newContext(), tileBase + 1) == false)
+local context = newContext()
+local leafKey = tileBase + 32768 + 2
+local leaf = assert(getSearchLeaf(context, leafKey))
+collectPortals(context, leafKey, leaf)
+for _, portalKey in ipairs(leaf.portalKeys) do
+    for _, other in ipairs({ context.portalLeafA[portalKey], context.portalLeafB[portalKey] }) do
+        local neighborID = other - tileBase
         assert(neighborID ~= 0 and neighborID ~= 16384 and neighborID ~= 32768 and neighborID ~= 49152)
-    end)
+    end
 end
 
 print("adaptive mesh tests passed")

@@ -70,6 +70,17 @@ In-game CPU profile, with profiling overhead (self and inclusive ms; inclusive t
 - Per-node work repeatedly decodes triangle IDs, looks up adaptive cells, and reads gradients and centroids through per-tile caches of two-element tables. Those values could be precomputed offline or stored in flat arrays.
 - The adaptive search uses only straight-line distance as its heuristic.
 
+### Expansion Analysis (2026-12-11)
+
+Instrumenting the neighbor visitor on the baseline route showed where the expansions go:
+
+- The search touched 58 tiles; expanded leaves span about 3,400 by 5,100 yd, reaching south into Duskwood even though the destination is northeast of the origin.
+- The straight-line distance is about 1,930 yd, but the route is 5,430 yd (2.8 times longer) because mountains force a detour through Redridge. A* with a straight-line heuristic must expand every leaf whose straight-line estimate is below the true cost, which floods most of the region. This is the dominant cost, not per-node overhead.
+- Of 385,676 expanded leaves, 317,335 are fine (level 0) and 137,281 are steep. Across the whole map, 3,511,364 of 3,821,941 leaves are fine; merged leaves cover most of the area, but fine leaves dominate the node count because steep and borderline terrain, and the cells around it, never merge.
+- Each expansion costs about 7.7 µs on the desktop with about three neighbor callbacks.
+
+Conclusion: per-node tuning can give perhaps two to three times, but reaching the target requires guiding the search away from dead ends, most likely with a precomputed hierarchy.
+
 ## Experiments
 
 Each entry records the idea, the change, the measurements against the previous best, and whether it was kept.
@@ -77,12 +88,108 @@ Each entry records the idea, the change, the measurements against the previous b
 | Date | Experiment | Desktop time | Expansions | Route | Result |
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-11 | Baseline | 3.03–3.09 s | 385,500 | 5,429.963 yd | Reference |
+| 2026-12-11 | Weighted A*, heuristic × 1.2 | 1.99 s | 314,696 | 5,453.9 yd | Not adopted yet; see below |
+| 2026-12-11 | Weighted A*, heuristic × 1.5 | 1.64 s | 261,542 | 5,436.2 yd | Not adopted yet |
+| 2026-12-11 | Weighted A*, heuristic × 2 | 1.17 s | 193,597 | 5,431.1 yd | Not adopted yet |
+| 2026-12-11 | Weighted A*, heuristic × 3 | 0.86 s | 142,987 | 5,469.6 yd | Not adopted yet |
+| 2026-12-11 | Weighted A*, heuristic × 5 | 0.78 s | 122,585 | 5,492.3 yd | Not adopted yet |
+| 2026-12-11 | Hierarchy prototype, centroid costs | — | — | 7,014.4 yd | Rejected: wrong corridor |
+| 2026-12-11 | Hierarchy prototype, portal graph, 32-cell clusters | 0.088 s | 13,036 | 5,408.720 yd | Promising; see below |
+| 2026-12-11 | Hierarchical search in the library, full Azeroth data | 0.144–0.175 s (313 ms in game) | 16,800 | 5,410.462 yd | Adopted; see below |
+
+Weighted A* (multiplying the heuristic in the heap score; scratch copy, not committed) gives up to about four times fewer seconds with smoothed routes within about 1% of the optimum, but expansions plateau above 120,000 because the search still floods the dead end before turning. It remains a cheap fallback and may combine with a hierarchy; it is not adopted on its own yet.
+
+### Hierarchical Search Prototype (2026-12-11)
+
+A desktop-only prototype (not in the library) tested an HPA*-style hierarchy built from the existing tile data, over the 130 tiles from tileY 26–38 and tileX 45–54:
+
+1. **Portal graph.** Graph nodes are portals, the shared edges between adjacent leaves, located at their midpoints. Moving through a leaf from one of its portals to another costs the straight-line distance and is checked against the steep-uphill rule on that leaf. Every segment of a raw route therefore lies inside one leaf and obeys the movement rules, without centroids.
+2. **Clusters.** Leaves are grouped by the square block of fine cells containing their origin cell, 32 by 32 cells (about 133 yd).
+3. **Entrances.** Border portals between two clusters are grouped into contiguous runs on the same border line, and each run keeps its middle portal, split into runs of at most 60 yd. Portals touching a steep leaf are not grouped, because neighboring portals along a border are not necessarily mutually reachable; each becomes its own entrance.
+4. **Offline intra-cluster costs.** Dijkstra from every entrance inside its cluster gives directed costs to the other entrances of that cluster.
+5. **Query.** A forward search inside the origin's cluster connects the origin to its entrances, and a reverse search inside the destination's cluster connects entrances to the destination. A* over the abstract graph with a straight-line heuristic follows, then each abstract hop is refined by A* inside its cluster, and the library's `SmoothPath` runs on the result.
+
+A first version priced steps through triangle centroids, as the fine search does for steep leaves. Centroids of large merged leaves distorted costs so much that it chose a different corridor (7,014 yd smoothed). A version that picked one representative per run even next to steep leaves lost connectivity and found no route.
+
+Results on stormwind-blackrock:
+
+| Measure | Baseline | Prototype |
+| --- | --- | --- |
+| Desktop query | 3,030 ms | 88 ms (endpoints 4, abstract 52, refinement 15, smoothing 17) |
+| Smoothed route | 5,429.963 yd, 23 points | 5,408.720 yd, 16 points |
+| Raw route cost | — | 5,949.1 yd; the portal-graph optimum from a flat Dijkstra is 5,834.2 yd (+2%) |
+| Expansions | 385,500 leaves | 6,106 abstract nodes plus 6,930 portals in refinement |
+| Fine-mesh validation | pass | pass (21,642 samples, no violations) |
+
+Cluster size comparison on the same 130 tiles and route (60 yd maximum entrance run):
+
+| Cluster | Clusters | Entrances | Intra edges | Query (endpoints / abstract / refine / smooth) | Smoothed route |
+| --- | --- | --- | --- | --- | --- |
+| 16 cells (~67 yd) | 6,910 | 94,789 | 1,719,424 | 112 ms (2 / 78 / 8 / 24) | 5,426.1 yd |
+| 32 cells (~133 yd) | 1,897 | 46,392 | 1,278,636 | 88 ms (4 / 52 / 15 / 17) | 5,408.7 yd |
+| 64 cells (~267 yd) | 499 | 22,620 | 969,301 | 135 ms (28 / 42 / 44 / 21) | 5,418.7 yd |
+
+Smaller clusters make the abstract search larger; larger clusters make the endpoint and refinement searches larger. 32 cells is the best balance on this route and has the best smoothed length.
+
+Prototype graph statistics for the 130 tiles: 3,393,604 leaves, 5,168,784 portals, 1,897 clusters, 46,392 entrances, and 1,278,636 intra-cluster edges, computed in about 2.5 minutes of desktop Lua. Extrapolated to all 736 Azeroth tiles, that is roughly 260,000 entrances and 7 million intra-cluster edges. A compact encoding (one-byte target index within the cluster and a two-byte cost) would be on the order of 20–25 MB on disk, about 4–5% of the current data; the steep-entrance rule causes most of the edge count and is the first thing to reduce.
+
+The flat Dijkstra over the static portal graph processed about 3.6 million portals in 7.5 s, about 2 µs per node versus about 7.7 µs per leaf in the production search, which shows the gain from precomputed static costs alone.
+
+### Hierarchical Search in the Library (2026-12-11)
+
+The prototype was moved into the compiler and the library, replacing the leaf A* entirely; the design is documented in [heightfield-compiler.md](./heightfield-compiler.md#path-search). Decisions made along the way:
+
+- **Least-ascent cost removed.** The library has not shipped, so the feature was dropped rather than carried into the new search; it can return later if there is demand. Only planar distance is supported.
+- **Heights remain for debugging only.** No ground-height API is planned, so heights can later be replaced by per-leaf steepness data (see the backlog).
+- **Walkability is verified, not assumed.** After smoothing, every segment of the returned route is checked again against presence and the steep-uphill rule, with segments on a cell line also checked 0.002 yd to each side. A route that fails is reported as `NO_PATH`. The benchmark's independent fine-mesh sampling has found no violations in any run.
+- **Map compilation.** The compiler compiles a whole map in one run (`--map-input`/`--map-output`) so the cluster graph crosses tile seams; `tools/compile_all_tiles.ps1` calls it once per map. A full regeneration of all maps takes about 29 minutes with 24 threads and peaks at 5 GB. The first version gave each cost worker arrays sized to every portal of the map and peaked at 10 GB; an out-of-memory exception in a worker thread then ended the Kalimdor compile without a message. Each cluster is now searched on a local copy of its portal graph (byte-identical output), and worker errors are reported.
+
+**Entrance grouping.** Grouping steep-adjacent portals into singletons, as in the prototype, made entrances and edges explode across the map. Instead, a border portal joins its run's representative only when bounded searches show that both reach each other within 1.5 × their gap + 4 yd, in both directions and on both sides of the border. This keeps every grouped portal mutually reachable, so no connectivity is lost, at the cost of more entrances than the prototype (105,184 versus 46,392 on the 130-tile region).
+
+**Edge pruning.** An intra-cluster edge i→k is dropped when another entrance j gives D(i,j) + D(j,k) ≤ D(i,k) + abs + rel × D(i,k), with both parts strictly shorter than the edge so replacements cannot form a cycle. Region sweeps on stormwind-blackrock:
+
+| Grouping | Prune abs / rel | Edges | Region data | Query | Smoothed route |
+| --- | --- | --- | --- | --- | --- |
+| Prototype runs | 0 / 0 | 1.28 M | 62 MB | ~132 ms | — |
+| Prototype runs | 2 yd / 3% | 542 k | 51 MB | 121 ms | 5,420.1 yd |
+| Mutual reachability | 0 / 0 | 1.9 M | 72 MB | 186 ms | 5,406.0 yd |
+| Mutual reachability | 2 yd / 3% | 777 k | 55 MB | 161 ms | 5,410.5 yd |
+
+Mutual reachability with 2 yd / 3% pruning was adopted: it is correct by construction, and pruning removes about 60% of edges for a 0.1% longer route.
+
+**Weighted abstract heuristic.** Multiplying the abstract search's heuristic cut its time from 72 ms (w = 1) to 42 ms (1.5), 34 ms (2) and 26 ms (3) on the region data. Route quality was not measured yet, so it is not adopted.
+
+**Results** on the regenerated data (all 736 Azeroth tiles):
+
+| Measure | Baseline | Hierarchical search |
+| --- | --- | --- |
+| Desktop query | 3,030 ms | 144–175 ms (abstract 60–71, refinement 56–70 over 60 cluster searches, smoothing 27) |
+| In-game query (sync macro) | 4,750 ms | 313 ms |
+| Smoothed route | 5,429.963 yd, 23 points | 5,410.462 yd, 28 points |
+| Expansions | 385,500 leaves | 16,800 |
+| Query memory retained | — | +4.5 MiB (sampled peak +20.2 MiB) |
+| Fine-mesh validation | pass | pass (21,657 samples, no violations) |
+
+The flat portal search, used when a map lacks cluster graphs or the hierarchy finds no route, takes 6.96 s for the same route (608,700 expansions, 5,405.7 yd), more than twice the old leaf search. Unreachable destinations currently pay for both searches; offline connected components would answer them immediately.
+
+**Data size.** Graph totals: Azeroth 494,472 entrances and 4.0 M edges (18.1 MB binary), Kalimdor 691,838 and 5.2 M (23.9 MB), map 2991 25,948 and 153 k (0.7 MB). Because every byte is written as a `\ddd` escape, the tile files grow much more than the binary size:
+
+| Map | Before | After |
+| --- | --- | --- |
+| Azeroth | 219.6 MB | 293.9 MB |
+| Kalimdor | 292.0 MB | 389.9 MB |
+| 2991 | 9.5 MB | 12.5 MB |
+| Total | 521.1 MB | 696.3 MB (+34%) |
 
 ## Idea Backlog
 
 - Flatten per-tile caches (gradients, centroids, steepness) into flat arrays or precomputed compiler output.
 - Precompute leaf adjacency and portal geometry offline instead of walking leaf edges at query time.
 - Reduce the node count further, for example by merging more terrain into larger convex regions.
-- Hierarchical search: a precomputed coarse graph (tile or region portals) searched first, then refined locally. This also suits off-mesh links such as flight paths and portals.
+- Off-mesh links (flight paths, portals, hearthstone) as extra abstract-graph edges.
+- Offline connected components, so unreachable destinations return `NO_PATH` without searching.
+- A second hierarchy level or landmark (ALT) heuristic for long routes; the abstract search is now the largest phase.
+- Faster refinement (fewer, larger refinement searches) and smoothing.
+- Replace heights with per-leaf steepness and uphill-direction data, and use a denser string encoding than `\ddd` escapes.
 - Better heuristics, such as landmark (ALT) lower bounds, or bounded-suboptimal search with smoothing to recover quality.
 - Micro-optimizations: inline hot helpers, avoid closures and callbacks in the inner loop, and cheaper heap and closed-set storage.

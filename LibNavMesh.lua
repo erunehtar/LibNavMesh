@@ -116,16 +116,13 @@ local TILE_GRID_STEP = TILE_SIZE / 256
 local TILE_GRID_STEP_TOLERANCE = 0.000001
 local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floating-point rounding.
 local MAX_UPHILL_GRADIENT_SQUARED = tan(rad(50)) ^ 2
-local PATH_RELAX_MAX_PASSES = 400
-local PATH_RELAX_TOLERANCE = 0.01 -- Stop straightening once no waypoint moves farther than this many yards.
-local PATH_PORTAL_INSET = 0.5 -- Keep waypoints this far inside a shared edge so segments never run along a triangle boundary.
 local PATH_SMOOTH_PROBE_STEP = 0.0001 -- Yards past a leaf boundary used to identify the next leaf.
 local PATH_SMOOTH_TIE_TOLERANCE = 0.000001 -- Treat a segment this close to a triangle diagonal as lying on both triangles.
-local PATH_SMOOTH_COST_TOLERANCE = 0.000001 -- Yards of rounding slack when comparing a shortcut with the route it replaces.
-local PATH_SMOOTH_ASCENT_WINDOW = 64 -- Waypoints a least-ascent shortcut may skip.
 local PATH_SMOOTH_MAX_REFINEMENTS = 4 -- Extra exhaustive smoothing passes over an already smoothed route.
 local PATH_SMOOTH_SEAM_TOLERANCE = 0.01 -- Grid units a probe may overshoot a tile edge and still count as inside it.
 local PATH_SMOOTH_YIELD_INTERVAL = 500 -- Segment tests between yields of a sliced search.
+local PATH_BOUNDARY_TOLERANCE = 0.0001 -- Yards within which a segment is treated as lying on a leaf boundary line.
+local PATH_BOUNDARY_OFFSET = 0.002 -- Yards to each side at which a segment on a leaf boundary is also checked.
 local TEXTURE_DIR = "Interface\\AddOns\\" .. addonName .. (addonName == MAJOR and "\\textures\\" or "\\Libs\\LibNavMesh\\textures\\")
 local PATH_LINE_TEXTURE = TEXTURE_DIR .. "path-line.png"
 local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png"
@@ -171,27 +168,32 @@ local FIND_PATH_NEIGHBORS = {
     { { 0, -1, 0, 0, 2 }, { 1, 0, 0, 1, 3 }, { 3, 0, 0, 1, 1 } },
     { { 1, 0, -1, 2, 0 }, { 0, 0, 0, 3, 1 }, { 2, 0, 0, 1, 1 } },
 }
--- Leave a rounding margin; larger origins use the straight-line heuristic instead.
-local FIND_PATH_HEURISTIC_STEP = TILE_GRID_STEP - TILE_GRID_STEP_TOLERANCE - 0.0000001
-local FIND_PATH_HEURISTIC_MAX_ORIGIN = 2 ^ 20
-local FIND_PATH_HEURISTIC_INNER = sqrt(10) / 3 * FIND_PATH_HEURISTIC_STEP
-local FIND_PATH_HEURISTIC_X = { 1, 0, -1, 0 }
-local FIND_PATH_HEURISTIC_Z = { 0, 1, 0, -1 }
-local FIND_PATH_HEURISTIC_DIAGONAL = { 1, 1, 0, 0 }
-local FIND_PATH_HEURISTIC_OTHER_DIAGONAL = { 1, 0, 0, 1 }
-local FIND_PATH_PREVIOUS_NODE = 1
-local FIND_PATH_PREVIOUS_WORLD_X = 2
-local FIND_PATH_PREVIOUS_WORLD_Y = 3
-local FIND_PATH_PREVIOUS_HALF_X = 4
-local FIND_PATH_PREVIOUS_HALF_Y = 5
-local FIND_PATH_PREVIOUS_CENTER_X = 6
-local FIND_PATH_PREVIOUS_CENTER_Y = 7
+-- Side (1 to 3) of each triangle type that crosses its cell edge, and the side facing each other type in the same cell.
+local FIND_PATH_EXTERNAL_SIDE, FIND_PATH_FACING_SIDE = {}, {}
+for triangleType = 1, 4 do
+    FIND_PATH_FACING_SIDE[triangleType] = {}
+    for side = 1, 3 do
+        local entry = FIND_PATH_NEIGHBORS[triangleType][side]
+        if entry[2] ~= 0 or entry[3] ~= 0 then
+            FIND_PATH_EXTERNAL_SIDE[triangleType] = side
+        else
+            FIND_PATH_FACING_SIDE[triangleType][entry[1] + 1] = side
+        end
+    end
+end
+local FIND_PATH_ORIGIN = -1 -- Pseudo-node key of the route origin.
+local FIND_PATH_DESTINATION = -2 -- Pseudo-node key of the route destination.
+local FIND_PATH_YIELD_INTERVAL = 300 -- Expanded nodes between yields of a sliced search.
+local CLUSTER_CELLS = 32 -- Fine cells per side of a search cluster; must match navmesh_compile.
+local CLUSTERS_PER_AXIS = TILE_CELLS_PER_AXIS / CLUSTER_CELLS
+local CLUSTERS_PER_TILE = CLUSTERS_PER_AXIS * CLUSTERS_PER_AXIS
+local CLUSTER_GRAPH_HEADER_BYTES = CLUSTERS_PER_TILE * 4
+local CLUSTER_COST_SCALE = 1 / 8 -- Yards per unit of a stored intra-cluster cost.
 
---- Route optimization criteria for FindPath; LEAST_ASCENT adds uphill gain to planar distance.
+--- Route optimization criteria for FindPath.
 --- @enum LibNavMesh.PathCost
 LibNavMesh.PathCost = {
     PLANAR_DISTANCE = "PLANAR_DISTANCE",
-    LEAST_ASCENT = "LEAST_ASCENT",
 }
 
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
@@ -217,6 +219,7 @@ LibNavMesh.DEBUG = false
 --- @field heightSamples string Little-endian uint16 heights; 65535 denotes an absent sample.
 --- @field trianglePresenceMask string? LSB-first bitset of present canonical triangles; omitted when all triangles are present.
 --- @field adaptiveLevelMap string? Two precomputed quadtree cell levels per byte, or nil for fine traversal.
+--- @field clusterGraph string? Packed cluster entrances and intra-cluster costs for hierarchical search.
 
 --- Stable registration errors returned for generated tile data.
 --- @alias LibNavMesh.RegisterTileErrorCode
@@ -226,9 +229,13 @@ LibNavMesh.DEBUG = false
 --- Registered tiles indexed by map ID, then tile key.
 --- @type table<integer, table<string, LibNavMesh.CompiledHeightfieldTile>>
 local compiledTiles = {}
+--- Registered tiles indexed by map ID, then tile index (tileY * 64 + tileX).
+--- @type table<integer, table<integer, LibNavMesh.CompiledHeightfieldTile>>
+local compiledTilesByIndex = {}
 local adaptiveLevelMaps = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledHeightfieldTile, string>
-local adaptiveMaps = {} --- @type table<integer, boolean>
-local findPathTopologyDisabled = {} --- @type table<integer, boolean>
+local mapTileCounts = {} --- @type table<integer, integer>
+local mapClusterGraphCounts = {} --- @type table<integer, integer>
+local hierarchicalMaps = {} --- @type table<integer, boolean> Maps whose every registered tile has a cluster graph.
 local findPathCentroidCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
 local findPathGradientCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
 
@@ -379,6 +386,8 @@ function LibNavMesh.RegisterTile(tile)
                 or #tile.trianglePresenceMask ~= TILE_PRESENCE_BYTE_COUNT))
         or (tile.adaptiveLevelMap ~= nil
             and (type(tile.adaptiveLevelMap) ~= "string" or #tile.adaptiveLevelMap ~= ADAPTIVE_LEVEL_MAP_BYTE_COUNT))
+        or (tile.clusterGraph ~= nil
+            and (type(tile.clusterGraph) ~= "string" or #tile.clusterGraph < CLUSTER_GRAPH_HEADER_BYTES or tile.adaptiveLevelMap == nil))
     if invalidTile then
         return nil, "INVALID_ARGUMENT", "tile metadata or packed data does not match schema version 1"
     end
@@ -406,6 +415,7 @@ function LibNavMesh.RegisterTile(tile)
             and existing.maxGridError == tile.maxGridError
             and existing.heightSamples == tile.heightSamples
             and existing.adaptiveLevelMap == tile.adaptiveLevelMap
+            and existing.clusterGraph == tile.clusterGraph
             and (existing.trianglePresenceMask == tile.trianglePresenceMask
                 or tile.triangleCount == TILE_TRIANGLE_SLOTS)
         if identical then
@@ -415,14 +425,21 @@ function LibNavMesh.RegisterTile(tile)
     end
 
     mapTiles[tileKey] = tile
+    local tilesByIndex = compiledTilesByIndex[tile.mapID]
+    if not tilesByIndex then
+        tilesByIndex = {}
+        compiledTilesByIndex[tile.mapID] = tilesByIndex
+    end
+    tilesByIndex[tile.tileY * 64 + tile.tileX] = tile
     if tile.adaptiveLevelMap then
         adaptiveLevelMaps[tile] = tile.adaptiveLevelMap
-        adaptiveMaps[tile.mapID] = true
-        findPathTopologyDisabled[tile.mapID] = true
     end
-    if abs(tile.originX) > FIND_PATH_HEURISTIC_MAX_ORIGIN or abs(tile.originZ) > FIND_PATH_HEURISTIC_MAX_ORIGIN then
-        findPathTopologyDisabled[tile.mapID] = true
+    mapTileCounts[tile.mapID] = (mapTileCounts[tile.mapID] or 0) + 1
+    if tile.clusterGraph then
+        mapClusterGraphCounts[tile.mapID] = (mapClusterGraphCounts[tile.mapID] or 0) + 1
     end
+    -- A cluster graph is only usable when it was compiled together with every neighboring tile.
+    hierarchicalMaps[tile.mapID] = mapClusterGraphCounts[tile.mapID] == mapTileCounts[tile.mapID]
     return true
 end
 
@@ -1353,37 +1370,15 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
     return selectedTriangleID
 end
 
---- Find a present triangle adjacent within the tile and its shared edge midpoint.
---- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
---- @param cellX integer Cell X coordinate of the current triangle.
---- @param cellZ integer Cell Z coordinate of the current triangle.
---- @param offsets integer[] Fixed neighbor type, cell offsets, and doubled edge midpoint.
---- @return integer? triangleID Adjacent triangle ID, or nil if absent.
---- @return number? worldX Shared edge midpoint on WoW's vertical-on-map axis.
---- @return number? worldY Shared edge midpoint on WoW's horizontal-on-map axis.
-local function GetFindPathNeighbor(tile, cellX, cellZ, offsets)
-    local nearbyCellX, nearbyCellZ = cellX + offsets[2], cellZ + offsets[3]
-    if nearbyCellX < 0 or nearbyCellX >= TILE_CELLS_PER_AXIS or nearbyCellZ < 0 or nearbyCellZ >= TILE_CELLS_PER_AXIS then
-        return nil
-    end
-
-    local nearbyTriangleID = offsets[1] * TILE_TRIANGLES_PER_TYPE + nearbyCellZ * TILE_CELLS_PER_AXIS + nearbyCellX
-    if not FindPathTriangleIsPresent(tile, nearbyTriangleID) then
-        return nil
-    end
-    return nearbyTriangleID, tile.originZ + (cellZ * 4 + offsets[5]) * tile.gridStep / 2,
-        tile.originX + (cellX * 4 + offsets[4]) * tile.gridStep / 2
-end
-
 --- @class LibNavMesh.FindPathHeap
---- @field [integer] integer Triangle IDs in heap order.
+--- @field [integer] integer Node keys in heap order.
 --- @field scores number[] Estimated total cost at insertion, in heap order.
 
 --- Push an A* state onto a binary min-heap.
---- @param heap LibNavMesh.FindPathHeap Heap of scored triangle IDs.
---- @param triangleID integer Triangle ID to insert.
+--- @param heap LibNavMesh.FindPathHeap Heap of scored node keys.
+--- @param node integer Node key to insert.
 --- @param score number Estimated total cost.
-local function PushFindPathHeap(heap, triangleID, score)
+local function PushFindPathHeap(heap, node, score)
     local scores = heap.scores
     local index = #heap + 1
 
@@ -1396,13 +1391,13 @@ local function PushFindPathHeap(heap, triangleID, score)
         scores[index] = scores[parent]
         index = parent
     end
-    heap[index] = triangleID
+    heap[index] = node
     scores[index] = score
 end
 
---- Pop the lowest estimated-score triangle from an A* heap.
---- @param heap LibNavMesh.FindPathHeap Heap of scored triangle IDs.
---- @return integer? triangleID Lowest-score triangle, or nil when empty.
+--- Pop the lowest estimated-score node from an A* heap.
+--- @param heap LibNavMesh.FindPathHeap Heap of scored node keys.
+--- @return integer? node Lowest-score node, or nil when empty.
 local function PopFindPathHeap(heap)
     local size = #heap
     if size == 0 then
@@ -1447,119 +1442,198 @@ local function PopFindPathHeap(heap)
     return result
 end
 
---- Find the present triangle across a tile boundary that shares an edge with a boundary triangle.
---- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Registered tiles of the map.
---- @param tile LibNavMesh.CompiledHeightfieldTile Tile containing the triangle.
---- @param triangleType integer Type of the current triangle.
---- @param cellX integer Cell X coordinate of the current triangle.
---- @param cellZ integer Cell Z coordinate of the current triangle.
---- @return LibNavMesh.CompiledHeightfieldTile? neighborTile Neighboring tile, or nil if no present neighbor exists.
---- @return integer? neighborTriangleID Adjacent triangle ID.
---- @return number? worldX Shared edge midpoint on WoW's vertical-on-map axis.
---- @return number? worldY Shared edge midpoint on WoW's horizontal-on-map axis.
-local function GetCrossTileNeighbor(mapTiles, tile, triangleType, cellX, cellZ)
-    -- Increasing grid X is increasing worldY and decreasing tileY; increasing grid Z is increasing worldX and decreasing tileX.
-    local neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ
-    local edgeGridX, edgeGridZ
-    if triangleType == 0 and cellX == TILE_LAST_CELL then
-        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY - 1, tile.tileX, 2, 0, cellZ
-        edgeGridX, edgeGridZ = TILE_GRID_SIDE - 1, cellZ * 2 + 1
-    elseif triangleType == 2 and cellX == 0 then
-        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY + 1, tile.tileX, 0, TILE_LAST_CELL, cellZ
-        edgeGridX, edgeGridZ = 0, cellZ * 2 + 1
-    elseif triangleType == 1 and cellZ == TILE_LAST_CELL then
-        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY, tile.tileX - 1, 3, cellX, 0
-        edgeGridX, edgeGridZ = cellX * 2 + 1, TILE_GRID_SIDE - 1
-    elseif triangleType == 3 and cellZ == 0 then
-        neighborTileY, neighborTileX, neighborType, neighborCellX, neighborCellZ = tile.tileY, tile.tileX + 1, 1, cellX, TILE_LAST_CELL
-        edgeGridX, edgeGridZ = cellX * 2 + 1, 0
-    else
-        return nil
-    end
-
-    local neighborTile = mapTiles[neighborTileY .. "_" .. neighborTileX]
-    if not neighborTile then
-        return nil
-    end
-
-    local neighborTriangleID = neighborType * TILE_TRIANGLES_PER_TYPE + neighborCellZ * TILE_CELLS_PER_AXIS + neighborCellX
-    -- A fine neighbor cell can lie inside a merged leaf, whose canonical triangle carries the presence information.
-    local _, leafX, leafZ = GetAdaptiveCell(neighborTile, neighborCellX, neighborCellZ)
-    if not FindPathTriangleIsPresent(neighborTile, neighborType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX) then
-        return nil
-    end
-    return neighborTile, neighborTriangleID, tile.originZ + edgeGridZ * tile.gridStep, tile.originX + edgeGridX * tile.gridStep
+--- Read a little-endian unsigned 16-bit integer.
+--- @param data string Packed bytes.
+--- @param offset integer Zero-based byte offset.
+--- @return integer value Decoded value.
+local function ReadUInt16(data, offset)
+    local low, high = byte(data, offset + 1, offset + 2)
+    return low + high * 256
 end
 
---- Visit every adjacent adaptive triangle and the midpoint of its shared edge.
---- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Registered tiles of the map.
---- @param tile LibNavMesh.CompiledHeightfieldTile Current tile.
---- @param triangleID integer Current canonical triangle ID.
---- @param callback fun(neighborTile: LibNavMesh.CompiledHeightfieldTile, neighborID: integer, edgeWorldX: number, edgeWorldY: number, halfWorldX: number, halfWorldY: number) Half extents of the shared edge along each world axis.
-local function VisitAdaptiveNeighbors(mapTiles, tile, triangleID, callback)
+--- Read a little-endian unsigned 32-bit integer.
+--- @param data string Packed bytes.
+--- @param offset integer Zero-based byte offset.
+--- @return integer value Decoded value.
+local function ReadUInt32(data, offset)
+    local byte1, byte2, byte3, byte4 = byte(data, offset + 1, offset + 4)
+    return byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
+end
+
+--- A route endpoint inside a leaf, used as a pseudo-node by portal searches.
+--- @class LibNavMesh.SearchEndpoint
+--- @field worldX number Position on the vertical-on-map axis.
+--- @field worldY number Position on the horizontal-on-map axis.
+--- @field leafKey integer Leaf containing the endpoint.
+
+--- A leaf triangle as seen by one query, with its portals once they are enumerated.
+--- @class LibNavMesh.SearchLeaf
+--- @field cluster integer Global cluster index of the leaf.
+--- @field steep boolean Whether uphill movement across the leaf is blocked.
+--- @field gradientX number Height change per exported X unit.
+--- @field gradientZ number Height change per exported Z unit.
+--- @field portalKeys integer[]? Portals on the leaf's sides.
+--- @field portalSides integer[]? Leaf side (1 to 3) holding each portal.
+
+--- Per-query state shared by the portal searches of one route.
+--- @class LibNavMesh.SearchContext
+--- @field tiles table<integer, LibNavMesh.CompiledHeightfieldTile> Map tiles by tile index (tileY * 64 + tileX).
+--- @field leaves table<integer, LibNavMesh.SearchLeaf|false> Leaves by leaf key, or false for a leaf without heights.
+--- @field portalX table<integer, number> Portal midpoint on the vertical-on-map axis.
+--- @field portalY table<integer, number> Portal midpoint on the horizontal-on-map axis.
+--- @field portalLeafA table<integer, integer> Leaf key of the portal's owner, whose whole side is the shared edge.
+--- @field portalSideA table<integer, integer> Owner side holding the portal.
+--- @field portalLeafB table<integer, integer> Leaf key of the other leaf.
+--- @field portalSideB table<integer, integer> Side of the other leaf holding the portal.
+--- @field entrances table<integer, table> Cluster entrance midpoint and clusters by portal key, derived from the key alone.
+--- @field endpoints table<integer, LibNavMesh.SearchEndpoint> Route origin and destination by pseudo-node key.
+--- @field destination LibNavMesh.WorldPosition Route destination, for progress reports.
+--- @field expanded integer Nodes expanded so far by every search of the query.
+--- @field sliced boolean Whether to yield periodically.
+--- @field reportProgress boolean? Whether yields carry progress data.
+
+--- Return the leaf data for a leaf key, creating it on first use.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Tile index * TILE_TRIANGLE_SLOTS + canonical triangle ID.
+--- @return LibNavMesh.SearchLeaf|false leaf Leaf data, or false when the leaf has a missing height.
+local function GetSearchLeaf(context, leafKey)
+    local leaf = context.leaves[leafKey]
+    if leaf ~= nil then
+        return leaf
+    end
+
+    local triangleID = leafKey % TILE_TRIANGLE_SLOTS
+    local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
+    local gradientX, gradientZ = GetFindPathTriangleGradient(context.tiles[tileIndex], triangleID)
+    if gradientX == nil or gradientZ == nil then
+        context.leaves[leafKey] = false
+        return false
+    end
+    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
+    local leafZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local leafX = localTriangleID - leafZ * TILE_CELLS_PER_AXIS
+    leaf = {
+        cluster = tileIndex * CLUSTERS_PER_TILE + floor(leafZ / CLUSTER_CELLS) * CLUSTERS_PER_AXIS + floor(leafX / CLUSTER_CELLS),
+        steep = gradientX * gradientX + gradientZ * gradientZ > MAX_UPHILL_GRADIENT_SQUARED,
+        gradientX = gradientX,
+        gradientZ = gradientZ,
+    }
+    context.leaves[leafKey] = leaf
+    return leaf
+end
+
+--- Record one portal of a leaf, registering the portal with the query on first sight.
+--- The owner is the smaller leaf, or the one with the lower key when sizes match; the portal is the owner's whole side.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leaf LibNavMesh.SearchLeaf Leaf whose portal list is being built.
+--- @param leafKey integer Key of that leaf.
+--- @param side integer Side of that leaf holding the portal.
+--- @param size integer Leaf size in fine cells.
+--- @param neighborKey integer Key of the leaf across the side.
+--- @param neighborSide integer Side of the neighbor facing back.
+--- @param neighborSize integer Neighbor size in fine cells.
+--- @param tile LibNavMesh.CompiledHeightfieldTile Tile of the leaf.
+--- @param leafX integer Leaf origin cell X.
+--- @param leafZ integer Leaf origin cell Z.
+--- @param neighborTile LibNavMesh.CompiledHeightfieldTile Tile of the neighbor.
+--- @param neighborX integer Neighbor origin cell X.
+--- @param neighborZ integer Neighbor origin cell Z.
+--- @param entry integer[] Neighbor table entry of the leaf's side.
+--- @param neighborEntry integer[] Neighbor table entry of the neighbor's side.
+local function AddSearchPortal(context, leaf, leafKey, side, size, neighborKey, neighborSide, neighborSize,
+                               tile, leafX, leafZ, neighborTile, neighborX, neighborZ, entry, neighborEntry)
+    local ownerIsLeaf = size < neighborSize or (size == neighborSize and leafKey < neighborKey)
+    local portalKey = ownerIsLeaf and leafKey * 4 + side or neighborKey * 4 + neighborSide
+    if not context.portalX[portalKey] then
+        if ownerIsLeaf then
+            context.portalX[portalKey] = tile.originZ + (leafZ * 4 + entry[5] * size) * tile.gridStep / 2
+            context.portalY[portalKey] = tile.originX + (leafX * 4 + entry[4] * size) * tile.gridStep / 2
+            context.portalLeafA[portalKey], context.portalSideA[portalKey] = leafKey, side
+            context.portalLeafB[portalKey], context.portalSideB[portalKey] = neighborKey, neighborSide
+        else
+            context.portalX[portalKey] = neighborTile.originZ + (neighborZ * 4 + neighborEntry[5] * neighborSize) * neighborTile.gridStep / 2
+            context.portalY[portalKey] = neighborTile.originX + (neighborX * 4 + neighborEntry[4] * neighborSize) * neighborTile.gridStep / 2
+            context.portalLeafA[portalKey], context.portalSideA[portalKey] = neighborKey, neighborSide
+            context.portalLeafB[portalKey], context.portalSideB[portalKey] = leafKey, side
+        end
+    end
+    local count = #leaf.portalKeys + 1
+    leaf.portalKeys[count] = portalKey
+    leaf.portalSides[count] = side
+end
+
+--- Enumerate the portals on every side of a leaf, across tile seams and resolution changes.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Leaf to enumerate.
+--- @param leaf LibNavMesh.SearchLeaf Its leaf data; receives portalKeys and portalSides.
+local function CollectSearchPortals(context, leafKey, leaf)
+    leaf.portalKeys, leaf.portalSides = {}, {}
+    local tiles = context.tiles
+    local triangleID = leafKey % TILE_TRIANGLE_SLOTS
+    local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
+    local tile = tiles[tileIndex]
+    local tileBase = leafKey - triangleID
     local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
     local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-    local level, leafX, leafZ, size = GetAdaptiveCell(tile, cellX, cellZ)
+    local leafZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local leafX = localTriangleID - leafZ * TILE_CELLS_PER_AXIS
+    local level, _, _, size = GetAdaptiveCell(tile, leafX, leafZ)
     local entries = FIND_PATH_NEIGHBORS[triangleType + 1]
 
-    for index = 1, 3 do
-        local entry = entries[index]
+    for side = 1, 3 do
+        local entry = entries[side]
         local neighborType, deltaX, deltaZ = entry[1], entry[2], entry[3]
         if deltaX == 0 and deltaZ == 0 then
             local neighborID = neighborType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
-            if (cellX == leafX and cellZ == leafZ and FindPathLeafIsPresent(tile, neighborID, level))
-                or ((cellX ~= leafX or cellZ ~= leafZ) and FindPathTriangleIsPresent(tile, neighborID)) then
-                callback(tile, neighborID,
-                    tile.originZ + (leafZ * 4 + entry[5] * size) * tile.gridStep / 2,
-                    tile.originX + (leafX * 4 + entry[4] * size) * tile.gridStep / 2, 0, 0)
+            if FindPathLeafIsPresent(tile, neighborID, level) and GetSearchLeaf(context, tileBase + neighborID) then
+                local neighborSide = FIND_PATH_FACING_SIDE[neighborType + 1][triangleType + 1]
+                AddSearchPortal(context, leaf, leafKey, side, size, tileBase + neighborID, neighborSide, size,
+                    tile, leafX, leafZ, tile, leafX, leafZ, entry, FIND_PATH_NEIGHBORS[neighborType + 1][neighborSide])
             end
         else
             local horizontal = deltaX ~= 0
             local first = horizontal and leafZ or leafX
             local last = first + size
+            local neighborSide = FIND_PATH_EXTERNAL_SIDE[neighborType + 1]
+            local neighborEntry = FIND_PATH_NEIGHBORS[neighborType + 1][neighborSide]
             local previousNeighborID
             local segment = first
             while segment < last do
                 local nextSegment = segment + 1
                 local fineX = horizontal and (leafX + (deltaX > 0 and size or -1)) or segment
                 local fineZ = horizontal and segment or (leafZ + (deltaZ > 0 and size or -1))
-                local neighborTile, fineNeighborID
-                if fineX >= 0 and fineX < TILE_CELLS_PER_AXIS and fineZ >= 0 and fineZ < TILE_CELLS_PER_AXIS then
-                    fineNeighborID = neighborType * TILE_TRIANGLES_PER_TYPE + fineZ * TILE_CELLS_PER_AXIS + fineX
-                    neighborTile = tile
-                else
-                    local currentX = horizontal and (deltaX > 0 and leafX + size - 1 or leafX) or segment
-                    local currentZ = horizontal and segment or (deltaZ > 0 and leafZ + size - 1 or leafZ)
-                    neighborTile, fineNeighborID = GetCrossTileNeighbor(mapTiles, tile, triangleType, currentX, currentZ)
+                local neighborTile, neighborTileIndex = tile, tileIndex
+                if fineX < 0 or fineX >= TILE_CELLS_PER_AXIS or fineZ < 0 or fineZ >= TILE_CELLS_PER_AXIS then
+                    -- Increasing grid X is decreasing tileY; increasing grid Z is decreasing tileX.
+                    local tileY, tileX = tile.tileY, tile.tileX
+                    if triangleType == 0 then
+                        tileY, fineX = tileY - 1, 0
+                    elseif triangleType == 2 then
+                        tileY, fineX = tileY + 1, TILE_LAST_CELL
+                    elseif triangleType == 1 then
+                        tileX, fineZ = tileX - 1, 0
+                    else
+                        tileX, fineZ = tileX + 1, TILE_LAST_CELL
+                    end
+                    neighborTileIndex = tileY * 64 + tileX
+                    neighborTile = tileY >= 0 and tileY < 64 and tileX >= 0 and tileX < 64 and tiles[neighborTileIndex] or nil
                 end
 
-                if neighborTile and fineNeighborID then
-                    local fineNeighborType = floor(fineNeighborID / TILE_TRIANGLES_PER_TYPE)
-                    local fineLocalID = fineNeighborID - fineNeighborType * TILE_TRIANGLES_PER_TYPE
-                    local fineCellZ = floor(fineLocalID / TILE_CELLS_PER_AXIS)
-                    local fineCellX = fineLocalID - fineCellZ * TILE_CELLS_PER_AXIS
-                    local neighborLevel, neighborX, neighborZ, neighborSize = GetAdaptiveCell(neighborTile, fineCellX, fineCellZ)
-                    local neighborID = fineNeighborType * TILE_TRIANGLES_PER_TYPE + neighborZ * TILE_CELLS_PER_AXIS + neighborX
+                if neighborTile then
+                    local neighborLevel, neighborX, neighborZ, neighborSize = GetAdaptiveCell(neighborTile, fineX, fineZ)
+                    local neighborID = neighborType * TILE_TRIANGLES_PER_TYPE + neighborZ * TILE_CELLS_PER_AXIS + neighborX
+                    local neighborKey = neighborTileIndex * TILE_TRIANGLE_SLOTS + neighborID
                     nextSegment = min(last, (horizontal and neighborZ or neighborX) + neighborSize)
-                    if neighborID ~= previousNeighborID and
-                        ((fineCellX == neighborX and fineCellZ == neighborZ and FindPathLeafIsPresent(neighborTile, neighborID, neighborLevel))
-                        or ((fineCellX ~= neighborX or fineCellZ ~= neighborZ) and FindPathTriangleIsPresent(neighborTile, neighborID))) then
-                        local overlapStart = max(first, horizontal and neighborZ or neighborX)
-                        local overlapEnd = min(last, (horizontal and neighborZ or neighborX) + neighborSize)
-                        local edgeX, edgeY
-                        local halfExtent = (overlapEnd - overlapStart) * tile.gridStep
-                        if horizontal then
-                            local edgeCellX = deltaX > 0 and leafX + size or leafX
-                            edgeX = tile.originZ + (overlapStart + overlapEnd) * tile.gridStep
-                            edgeY = tile.originX + edgeCellX * 2 * tile.gridStep
-                        else
-                            local edgeCellZ = deltaZ > 0 and leafZ + size or leafZ
-                            edgeX = tile.originZ + edgeCellZ * 2 * tile.gridStep
-                            edgeY = tile.originX + (overlapStart + overlapEnd) * tile.gridStep
-                        end
-                        callback(neighborTile, neighborID, edgeX, edgeY, horizontal and halfExtent or 0, horizontal and 0 or halfExtent)
+                    -- A fine cell inside a merged leaf resolves to the leaf, whose own level-map entry decides its presence.
+                    local present
+                    if fineX == neighborX and fineZ == neighborZ then
+                        present = FindPathLeafIsPresent(neighborTile, neighborID, neighborLevel)
+                    else
+                        present = FindPathTriangleIsPresent(neighborTile, neighborID)
+                    end
+                    if neighborID ~= previousNeighborID and present and GetSearchLeaf(context, neighborKey) then
+                        AddSearchPortal(context, leaf, leafKey, side, size, neighborKey, neighborSide, neighborSize,
+                            tile, leafX, leafZ, neighborTile, neighborX, neighborZ, entry, neighborEntry)
                     end
                     previousNeighborID = neighborID
                 end
@@ -1569,196 +1643,368 @@ local function VisitAdaptiveNeighbors(mapTiles, tile, triangleID, callback)
     end
 end
 
---- Destination information for the topology-based search lower bound.
---- @class LibNavMesh.FindPathHeuristicGoal
---- @field tileY integer Destination tile Y index.
---- @field tileX integer Destination tile X index.
---- @field cellX integer Destination cell X index.
---- @field cellZ integer Destination cell Z index.
---- @field triangleType integer Destination triangle type.
---- @field centroidOffset number Distance from the destination to its triangle centroid.
-
---- Lower-bound the remaining planar route length using fixed triangle and cell transitions.
---- @param tile LibNavMesh.CompiledHeightfieldTile Current tile.
---- @param triangleID integer Current triangle ID.
---- @param goal LibNavMesh.FindPathHeuristicGoal Destination triangle information.
---- @return number distance Lower bound, possibly negative near the destination.
-local function GetFindPathTopologyHeuristic(tile, triangleID, goal)
-    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-    local tileDeltaX, tileDeltaZ = tile.tileY - goal.tileY, tile.tileX - goal.tileX
-    local deltaX = tileDeltaX * TILE_CELLS_PER_AXIS + goal.cellX - cellX
-    local deltaZ = tileDeltaZ * TILE_CELLS_PER_AXIS + goal.cellZ - cellZ
-
-    -- Across tile borders, only the current centroid-to-edge segment is guaranteed to have the usual length.
-    local outerX = FIND_PATH_HEURISTIC_STEP * (2 * deltaX - tileDeltaX) / 3
-    local outerZ = FIND_PATH_HEURISTIC_STEP * (2 * deltaZ - tileDeltaZ) / 3
-    local inner = FIND_PATH_HEURISTIC_INNER
-    local typeIndex, goalTypeIndex = triangleType + 1, goal.triangleType + 1
-    -- Each axis or diagonal potential changes by no more than the cost of any centroid-to-centroid transition.
-    local axisX = abs(outerX + inner * (2 * deltaX + FIND_PATH_HEURISTIC_X[goalTypeIndex] - FIND_PATH_HEURISTIC_X[typeIndex]))
-    local axisZ = abs(outerZ + inner * (2 * deltaZ + FIND_PATH_HEURISTIC_Z[goalTypeIndex] - FIND_PATH_HEURISTIC_Z[typeIndex]))
-    local diagonal = abs(outerX + outerZ + inner * (deltaX + deltaZ + FIND_PATH_HEURISTIC_DIAGONAL[goalTypeIndex] - FIND_PATH_HEURISTIC_DIAGONAL[typeIndex]))
-    local otherDiagonal = abs(outerX - outerZ
-        + inner * (deltaX - deltaZ + FIND_PATH_HEURISTIC_OTHER_DIAGONAL[goalTypeIndex] - FIND_PATH_HEURISTIC_OTHER_DIAGONAL[typeIndex]))
-
-    -- The bounds target the goal centroid; the actual endpoint can be closer.
-    return max(axisX, axisZ, diagonal, otherDiagonal) - goal.centroidOffset
+--- Make sure a portal known only by its key is registered with the query.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param portalKey integer Portal key: owner leaf key * 4 + owner side.
+--- @return boolean known Whether the portal exists in the loaded terrain.
+local function EnsureSearchPortal(context, portalKey)
+    if context.portalX[portalKey] then
+        return true
+    end
+    local side = portalKey % 4
+    local ownerKey = (portalKey - side) / 4
+    local triangleID = ownerKey % TILE_TRIANGLE_SLOTS
+    if not context.tiles[(ownerKey - triangleID) / TILE_TRIANGLE_SLOTS] then
+        return false
+    end
+    local owner = GetSearchLeaf(context, ownerKey)
+    if owner and not owner.portalKeys then
+        CollectSearchPortals(context, ownerKey, owner)
+    end
+    return context.portalX[portalKey] ~= nil
 end
 
---- Check whether a different triangle can enter the destination using the forward walking rules.
---- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Registered tiles of the map.
---- @param destinationTile LibNavMesh.CompiledHeightfieldTile Destination tile.
---- @param destinationTriangleID integer Destination triangle ID.
---- @param originTile LibNavMesh.CompiledHeightfieldTile Origin tile.
---- @param originTriangleID integer Origin triangle ID.
---- @param origin LibNavMesh.WorldPosition Route origin.
---- @param destination LibNavMesh.WorldPosition Route destination.
---- @return boolean possible True if an incoming transition is permitted or cannot be evaluated.
-local function HasFindPathIncoming(mapTiles, destinationTile, destinationTriangleID, originTile, originTriangleID, origin, destination)
-    if adaptiveMaps[destinationTile.mapID] then
-        local possible = false
-        VisitAdaptiveNeighbors(mapTiles, destinationTile, destinationTriangleID, function(neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY)
-            if possible then
-                return
-            end
-            local neighborWorldX, neighborWorldY
-            if neighborTile == originTile and neighborTriangleID == originTriangleID then
-                neighborWorldX, neighborWorldY = origin.worldX, origin.worldY
-            else
-                neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
-            end
-            local neighborAllowed = IsFindPathDirectionAllowed(neighborTile, neighborTriangleID, edgeWorldX - neighborWorldX, edgeWorldY - neighborWorldY)
-            local destinationAllowed = IsFindPathDirectionAllowed(destinationTile, destinationTriangleID, destination.worldX - edgeWorldX, destination.worldY - edgeWorldY)
-            if neighborAllowed == nil or destinationAllowed == nil or (neighborAllowed and destinationAllowed) then
-                possible = true
-            end
-        end)
-        return possible
+--- Return the midpoint and both clusters of a portal from its key alone, without enumerating leaves.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param portalKey integer Portal key: owner leaf key * 4 + owner side.
+--- @return number? worldX Midpoint on the vertical-on-map axis, or nil if the owner's tile is not loaded.
+--- @return number? worldY Midpoint on the horizontal-on-map axis.
+--- @return integer? clusterA Cluster of the owner leaf.
+--- @return integer? clusterB Cluster of the leaf across the owner's side, or nil if its tile is not loaded.
+local function GetEntranceInfo(context, portalKey)
+    local entrance = context.entrances[portalKey]
+    if entrance then
+        return entrance[1], entrance[2], entrance[3], entrance[4]
     end
 
-    local triangleType = floor(destinationTriangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = destinationTriangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-    for index = 1, 4 do
-        local neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY
-        if index <= 3 then
-            neighborTile = destinationTile
-            neighborTriangleID, edgeWorldX, edgeWorldY = GetFindPathNeighbor(destinationTile, cellX, cellZ, FIND_PATH_NEIGHBORS[triangleType + 1][index])
+    local tiles = context.tiles
+    local side = portalKey % 4
+    local ownerKey = (portalKey - side) / 4
+    local triangleID = ownerKey % TILE_TRIANGLE_SLOTS
+    local tileIndex = (ownerKey - triangleID) / TILE_TRIANGLE_SLOTS
+    local tile = tiles[tileIndex]
+    if not tile then
+        return nil
+    end
+    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
+    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+    local leafZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+    local leafX = localTriangleID - leafZ * TILE_CELLS_PER_AXIS
+    local _, _, _, size = GetAdaptiveCell(tile, leafX, leafZ)
+    local entry = FIND_PATH_NEIGHBORS[triangleType + 1][side]
+    local worldX = tile.originZ + (leafZ * 4 + entry[5] * size) * tile.gridStep / 2
+    local worldY = tile.originX + (leafX * 4 + entry[4] * size) * tile.gridStep / 2
+    local clusterA = tileIndex * CLUSTERS_PER_TILE + floor(leafZ / CLUSTER_CELLS) * CLUSTERS_PER_AXIS + floor(leafX / CLUSTER_CELLS)
+
+    -- The owner's side is wholly covered by one neighbor leaf, so any fine cell across it identifies that leaf.
+    local clusterB = clusterA
+    local deltaX, deltaZ = entry[2], entry[3]
+    if deltaX ~= 0 or deltaZ ~= 0 then
+        local fineX = deltaX > 0 and leafX + size or deltaX < 0 and leafX - 1 or leafX
+        local fineZ = deltaZ > 0 and leafZ + size or deltaZ < 0 and leafZ - 1 or leafZ
+        local neighborTileIndex = tileIndex
+        if fineX < 0 or fineX >= TILE_CELLS_PER_AXIS or fineZ < 0 or fineZ >= TILE_CELLS_PER_AXIS then
+            local tileY, tileX = tile.tileY, tile.tileX
+            if fineX >= TILE_CELLS_PER_AXIS then
+                tileY, fineX = tileY - 1, 0
+            elseif fineX < 0 then
+                tileY, fineX = tileY + 1, TILE_LAST_CELL
+            elseif fineZ >= TILE_CELLS_PER_AXIS then
+                tileX, fineZ = tileX - 1, 0
+            else
+                tileX, fineZ = tileX + 1, TILE_LAST_CELL
+            end
+            neighborTileIndex = tileY * 64 + tileX
+            if tileY < 0 or tileY >= 64 or tileX < 0 or tileX >= 64 then
+                neighborTileIndex = nil
+            end
+        end
+        local neighborTile = neighborTileIndex and tiles[neighborTileIndex]
+        if neighborTile then
+            local _, neighborX, neighborZ = GetAdaptiveCell(neighborTile, fineX, fineZ)
+            clusterB = neighborTileIndex * CLUSTERS_PER_TILE + floor(neighborZ / CLUSTER_CELLS) * CLUSTERS_PER_AXIS
+                + floor(neighborX / CLUSTER_CELLS)
         else
-            neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY = GetCrossTileNeighbor(mapTiles, destinationTile, triangleType, cellX, cellZ)
-            if neighborTile and neighborTriangleID then
-                -- The forward search uses the midpoint in the neighboring tile, which can differ at an imperfect seam.
-                local neighborType = floor(neighborTriangleID / TILE_TRIANGLES_PER_TYPE)
-                local neighborLocalID = neighborTriangleID - neighborType * TILE_TRIANGLES_PER_TYPE
-                local neighborCellZ = floor(neighborLocalID / TILE_CELLS_PER_AXIS)
-                local neighborCellX = neighborLocalID - neighborCellZ * TILE_CELLS_PER_AXIS
-                local backTile, backTriangleID
-                backTile, backTriangleID, edgeWorldX, edgeWorldY = GetCrossTileNeighbor(mapTiles, neighborTile, neighborType, neighborCellX, neighborCellZ)
-                if backTile ~= destinationTile or backTriangleID ~= destinationTriangleID then
-                    return true
+            clusterB = nil
+        end
+    end
+    context.entrances[portalKey] = { worldX, worldY, clusterA, clusterB }
+    return worldX, worldY, clusterA, clusterB
+end
+
+--- Search the portal graph, optionally restricted to one cluster.
+--- A forward search follows walking direction from the source; a reverse search finds what can walk to the source.
+--- Moving inside a leaf between two portals, or between a portal and an endpoint, is one straight segment checked against
+--- the leaf's uphill rule. Two portals on the same leaf side are never joined, since that segment would run along the boundary.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param cluster integer? Cluster the search may not leave, or nil for the whole map.
+--- @param reverse boolean Whether to search incoming moves.
+--- @param source integer Source node: a portal key or an endpoint pseudo-node key.
+--- @param target integer? Node at which to stop, or nil to search the whole cluster.
+--- @return table<integer, number> distance Cost of every reached node.
+--- @return table<integer, integer> parent Previous node of every reached node.
+local function SearchPortalGraph(context, cluster, reverse, source, target)
+    local portalX, portalY = context.portalX, context.portalY
+    local portalLeafA, portalSideA = context.portalLeafA, context.portalSideA
+    local portalLeafB, portalSideB = context.portalLeafB, context.portalSideB
+    local endpoints = context.endpoints
+    local targetEndpoint = target and endpoints[target]
+    local targetX, targetY
+    if target then
+        targetX = targetEndpoint and targetEndpoint.worldX or portalX[target]
+        targetY = targetEndpoint and targetEndpoint.worldY or portalY[target]
+    end
+
+    local distance, parent, closed = { [source] = 0 }, {}, {}
+    local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
+    PushFindPathHeap(heap, source, 0)
+
+    -- Reused per expanded node: the current node, its position and cost.
+    local current, currentX, currentY, currentCost
+    local function Relax(node, nodeX, nodeY, stepCost)
+        local cost = currentCost + stepCost
+        local known = distance[node]
+        if not known or cost < known then
+            distance[node], parent[node] = cost, current
+            local score = cost
+            if targetX then
+                local deltaX, deltaY = targetX - nodeX, targetY - nodeY
+                score = cost + sqrt(deltaX * deltaX + deltaY * deltaY)
+            end
+            PushFindPathHeap(heap, node, score)
+        end
+    end
+
+    -- Expand the node through one of its leaves; enteredSide is the leaf side holding the node, or 0 for an endpoint.
+    local function ExpandThroughLeaf(leafKey, enteredSide)
+        local leaf = GetSearchLeaf(context, leafKey)
+        if not leaf or (cluster and leaf.cluster ~= cluster) then
+            return
+        end
+        if not leaf.portalKeys then
+            CollectSearchPortals(context, leafKey, leaf)
+        end
+
+        local steep, gradientX, gradientZ = leaf.steep, leaf.gradientX, leaf.gradientZ
+        local keys, sides = leaf.portalKeys, leaf.portalSides
+        for index = 1, #keys do
+            local node = keys[index]
+            if sides[index] ~= enteredSide and not closed[node] then
+                local nodeX, nodeY = portalX[node], portalY[node]
+                local deltaX, deltaY = nodeX - currentX, nodeY - currentY
+                local uphill = gradientX * deltaY + gradientZ * deltaX
+                if not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0) then
+                    Relax(node, nodeX, nodeY, sqrt(deltaX * deltaX + deltaY * deltaY))
                 end
             end
         end
-
-        if neighborTile and neighborTriangleID then
-            local neighborWorldX, neighborWorldY
-            if neighborTile == originTile and neighborTriangleID == originTriangleID then
-                neighborWorldX, neighborWorldY = origin.worldX, origin.worldY
-            else
-                neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
-            end
-            local neighborAllowed = IsFindPathDirectionAllowed(neighborTile, neighborTriangleID, edgeWorldX - neighborWorldX, edgeWorldY - neighborWorldY)
-            local destinationAllowed = IsFindPathDirectionAllowed(destinationTile, destinationTriangleID, destination.worldX - edgeWorldX, destination.worldY - edgeWorldY)
-            if neighborAllowed == nil or destinationAllowed == nil or (neighborAllowed and destinationAllowed) then
-                return true
+        if targetEndpoint and targetEndpoint.leafKey == leafKey and not closed[target] then
+            local deltaX, deltaY = targetX - currentX, targetY - currentY
+            local uphill = gradientX * deltaY + gradientZ * deltaX
+            if not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0) then
+                Relax(target, targetX, targetY, sqrt(deltaX * deltaX + deltaY * deltaY))
             end
         end
     end
-    return false
-end
 
---- Axis-aligned shared edge on which a route waypoint may slide.
---- @class LibNavMesh.PathPortal
---- @field centerX number Edge center on the vertical-on-map axis.
---- @field centerY number Edge center on the horizontal-on-map axis.
---- @field halfX number Half extent along worldX.
---- @field halfY number Half extent along worldY.
-
---- Slide portal waypoints along their edges toward the straight line between their neighbors.
---- @param path LibNavMesh.Waypoints Route waypoints, modified in place.
---- @param portals table<integer, LibNavMesh.PathPortal> Movable waypoints by path index.
-local function StraightenPortals(path, portals)
-    local indices = {}
-    for index in pairs(portals) do
-        indices[#indices + 1] = index
-    end
-    sort(indices)
-
-    for pass = 1, PATH_RELAX_MAX_PASSES do
-        local moved = 0
-        for step = 1, #indices do
-            -- Alternate sweep direction so corrections propagate both ways.
-            local index = indices[pass % 2 == 1 and step or #indices - step + 1]
-            local portal, point = portals[index], path[index]
-            local before, after = path[index - 1], path[index + 1]
-            local worldX, worldY
-            if portal.halfX > 0 then
-                local reach = portal.halfX - min(PATH_PORTAL_INSET, portal.halfX / 2)
-                local span = after.worldY - before.worldY
-                local fraction = abs(span) > 0.000001 and max(0, min(1, (portal.centerY - before.worldY) / span)) or 0.5
-                worldX = max(portal.centerX - reach, min(portal.centerX + reach, before.worldX + fraction * (after.worldX - before.worldX)))
-                worldY = portal.centerY
-            else
-                local reach = portal.halfY - min(PATH_PORTAL_INSET, portal.halfY / 2)
-                local span = after.worldX - before.worldX
-                local fraction = abs(span) > 0.000001 and max(0, min(1, (portal.centerX - before.worldX) / span)) or 0.5
-                worldX = portal.centerX
-                worldY = max(portal.centerY - reach, min(portal.centerY + reach, before.worldY + fraction * (after.worldY - before.worldY)))
-            end
-            moved = max(moved, abs(worldX - point.worldX), abs(worldY - point.worldY))
-            point.worldX, point.worldY = worldX, worldY
-        end
-        if moved < PATH_RELAX_TOLERANCE then
+    while true do
+        current = PopFindPathHeap(heap)
+        if current == nil or current == target then
             break
         end
+        if not closed[current] then
+            closed[current] = true
+            currentCost = distance[current]
+            context.expanded = context.expanded + 1
+            local endpoint = endpoints[current]
+            if endpoint then
+                currentX, currentY = endpoint.worldX, endpoint.worldY
+            else
+                currentX, currentY = portalX[current], portalY[current]
+            end
+
+            if context.sliced and context.expanded % FIND_PATH_YIELD_INTERVAL == 0 then
+                if context.reportProgress then
+                    local destination = context.destination
+                    local deltaX, deltaY = destination.worldX - currentX, destination.worldY - currentY
+                    coyield(context.expanded, sqrt(deltaX * deltaX + deltaY * deltaY))
+                else
+                    coyield()
+                end
+            end
+
+            if endpoint then
+                ExpandThroughLeaf(endpoint.leafKey, 0)
+            else
+                ExpandThroughLeaf(portalLeafA[current], portalSideA[current])
+                ExpandThroughLeaf(portalLeafB[current], portalSideB[current])
+            end
+        end
     end
+    return distance, parent
 end
 
---- Choose the point on an axis-aligned edge that minimizes the route length from a start point to the goal.
---- @param startX number Start on the vertical-on-map axis.
---- @param startY number Start on the horizontal-on-map axis.
---- @param goalX number Goal on the vertical-on-map axis.
---- @param goalY number Goal on the horizontal-on-map axis.
---- @param centerX number Edge center on the vertical-on-map axis.
---- @param centerY number Edge center on the horizontal-on-map axis.
---- @param halfX number Half extent along worldX.
---- @param halfY number Half extent along worldY.
---- @return number worldX Crossing point on the vertical-on-map axis.
---- @return number worldY Crossing point on the horizontal-on-map axis.
-local function GetPortalCrossing(startX, startY, goalX, goalY, centerX, centerY, halfX, halfY)
-    -- Reflect the goal across the edge line when both points are on the same side, then intersect the straight line.
-    if halfX > 0 then
-        local reach = halfX - min(PATH_PORTAL_INSET, halfX / 2)
-        local startSide, goalSide = startY - centerY, goalY - centerY
-        if startSide * goalSide > 0 then
-            goalSide = -goalSide
+--- Decoded entrances of one cluster of a compiled tile.
+--- @class LibNavMesh.ClusterBlock
+--- @field keys integer[] Entrance portal keys.
+--- @field indexOf table<integer, integer> Entrance index by portal key.
+--- @field rows integer[] Zero-based byte offset of each entrance's edge list.
+
+local clusterBlockCache = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, LibNavMesh.ClusterBlock>>
+
+--- Return the decoded entrance list of a cluster, or nil if its tile has no cluster graph.
+--- @param tiles table<integer, LibNavMesh.CompiledHeightfieldTile> Map tiles by tile index.
+--- @param cluster integer Global cluster index.
+--- @return LibNavMesh.ClusterBlock? block Decoded entrances.
+--- @return string? data Packed cluster graph of the tile.
+local function GetClusterBlock(tiles, cluster)
+    local localCluster = cluster % CLUSTERS_PER_TILE
+    local tile = tiles[(cluster - localCluster) / CLUSTERS_PER_TILE]
+    local data = tile and tile.clusterGraph
+    if not data then
+        return nil
+    end
+    local tileBlocks = clusterBlockCache[tile]
+    if not tileBlocks then
+        tileBlocks = {}
+        clusterBlockCache[tile] = tileBlocks
+    end
+    local block = tileBlocks[localCluster]
+    if not block then
+        local offset = ReadUInt32(data, localCluster * 4)
+        local count = ReadUInt16(data, offset)
+        offset = offset + 2
+        block = { keys = {}, indexOf = {}, rows = {} }
+        for index = 1, count do
+            local key = ReadUInt32(data, offset)
+            block.keys[index], block.indexOf[key] = key, index
+            offset = offset + 4
         end
-        local span = goalSide - startSide
-        local fraction = abs(span) > 0.000001 and max(0, min(1, -startSide / span)) or 0.5
-        return max(centerX - reach, min(centerX + reach, startX + fraction * (goalX - startX))), centerY
+        for index = 1, count do
+            block.rows[index] = offset
+            offset = offset + 2 + ReadUInt16(data, offset) * 4
+        end
+        tileBlocks[localCluster] = block
     end
-    local reach = halfY - min(PATH_PORTAL_INSET, halfY / 2)
-    local startSide, goalSide = startX - centerX, goalX - centerX
-    if startSide * goalSide > 0 then
-        goalSide = -goalSide
+    return block, data
+end
+
+--- Find the sequence of cluster entrances from the origin to the destination over the precomputed cluster graph.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param originCluster integer Cluster containing the origin.
+--- @param destinationCluster integer Cluster containing the destination.
+--- @param fromOrigin table<integer, number> Costs from the origin to nodes of its cluster.
+--- @param toDestination table<integer, number> Costs from nodes of the destination's cluster to the destination.
+--- @return integer[]? hops Nodes from the origin to the destination, or nil if the cluster graph has no route.
+--- @return integer[]? hopClusters Cluster in which each hop is walked, indexed by the hop's end.
+local function SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination)
+    local tiles, destination = context.tiles, context.destination
+    local distance, parent, parentCluster, closed = { [FIND_PATH_ORIGIN] = 0 }, {}, {}, {}
+    local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
+    PushFindPathHeap(heap, FIND_PATH_ORIGIN, 0)
+
+    local current
+    local function Relax(node, cost, cluster)
+        local known = distance[node]
+        if closed[node] or (known and cost >= known) then
+            return
+        end
+        local nodeX, nodeY
+        if node == FIND_PATH_DESTINATION then
+            nodeX, nodeY = destination.worldX, destination.worldY
+        else
+            nodeX, nodeY = GetEntranceInfo(context, node)
+            if not nodeX then
+                return
+            end
+        end
+        distance[node], parent[node], parentCluster[node] = cost, current, cluster
+        local deltaX, deltaY = destination.worldX - nodeX, destination.worldY - nodeY
+        PushFindPathHeap(heap, node, cost + sqrt(deltaX * deltaX + deltaY * deltaY))
     end
-    local span = goalSide - startSide
-    local fraction = abs(span) > 0.000001 and max(0, min(1, -startSide / span)) or 0.5
-    return centerX, max(centerY - reach, min(centerY + reach, startY + fraction * (goalY - startY)))
+
+    while true do
+        current = PopFindPathHeap(heap)
+        if current == nil or current == FIND_PATH_DESTINATION then
+            break
+        end
+        if not closed[current] then
+            closed[current] = true
+            context.expanded = context.expanded + 1
+            if context.sliced and context.expanded % FIND_PATH_YIELD_INTERVAL == 0 then
+                if context.reportProgress then
+                    local endpoint = context.endpoints[current]
+                    local currentX, currentY
+                    if endpoint then
+                        currentX, currentY = endpoint.worldX, endpoint.worldY
+                    else
+                        currentX, currentY = GetEntranceInfo(context, current)
+                    end
+                    local deltaX, deltaY = destination.worldX - currentX, destination.worldY - currentY
+                    coyield(context.expanded, sqrt(deltaX * deltaX + deltaY * deltaY))
+                else
+                    coyield()
+                end
+            end
+
+            local currentCost = distance[current]
+            if current == FIND_PATH_ORIGIN then
+                local block = GetClusterBlock(tiles, originCluster)
+                for index = 1, block and #block.keys or 0 do
+                    local cost = fromOrigin[block.keys[index]]
+                    if cost then
+                        Relax(block.keys[index], cost, originCluster)
+                    end
+                end
+                if originCluster == destinationCluster then
+                    -- A route that stays in the cluster passes some portal reached from both endpoints.
+                    for node, cost in pairs(fromOrigin) do
+                        local remaining = toDestination[node]
+                        if remaining then
+                            Relax(FIND_PATH_DESTINATION, cost + remaining, originCluster)
+                        end
+                    end
+                end
+            else
+                local _, _, clusterA, clusterB = GetEntranceInfo(context, current)
+                for which = 1, 2 do
+                    local cluster = which == 1 and clusterA or clusterB
+                    local block, data = nil, nil
+                    if cluster and (which == 1 or cluster ~= clusterA) then
+                        block, data = GetClusterBlock(tiles, cluster)
+                    end
+                    local index = block and block.indexOf[current]
+                    if index then
+                        local offset = block.rows[index]
+                        local keys = block.keys
+                        for edgeOffset = offset + 2, offset + ReadUInt16(data, offset) * 4 - 2, 4 do
+                            local targetLow, targetHigh, costLow, costHigh = byte(data, edgeOffset + 1, edgeOffset + 4)
+                            Relax(keys[targetLow + targetHigh * 256 + 1], currentCost + (costLow + costHigh * 256) * CLUSTER_COST_SCALE, cluster)
+                        end
+                    end
+                    if cluster == destinationCluster and toDestination[current] then
+                        Relax(FIND_PATH_DESTINATION, currentCost + toDestination[current], cluster)
+                    end
+                end
+            end
+        end
+    end
+
+    if current ~= FIND_PATH_DESTINATION then
+        return nil
+    end
+    local hops = {}
+    local node = FIND_PATH_DESTINATION
+    while node do
+        hops[#hops + 1] = node
+        node = parent[node]
+    end
+    -- Reverse into origin-to-destination order.
+    local count = #hops
+    for index = 1, floor(count / 2) do
+        hops[index], hops[count - index + 1] = hops[count - index + 1], hops[index]
+    end
+    return hops, parentCluster
 end
 
 --- Test whether walking a straight segment stays on present terrain and never climbs a steep triangle.
@@ -1769,15 +2015,13 @@ end
 --- @param endX number Segment end on the vertical-on-map axis.
 --- @param endY number Segment end on the horizontal-on-map axis.
 --- @return boolean walkable Whether the whole segment is allowed.
---- @return number ascent Uphill gain along the segment, summed per triangle like the search cost.
-local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
+local function IsSegmentInteriorWalkable(mapTiles, startX, startY, endX, endY)
     local deltaX, deltaY = endX - startX, endY - startY
     local length = sqrt(deltaX * deltaX + deltaY * deltaY)
     if length < PATH_SMOOTH_PROBE_STEP then
-        return true, 0
+        return true
     end
 
-    local ascent = 0
     local probeStep = PATH_SMOOTH_PROBE_STEP / length
     local tile --- @type LibNavMesh.CompiledHeightfieldTile?
     local progress = 0
@@ -1791,7 +2035,7 @@ local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
         if not tile or gridX < 0 or gridX >= TILE_GRID_SIDE - 1 or gridZ < 0 or gridZ >= TILE_GRID_SIDE - 1 then
             tile = mapTiles[floor(32 - worldY / TILE_SIZE) .. "_" .. floor(32 - worldX / TILE_SIZE)]
             if not tile then
-                return (1 - progress) * length < 0.01, ascent
+                return (1 - progress) * length < 0.01
             end
             gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
             -- Seam points can fall a hair outside the tile that owns them, so clamp tiny overshoots.
@@ -1806,7 +2050,7 @@ local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
                 gridZ = TILE_GRID_SIDE - 1 - PATH_SMOOTH_TIE_TOLERANCE
             end
             if gridX < 0 or gridX >= TILE_GRID_SIDE - 1 or gridZ < 0 or gridZ >= TILE_GRID_SIDE - 1 then
-                return false, 0
+                return false
             end
         end
 
@@ -1854,7 +2098,6 @@ local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
             local middle = (bounds[index] + bounds[index + 1]) / 2 - probe
             local x, z = offsetX + middle * slopeX, offsetZ + middle * slopeZ
             local absX, absZ = abs(x), abs(z)
-            local counted = false
             for triangleType = 0, 3 do
                 local inside
                 if triangleType == 0 then
@@ -1868,73 +2111,81 @@ local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
                 end
                 if inside then
                     local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
-                    if not FindPathTriangleIsPresent(tile, triangleID) then
-                        return false, 0
-                    end
-                    local allowed = IsFindPathDirectionAllowed(tile, triangleID, deltaX, deltaY)
-                    if not allowed then
-                        return false, 0
-                    end
-                    if not counted then
-                        counted = true
-                        local gradientX, gradientZ = GetFindPathTriangleGradient(tile, triangleID)
-                        ascent = ascent + max(0, gradientX * deltaY + gradientZ * deltaX) * (bounds[index + 1] - bounds[index])
+                    if not FindPathTriangleIsPresent(tile, triangleID) or not IsFindPathDirectionAllowed(tile, triangleID, deltaX, deltaY) then
+                        return false
                     end
                 end
             end
         end
         progress = bounds[count + 1]
     end
-    return true, ascent
+    return true
+end
+
+--- Test whether a straight segment is walkable, treating a segment that lies on a leaf boundary as touching both sides.
+--- A segment along a cell line borders the leaves on both sides of it, so it is also checked slightly to each side.
+--- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
+--- @param startX number Segment start on the vertical-on-map axis.
+--- @param startY number Segment start on the horizontal-on-map axis.
+--- @param endX number Segment end on the vertical-on-map axis.
+--- @param endY number Segment end on the horizontal-on-map axis.
+--- @return boolean walkable Whether the whole segment is allowed.
+local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
+    if not IsSegmentInteriorWalkable(mapTiles, startX, startY, endX, endY) then
+        return false
+    end
+
+    local tile = mapTiles[floor(32 - startY / TILE_SIZE) .. "_" .. floor(32 - startX / TILE_SIZE)]
+    if not tile then
+        return true
+    end
+    local offset = PATH_BOUNDARY_OFFSET
+    if abs(endX - startX) <= PATH_BOUNDARY_TOLERANCE then
+        local half = (startX - tile.originZ) / tile.gridStep / 2
+        if abs(half - floor(half + 0.5)) * 2 * tile.gridStep <= PATH_BOUNDARY_TOLERANCE then
+            return IsSegmentInteriorWalkable(mapTiles, startX + offset, startY, endX + offset, endY)
+                and IsSegmentInteriorWalkable(mapTiles, startX - offset, startY, endX - offset, endY)
+        end
+    elseif abs(endY - startY) <= PATH_BOUNDARY_TOLERANCE then
+        local half = (startY - tile.originX) / tile.gridStep / 2
+        if abs(half - floor(half + 0.5)) * 2 * tile.gridStep <= PATH_BOUNDARY_TOLERANCE then
+            return IsSegmentInteriorWalkable(mapTiles, startX, startY + offset, endX, endY + offset)
+                and IsSegmentInteriorWalkable(mapTiles, startX, startY - offset, endX, endY - offset)
+        end
+    end
+    return true
 end
 
 --- Drop waypoints that a straight, walkable segment makes unnecessary.
 --- @param path LibNavMesh.Waypoints Route waypoints.
 --- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
---- @param leastAscent boolean Whether a shortcut must also not add to the route's length plus ascent.
---- @param sliced boolean Whether to yield periodically.
---- @param reportProgress boolean? Whether yields carry progress data.
+--- @param context LibNavMesh.SearchContext Query state, for yielding.
 --- @param exhaustive boolean? Whether to try every later waypoint, since reachability is not monotonic along a route.
 --- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
-local function SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress, exhaustive)
+local function SmoothPass(path, mapTiles, context, exhaustive)
     local count = #path
     local goal = path[count]
     local tests = 0
-    local function GetSegmentCost(from, to)
-        local a, b = path[from], path[to]
-        local walkable, ascent = IsSegmentWalkable(mapTiles, a.worldX, a.worldY, b.worldX, b.worldY)
-        return walkable, sqrt((b.worldX - a.worldX) ^ 2 + (b.worldY - a.worldY) ^ 2) + ascent
-    end
-
-    -- Original cost up to each waypoint, so ascent-weighted shortcuts can be compared with the route they replace.
-    local routeCost = { 0 }
-    if leastAscent then
-        for index = 2, count do
-            local _, cost = GetSegmentCost(index - 1, index)
-            routeCost[index] = routeCost[index - 1] + cost
-        end
-    end
-
     local function IsWalkable(from, to)
         tests = tests + 1
-        if sliced and tests % PATH_SMOOTH_YIELD_INTERVAL == 0 then
-            if reportProgress then
-                coyield(tests, sqrt((goal.worldX - path[from].worldX) ^ 2 + (goal.worldY - path[from].worldY) ^ 2))
+        if context.sliced and tests % PATH_SMOOTH_YIELD_INTERVAL == 0 then
+            if context.reportProgress then
+                coyield(context.expanded, sqrt((goal.worldX - path[from].worldX) ^ 2 + (goal.worldY - path[from].worldY) ^ 2))
             else
                 coyield()
             end
         end
-        local walkable, cost = GetSegmentCost(from, to)
-        return walkable and (not leastAscent or cost <= routeCost[to] - routeCost[from] + PATH_SMOOTH_COST_TOLERANCE)
+        local a, b = path[from], path[to]
+        return IsSegmentWalkable(mapTiles, a.worldX, a.worldY, b.worldX, b.worldY)
     end
 
     local smoothed = { path[1] }
     local index = 1
     while index < count do
         local reachable = index + 1
-        if leastAscent or exhaustive then
-            -- Reachability and ascent-weighted costs are not monotonic along the route, so look back from the farthest waypoint in a window.
-            for candidate = min(count, index + (exhaustive and count or PATH_SMOOTH_ASCENT_WINDOW)), index + 2, -1 do
+        if exhaustive then
+            -- Reachability is not monotonic along the route, so look back from the farthest waypoint.
+            for candidate = count, index + 2, -1 do
                 if IsWalkable(index, candidate) then
                     reachable = candidate
                     break
@@ -1973,14 +2224,12 @@ end
 --- The first pass is fast but can stop at a blocked probe; repeat passes try every later waypoint until the route stops shrinking.
 --- @param path LibNavMesh.Waypoints Route waypoints.
 --- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
---- @param leastAscent boolean Whether a shortcut must also not add to the route's length plus ascent.
---- @param sliced boolean Whether to yield periodically.
---- @param reportProgress boolean? Whether yields carry progress data.
+--- @param context LibNavMesh.SearchContext Query state, for yielding.
 --- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
-local function SmoothPath(path, mapTiles, leastAscent, sliced, reportProgress)
-    path = SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress)
+local function SmoothPath(path, mapTiles, context)
+    path = SmoothPass(path, mapTiles, context)
     for _ = 1, PATH_SMOOTH_MAX_REFINEMENTS do
-        local refined = SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress, true)
+        local refined = SmoothPass(path, mapTiles, context, true)
         if #refined >= #path then
             break
         end
@@ -1988,15 +2237,6 @@ local function SmoothPath(path, mapTiles, leastAscent, sliced, reportProgress)
     end
     return path
 end
-
---- @class LibNavMesh.FindPathPrevious
---- @field [1] integer Previous node.
---- @field [2] number Portal world X.
---- @field [3] number Portal world Y.
---- @field [4] number? Portal half extent along world X.
---- @field [5] number? Portal half extent along world Y.
---- @field [6] number Portal center world X.
---- @field [7] number Portal center world Y.
 
 --- Find a terrain route across the compiled tiles of one map.
 --- @param origin LibNavMesh.WorldPosition Route origin.
@@ -2012,11 +2252,10 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         return nil, "INVALID_ARGUMENT", "origin and destination must include integer mapID and finite worldX/worldY coordinates"
     end
 
-    if cost ~= nil and cost ~= LibNavMesh.PathCost.PLANAR_DISTANCE and cost ~= LibNavMesh.PathCost.LEAST_ASCENT then
+    if cost ~= nil and cost ~= LibNavMesh.PathCost.PLANAR_DISTANCE then
         return nil, "INVALID_ARGUMENT", "cost must be a LibNavMesh.PathCost value"
     end
 
-    local leastAscent = cost == LibNavMesh.PathCost.LEAST_ASCENT
     if origin.mapID ~= destination.mapID then
         return nil, "NO_COVERAGE", "cross-map pathfinding is not implemented"
     end
@@ -2042,283 +2281,124 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         return nil, "NO_PATH", "one or both endpoints are not on present terrain"
     end
 
-    -- Search nodes are global to the map: (tileY * 64 + tileX) * TILE_TRIANGLE_SLOTS + triangleID.
-    local tilesByIndex = {} --- @type table<integer, LibNavMesh.CompiledHeightfieldTile>
-    local function GetNodeKey(nodeTile, triangleID)
-        local tileIndex = nodeTile.tileY * 64 + nodeTile.tileX
-        tilesByIndex[tileIndex] = nodeTile
-        return tileIndex * TILE_TRIANGLE_SLOTS + triangleID
+    local tiles = compiledTilesByIndex[origin.mapID]
+    local originLeafKey = (tile.tileY * 64 + tile.tileX) * TILE_TRIANGLE_SLOTS + originTriangleID
+    local destinationLeafKey = (destinationTile.tileY * 64 + destinationTile.tileX) * TILE_TRIANGLE_SLOTS + destinationTriangleID
+    local context = {
+        tiles = tiles,
+        leaves = {},
+        portalX = {},
+        portalY = {},
+        portalLeafA = {},
+        portalSideA = {},
+        portalLeafB = {},
+        portalSideB = {},
+        entrances = {},
+        endpoints = {
+            [FIND_PATH_ORIGIN] = { worldX = origin.worldX, worldY = origin.worldY, leafKey = originLeafKey },
+            [FIND_PATH_DESTINATION] = { worldX = destination.worldX, worldY = destination.worldY, leafKey = destinationLeafKey },
+        },
+        destination = destination,
+        expanded = 0,
+        sliced = sliced,
+        reportProgress = reportProgress,
+    } --- @type LibNavMesh.SearchContext
+    local originLeaf = GetSearchLeaf(context, originLeafKey)
+    local destinationLeaf = GetSearchLeaf(context, destinationLeafKey)
+    if not originLeaf or not destinationLeaf then
+        return nil, "NO_PATH", "terrain triangle has a missing height sample"
     end
 
-    local function DecodeNode(node)
-        local triangleID = node % TILE_TRIANGLE_SLOTS
-        return tilesByIndex[(node - triangleID) / TILE_TRIANGLE_SLOTS], triangleID
-    end
-
-    local originNode = GetNodeKey(tile, originTriangleID)
-    local destinationNode = GetNodeKey(destinationTile, destinationTriangleID)
-
-    if originNode == destinationNode then
-        local allowed = IsFindPathDirectionAllowed(tile, originTriangleID, destination.worldX - origin.worldX, destination.worldY - origin.worldY)
-        if allowed == nil then
-            return nil, "NO_PATH", "terrain triangle has a missing height sample"
-        end
-
-        if not allowed then
-            return nil, "NO_PATH", "the route begins with a blocked uphill movement"
-        end
-        return CreatePathHandle({
-            { mapID = origin.mapID, worldX = origin.worldX, worldY = origin.worldY },
-            { mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY },
-        }), nil
-    end
-
-    if not HasFindPathIncoming(mapTiles, destinationTile, destinationTriangleID, tile, originTriangleID, origin, destination) then
-        return nil, "NO_PATH", "no permitted walking transition enters the destination triangle"
-    end
-
-    local goalType = floor(destinationTriangleID / TILE_TRIANGLES_PER_TYPE)
-    local goalLocalID = destinationTriangleID - goalType * TILE_TRIANGLES_PER_TYPE
-    local goalCellZ = floor(goalLocalID / TILE_CELLS_PER_AXIS)
-    local goalWorldX, goalWorldY = GetFindPathTriangleCentroid(destinationTile, destinationTriangleID)
-    local goalOffsetX, goalOffsetY = goalWorldX - destination.worldX, goalWorldY - destination.worldY
-    local heuristicGoal = {
-        tileY = destinationTile.tileY,
-        tileX = destinationTile.tileX,
-        cellX = goalLocalID - goalCellZ * TILE_CELLS_PER_AXIS,
-        cellZ = goalCellZ,
-        triangleType = goalType,
-        centroidOffset = sqrt(goalOffsetX * goalOffsetX + goalOffsetY * goalOffsetY),
-    } --- @type LibNavMesh.FindPathHeuristicGoal
-
-    local gScore = {}
-    local cameFrom = {} --- @type table<integer, LibNavMesh.FindPathPrevious>
-    local closed = {}
-    local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
-    gScore[originNode] = 0
-    local initialScore = sqrt((destination.worldX - origin.worldX) ^ 2 + (destination.worldY - origin.worldY) ^ 2)
-    PushFindPathHeap(heap, originNode, initialScore)
-
-    local goalNode
-    local expanded = 0
-    -- Reuse one visitor per query; these values are reset for each expanded triangle.
-    local current, currentTile, currentTriangleID, currentTileNodeBase
-    local currentWorldX, currentWorldY, currentGradientX, currentGradientZ, currentSteep, adaptive, neighborError
-    local function VisitNeighbor(neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY, halfWorldX, halfWorldY)
-        if neighborError then
-            return
-        end
-        local neighborID = neighborTile == currentTile and currentTileNodeBase + neighborTriangleID or GetNodeKey(neighborTile, neighborTriangleID)
-        if closed[neighborID] then
-            return
-        end
-
-        local neighborGradientX, neighborGradientZ = GetFindPathTriangleGradient(neighborTile, neighborTriangleID)
-        if neighborGradientX == nil or neighborGradientZ == nil then
-            neighborError = "terrain triangle has a missing height sample"
-            return
-        end
-        local neighborSteep = neighborGradientX * neighborGradientX + neighborGradientZ * neighborGradientZ > MAX_UPHILL_GRADIENT_SQUARED
-
-        if currentGradientX == nil then
-            currentGradientX, currentGradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
-            if currentGradientX == nil or currentGradientZ == nil then
-                neighborError = "terrain triangle has a missing height sample"
-                return
+    -- Cheaply reject a destination that no neighboring leaf may walk into, such as a steep peak.
+    if originLeafKey ~= destinationLeafKey then
+        CollectSearchPortals(context, destinationLeafKey, destinationLeaf)
+        local enterable = false
+        local keys = destinationLeaf.portalKeys
+        for index = 1, #keys do
+            local portalKey = keys[index]
+            local deltaX = destination.worldX - context.portalX[portalKey]
+            local deltaY = destination.worldY - context.portalY[portalKey]
+            local uphill = destinationLeaf.gradientX * deltaY + destinationLeaf.gradientZ * deltaX
+            if not destinationLeaf.steep or uphill <= 0 then
+                enterable = true
+                break
             end
-            currentSteep = currentGradientX * currentGradientX + currentGradientZ * currentGradientZ > MAX_UPHILL_GRADIENT_SQUARED
         end
-
-        -- Only portals between two unrestricted triangles may move; steep ones stay at the edge midpoint so the goal does not pull them off course.
-        local centerWorldX, centerWorldY = edgeWorldX, edgeWorldY
-        if adaptive and not currentSteep and not neighborSteep and (halfWorldX > 0 or halfWorldY > 0) then
-            edgeWorldX, edgeWorldY = GetPortalCrossing(currentWorldX, currentWorldY, destination.worldX, destination.worldY,
-                edgeWorldX, edgeWorldY, halfWorldX, halfWorldY)
+        if not enterable then
+            return nil, "NO_PATH", "no permitted walking transition enters the destination triangle"
         end
+    end
 
-        local neighborWorldX, neighborWorldY
-        if neighborID == destinationNode then
-            neighborWorldX, neighborWorldY = destination.worldX, destination.worldY
-        elseif adaptive and not neighborSteep then
-            neighborWorldX, neighborWorldY = edgeWorldX, edgeWorldY
-        else
-            neighborWorldX, neighborWorldY = GetFindPathTriangleCentroid(neighborTile, neighborTriangleID)
-        end
-
-        local firstX, firstY = edgeWorldX - currentWorldX, edgeWorldY - currentWorldY
-        local secondX, secondY = neighborWorldX - edgeWorldX, neighborWorldY - edgeWorldY
-
-        local currentUphill = currentGradientX * firstY + currentGradientZ * firstX
-        local neighborUphill = neighborGradientX * secondY + neighborGradientZ * secondX
-        if not (currentSteep and currentUphill > 0) and not (neighborSteep and neighborUphill > 0) then
-            local stepCost = sqrt(firstX ^ 2 + firstY ^ 2) + sqrt(secondX ^ 2 + secondY ^ 2)
-            if leastAscent then
-                -- Add uphill gain on each triangle, mapping world X/Y to exported Z/X.
-                stepCost = stepCost + max(0, currentUphill) + max(0, neighborUphill)
-            end
-
-            local tentative = gScore[current] + stepCost
-            if not gScore[neighborID] or tentative < gScore[neighborID] then
-                local previous = cameFrom[neighborID]
-                if previous then
-                    previous[FIND_PATH_PREVIOUS_NODE] = current
-                    previous[FIND_PATH_PREVIOUS_WORLD_X], previous[FIND_PATH_PREVIOUS_WORLD_Y] = edgeWorldX, edgeWorldY
-                    previous[FIND_PATH_PREVIOUS_HALF_X], previous[FIND_PATH_PREVIOUS_HALF_Y] = halfWorldX, halfWorldY
-                    previous[FIND_PATH_PREVIOUS_CENTER_X], previous[FIND_PATH_PREVIOUS_CENTER_Y] = centerWorldX, centerWorldY
-                else
-                    cameFrom[neighborID] = { current, edgeWorldX, edgeWorldY, halfWorldX, halfWorldY, centerWorldX, centerWorldY }
+    local nodes --- @type integer[]?
+    if originLeafKey == destinationLeafKey then
+        nodes = { FIND_PATH_ORIGIN, FIND_PATH_DESTINATION }
+    elseif hierarchicalMaps[origin.mapID] then
+        local fromOrigin = SearchPortalGraph(context, originLeaf.cluster, false, FIND_PATH_ORIGIN)
+        local toDestination = SearchPortalGraph(context, destinationLeaf.cluster, true, FIND_PATH_DESTINATION)
+        local hops, hopClusters = SearchClusterGraph(context, originLeaf.cluster, destinationLeaf.cluster, fromOrigin, toDestination)
+        if hops then
+            -- Walk each hop with a portal search inside its cluster.
+            nodes = { FIND_PATH_ORIGIN }
+            for index = 2, #hops do
+                local from, to = hops[index - 1], hops[index]
+                if not context.endpoints[from] then
+                    EnsureSearchPortal(context, from)
                 end
-                gScore[neighborID] = tentative
-                local neighborToGoalX = destination.worldX - neighborWorldX
-                local neighborToGoalY = destination.worldY - neighborWorldY
-                local heuristic = sqrt(neighborToGoalX * neighborToGoalX + neighborToGoalY * neighborToGoalY)
-                -- Very large tile origins can lose the grid precision required by the topology bound.
-                if neighborID ~= destinationNode and not findPathTopologyDisabled[origin.mapID] then
-                    heuristic = max(heuristic, GetFindPathTopologyHeuristic(neighborTile, neighborTriangleID, heuristicGoal))
+                if not context.endpoints[to] then
+                    EnsureSearchPortal(context, to)
                 end
-                PushFindPathHeap(heap, neighborID, tentative + heuristic)
-            end
-        end
-    end
-
-    while #heap > 0 do
-        current = PopFindPathHeap(heap)
-        if not current then
-            break
-        end
-
-        if current == destinationNode then
-            goalNode = current
-            break
-        end
-
-        if not closed[current] then
-            closed[current] = true
-            expanded = expanded + 1
-            currentTile, currentTriangleID = DecodeNode(current)
-            currentTileNodeBase = current - currentTriangleID
-            if current == originNode then
-                currentWorldX, currentWorldY = origin.worldX, origin.worldY
-            elseif sliced and expanded % 300 == 0 then
-                currentWorldX, currentWorldY = GetFindPathTriangleCentroid(currentTile, currentTriangleID)
-            else
-                currentWorldX, currentWorldY = nil, nil
-            end
-
-            if sliced and expanded % 300 == 0 then
-                if reportProgress then
-                    local deltaX, deltaY = destination.worldX - currentWorldX, destination.worldY - currentWorldY
-                    coyield(expanded, sqrt(deltaX * deltaX + deltaY * deltaY))
-                else
-                    coyield()
+                local _, parent = SearchPortalGraph(context, hopClusters[to], false, from, to)
+                if not parent[to] then
+                    nodes = nil
+                    break
+                end
+                local segment, node = {}, to
+                while node ~= from do
+                    segment[#segment + 1] = node
+                    node = parent[node]
+                end
+                for segmentIndex = #segment, 1, -1 do
+                    nodes[#nodes + 1] = segment[segmentIndex]
                 end
             end
-
-            currentGradientX, currentGradientZ, currentSteep, neighborError = nil, nil, nil, nil
-            adaptive = adaptiveMaps[origin.mapID]
-            -- Adaptive leaves without a steepness limit are priced from their entry point, since the centroid can be hundreds of yards off the route.
-            if adaptive and current ~= originNode then
-                local gradientX, gradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
-                if gradientX ~= nil and gradientZ ~= nil and gradientX * gradientX + gradientZ * gradientZ <= MAX_UPHILL_GRADIENT_SQUARED then
-                    currentGradientX, currentGradientZ, currentSteep = gradientX, gradientZ, false
-                    currentWorldX, currentWorldY = cameFrom[current][FIND_PATH_PREVIOUS_WORLD_X], cameFrom[current][FIND_PATH_PREVIOUS_WORLD_Y]
-                end
-            end
-            if currentWorldX == nil then
-                currentWorldX, currentWorldY = GetFindPathTriangleCentroid(currentTile, currentTriangleID)
-            end
-            if adaptive then
-                VisitAdaptiveNeighbors(mapTiles, currentTile, currentTriangleID, VisitNeighbor)
-            else
-                local triangleType = floor(currentTriangleID / TILE_TRIANGLES_PER_TYPE)
-                local localTriangleID = currentTriangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-                local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-                local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-                for index = 1, 4 do
-                    local neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY
-                    if index <= 3 then
-                        neighborTile = currentTile
-                        neighborTriangleID, edgeWorldX, edgeWorldY = GetFindPathNeighbor(currentTile, cellX, cellZ, FIND_PATH_NEIGHBORS[triangleType + 1][index])
-                    else
-                        neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY = GetCrossTileNeighbor(mapTiles, currentTile, triangleType, cellX, cellZ)
-                    end
-                    if neighborTile and neighborTriangleID then
-                        VisitNeighbor(neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY)
-                    end
-                end
-            end
-            if neighborError then
-                return nil, "NO_PATH", neighborError
-            end
+        end
+    end
+    if not nodes then
+        -- No cluster graph, or the cluster graph found no route: search the whole map's portal graph.
+        local _, parent = SearchPortalGraph(context, nil, false, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
+        if not parent[FIND_PATH_DESTINATION] then
+            return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
+        end
+        local reversed, node = {}, FIND_PATH_DESTINATION
+        while node do
+            reversed[#reversed + 1] = node
+            node = parent[node]
+        end
+        nodes = {}
+        for index = #reversed, 1, -1 do
+            nodes[#nodes + 1] = reversed[index]
         end
     end
 
-    if not goalNode then
-        return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
+    local path = {}
+    for index = 1, #nodes do
+        local node = nodes[index]
+        local endpoint = context.endpoints[node]
+        path[index] = {
+            mapID = origin.mapID,
+            worldX = endpoint and endpoint.worldX or context.portalX[node],
+            worldY = endpoint and endpoint.worldY or context.portalY[node],
+        }
     end
+    path = SmoothPath(path, mapTiles, context)
 
-    local hops = {}
-    local current = goalNode
-    while current ~= originNode do
-        hops[#hops + 1] = current
-        current = cameFrom[current][FIND_PATH_PREVIOUS_NODE]
-    end
-
-    -- Triangles without a steepness limit allow any direction, so their centroids are skipped and their shared edges can slide.
-    local straighten = adaptiveMaps[origin.mapID]
-    local function IsFreeTriangle(node)
-        local gradientX, gradientZ = GetFindPathTriangleGradient(DecodeNode(node))
-        return gradientX ~= nil and gradientZ ~= nil and gradientX * gradientX + gradientZ * gradientZ <= MAX_UPHILL_GRADIENT_SQUARED
-    end
-
-    local path = {
-        { mapID = origin.mapID, worldX = origin.worldX, worldY = origin.worldY },
-    }
-    local portals = {} --- @type table<integer, LibNavMesh.PathPortal>
-    for index = #hops, 1, -1 do
-        local node = hops[index]
-        local previous = cameFrom[node]
-        local point = { mapID = origin.mapID, worldX = previous[FIND_PATH_PREVIOUS_WORLD_X], worldY = previous[FIND_PATH_PREVIOUS_WORLD_Y] }
-        path[#path + 1] = point
-        if straighten and (previous[FIND_PATH_PREVIOUS_HALF_X] ~= 0 or previous[FIND_PATH_PREVIOUS_HALF_Y] ~= 0)
-            and IsFreeTriangle(previous[FIND_PATH_PREVIOUS_NODE]) and IsFreeTriangle(node) then
-            portals[#path] = {
-                halfX = previous[FIND_PATH_PREVIOUS_HALF_X],
-                halfY = previous[FIND_PATH_PREVIOUS_HALF_Y],
-                centerX = previous[FIND_PATH_PREVIOUS_CENTER_X],
-                centerY = previous[FIND_PATH_PREVIOUS_CENTER_Y],
-            }
-        end
-
-        if node ~= goalNode then
-            -- Entering and leaving through the same edge line would run the route along a triangle boundary, so step just inside the triangle.
-            local following = cameFrom[hops[index - 1]]
-            local alongX = previous[FIND_PATH_PREVIOUS_HALF_Y] ~= 0 and following[FIND_PATH_PREVIOUS_HALF_Y] ~= 0
-                and previous[FIND_PATH_PREVIOUS_CENTER_X] == following[FIND_PATH_PREVIOUS_CENTER_X]
-            local alongY = previous[FIND_PATH_PREVIOUS_HALF_X] ~= 0 and following[FIND_PATH_PREVIOUS_HALF_X] ~= 0
-                and previous[FIND_PATH_PREVIOUS_CENTER_Y] == following[FIND_PATH_PREVIOUS_CENTER_Y]
-            if (alongX or alongY) and straighten and IsFreeTriangle(node) then
-                local centroidX, centroidY = GetFindPathTriangleCentroid(DecodeNode(node))
-                local worldX = (previous[FIND_PATH_PREVIOUS_WORLD_X] + following[FIND_PATH_PREVIOUS_WORLD_X]) / 2
-                local worldY = (previous[FIND_PATH_PREVIOUS_WORLD_Y] + following[FIND_PATH_PREVIOUS_WORLD_Y]) / 2
-                if alongX then
-                    worldX = worldX + (centroidX > previous[FIND_PATH_PREVIOUS_CENTER_X] and PATH_PORTAL_INSET or -PATH_PORTAL_INSET)
-                else
-                    worldY = worldY + (centroidY > previous[FIND_PATH_PREVIOUS_CENTER_Y] and PATH_PORTAL_INSET or -PATH_PORTAL_INSET)
-                end
-                path[#path + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
-            elseif not (straighten and IsFreeTriangle(node)) then
-                local worldX, worldY = GetFindPathTriangleCentroid(DecodeNode(node))
-                path[#path + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
-            end
+    -- Never return a route that leaves present terrain or climbs a steep triangle.
+    for index = 2, #path do
+        local from, to = path[index - 1], path[index]
+        if not IsSegmentWalkable(mapTiles, from.worldX, from.worldY, to.worldX, to.worldY) then
+            return nil, "NO_PATH", "the found route failed walkability verification"
         end
     end
-    path[#path + 1] = { mapID = destination.mapID, worldX = destination.worldX, worldY = destination.worldY }
-
-    if straighten then
-        StraightenPortals(path, portals)
-    end
-    path = SmoothPath(path, mapTiles, leastAscent, sliced, reportProgress)
     return CreatePathHandle(path), nil
 end
 
@@ -3048,15 +3128,11 @@ if LibNavMesh.DEBUG then
             ))
         elseif message == "route" or match(message, "^route%s") then
             local argument = lower(match(message, "^route%s*(.-)%s*$"))
-            local cost
-            if argument == "" or argument == "planar" then
-                cost = LibNavMesh.PathCost.PLANAR_DISTANCE
-            elseif argument == "ascent" then
-                cost = LibNavMesh.PathCost.LEAST_ASCENT
-            else
-                print("Usage: /libnavmesh route [planar | ascent]")
+            if argument ~= "" then
+                print("Usage: /libnavmesh route")
                 return
             end
+            local cost = LibNavMesh.PathCost.PLANAR_DISTANCE
 
             local origin = {
                 mapID = 0,
@@ -3115,7 +3191,7 @@ if LibNavMesh.DEBUG then
             end
             print("LibNavMesh: path overlay cleared.")
         else
-            print("Usage: /libnavmesh sample | route [planar | ascent] | path ... | clear")
+            print("Usage: /libnavmesh sample | route | path ... | clear")
         end
     end
 

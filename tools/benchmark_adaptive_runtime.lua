@@ -1,5 +1,6 @@
 -- Benchmark the adaptive layout through LibNavMesh's production pathfinder.
--- usage: lua tools\benchmark_adaptive_runtime.lua <data-dir> <fine|adaptive> [planar|ascent] [originX originY goalX goalY]
+-- usage: lua tools\benchmark_adaptive_runtime.lua <data-dir> <adaptive|flat> [originX originY goalX goalY]
+-- adaptive uses the compiled cluster graph; flat drops it to measure the whole-map portal search fallback.
 local abs = math.abs
 local assert = assert
 local byte = string.byte
@@ -24,15 +25,10 @@ local status = coroutine.status
 local tonumber = tonumber
 local tostring = tostring
 
-local dataDirectory = assert(arg[1], "usage: benchmark_adaptive_runtime.lua <data-dir> <fine|adaptive> [layout.lua] [coordinates]")
-local mode = assert(arg[2], "expected fine or adaptive mode")
-assert(mode == "fine" or mode == "adaptive", "mode must be fine or adaptive")
+local dataDirectory = assert(arg[1], "usage: benchmark_adaptive_runtime.lua <data-dir> <adaptive|flat> [coordinates]")
+local mode = assert(arg[2], "expected adaptive or flat mode")
+assert(mode == "adaptive" or mode == "flat", "mode must be adaptive or flat")
 local coordinateStart = 3
-local costName = "planar"
-if arg[coordinateStart] == "planar" or arg[coordinateStart] == "ascent" then
-    costName = arg[coordinateStart]
-    coordinateStart = coordinateStart + 1
-end
 local origin = { mapID = 0, worldX = tonumber(arg[coordinateStart]) or -9143.166, worldY = tonumber(arg[coordinateStart + 1]) or 376.158 }
 local destination = {
     mapID = 0,
@@ -69,13 +65,13 @@ local core = upvalue(library.FindPath, "FindPathCore")
 local compiledTiles = upvalue(library.RegisterTile, "compiledTiles")
 local adaptiveLayouts = upvalue(library.RegisterTile, "adaptiveLevelMaps")
 local registerTile = library.RegisterTile
-if mode == "fine" then
+if mode == "flat" then
     library.RegisterTile = function(tile)
-        tile.adaptiveLevelMap = nil
+        tile.clusterGraph = nil
         return registerTile(tile)
     end
 end
-local cost = costName == "ascent" and library.PathCost.LEAST_ASCENT or library.PathCost.PLANAR_DISTANCE
+local cost = library.PathCost.PLANAR_DISTANCE
 local loaded, layouts, loadStarted = 0, 0, clock()
 for line in lines(dataDirectory .. "\\tiles.xml") do
     local filename = line:match('file="(tile_%d+_%d+%.lua)"')
@@ -90,7 +86,7 @@ for _, tile in pairs(compiledTiles[origin.mapID]) do
         layouts = layouts + 1
     end
 end
-assert(mode == "fine" or layouts == loaded, "adaptive mode requires a compiled layout for every tile")
+assert(layouts == loaded, "the benchmark requires a compiled layout for every tile")
 local loadSeconds = clock() - loadStarted
 collectgarbage("collect")
 local registeredMemory = collectgarbage("count")
@@ -129,17 +125,17 @@ thread = nil
 collectgarbage("collect")
 local retainedMemory = collectgarbage("count")
 local points = assert(library.GetPathWaypoints(path))
-print(format("%s/%s route: %.3f yd; %d points; %d expanded; query %.3f s",
-    mode, costName, routeLength(points), #points, expanded, clock() - queryStarted))
+print(format("%s route: %.3f yd; %d points; %d expanded; query %.3f s",
+    mode, routeLength(points), #points, expanded, clock() - queryStarted))
 print(format("  tiles %.3f s / %.1f MiB; query retained +%.1f MiB; sampled peak +%.1f MiB",
     loadSeconds, registeredMemory / 1024, (retainedMemory - initialMemory) / 1024, (peakMemory - initialMemory) / 1024))
 
-if mode == "adaptive" then
+do
     local getContaining = upvalue(core, "FindContainingTerrainTriangle")
-    local isDirectionAllowed = upvalue(core, "IsFindPathDirectionAllowed")
-    local getGradient = upvalue(core, "GetFindPathTriangleGradient")
-    local centroidCache = upvalue(upvalue(core, "GetFindPathTriangleCentroid"), "findPathCentroidCache")
-    local gradientCache = upvalue(upvalue(core, "GetFindPathTriangleGradient"), "findPathGradientCache")
+    local isDirectionAllowed = upvalue(upvalue(upvalue(core, "IsSegmentWalkable"), "IsSegmentInteriorWalkable"), "IsFindPathDirectionAllowed")
+    local getGradient = upvalue(isDirectionAllowed, "GetFindPathTriangleGradient")
+    local centroidCache = upvalue(upvalue(getContaining, "GetFindPathTriangleCentroid"), "findPathCentroidCache")
+    local gradientCache = upvalue(getGradient, "findPathGradientCache")
     local savedLayouts = {}
     for _, tile in pairs(compiledTiles[origin.mapID]) do
         savedLayouts[tile] = adaptiveLayouts[tile]

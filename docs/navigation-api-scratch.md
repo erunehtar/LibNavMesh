@@ -34,7 +34,7 @@ Whenever a public API accepts or returns local map coordinates, document that co
 ## Pathfinding API and Proposed Improvements
 
 ```lua
-local path, err = LibNavMesh.FindPath(origin, destination, LibNavMesh.PathCost.LEAST_ASCENT)
+local path, err = LibNavMesh.FindPath(origin, destination)
 ```
 
 `FindPath` uses dot access because it does not need a caller-provided receiver. This is deliberate: LibStub gives every consumer the same library table, not a separate library instance for each addon. Dot-versus-colon must be chosen for each function based on whether that function needs `self`, not simply because the function is attached to the library table. Use colon only when receiver state is meaningful; keep per-query scratch data local so one addon's call cannot overwrite another call's state.
@@ -43,9 +43,9 @@ local path, err = LibNavMesh.FindPath(origin, destination, LibNavMesh.PathCost.L
 
 - `origin` and `destination` are tables with an integer `mapID` and numeric planar world coordinates: `{ mapID = 0, worldX = number, worldY = number }`. Each endpoint carries its own `mapID` because a route may begin and end on different world maps. `worldX` is the vertical-on-map axis and `worldY` is the horizontal-on-map axis; neither is elevation. Their units, origin, and orientation must match the coordinate frame for that world map.
 
-The prototype resolves each endpoint to a containing terrain triangle and checks the direction of each segment through shared-edge midpoints and intermediate triangle centroids. Boundary selection and midpoint or centroid routing can exclude otherwise viable routes.
+The prototype resolves each endpoint to a containing terrain triangle and searches a graph of shared-edge midpoints, hierarchically when the map has cluster graphs; see [heightfield-compiler.md](./heightfield-compiler.md#path-search). Boundary selection and midpoint routing can exclude otherwise viable routes.
 
-The optional cost criterion defaults to `LibNavMesh.PathCost.PLANAR_DISTANCE`. `LibNavMesh.PathCost.LEAST_ASCENT` minimizes planar distance plus the sum of positive elevation changes along these segments, with equal weight per yard. Descents do not cancel climbs and there is no separate steepness penalty; either criterion is limited to the routes represented by this search.
+The optional cost criterion defaults to `LibNavMesh.PathCost.PLANAR_DISTANCE`, the only criterion currently supported. A least-ascent criterion (planar distance plus uphill elevation gain) existed before the hierarchical search and was removed because the library had not shipped; the measurements below that mention ascent routes predate that removal.
 
 ### Route-Quality Goals
 
@@ -67,7 +67,7 @@ lua tools\benchmark_pathfinding.lua LibNavMesh.lua data\wowf\1.60.1.71346\azerot
 Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 ```
 
-Use `ascent` for least-ascent routing and `sample` instead of `none` for Lua-instruction sampling. Sampling adds overhead and attributes instructions to the executing Lua function, not time spent inside native calls. Timings are desktop measurements, not WoW frame times, and the reported memory delta is not a peak. The defaults reproduce the rounded coordinates from the reported route, not necessarily the exact in-game inputs.
+Use `sample` instead of `none` for Lua-instruction sampling. Sampling adds overhead and attributes instructions to the executing Lua function, not time spent inside native calls. Timings are desktop measurements, not WoW frame times, and the reported memory delta is not a peak. The defaults reproduce the rounded coordinates from the reported route, not necessarily the exact in-game inputs.
 
 For a stronger differential check, use `trace` followed by a distinct output file for each run. Each trace records every heap insertion and removal, including node ID and the score at full precision; compare these files as well as stdout. Tracing adds substantial I/O overhead, so do not compare its query timings.
 
@@ -95,7 +95,7 @@ After deferring centroid lookup, further Lua 5.1 experiments on the exact forwar
 
 Precomputing the four triangle-pattern gradient vectors had medians of 3.024 s before and 3.000 s after in ten paired Lua 5.1 desktop runs; the median paired difference was 39 ms. Full heap traces and returned waypoints matched for both costs and directions and for sliced forward planar search. One unprofiled WoW run took 4,805 ms versus the earlier 4,838 ms, and all 23 full-precision route points matched; the individual in-game timings are too close to establish a reliable speedup.
 
-Path smoothing is applied to the returned route: shortcuts are checked leaf by leaf against the directional movement rule and, for `LEAST_ASCENT`, must not increase length plus ascent relative to the route they replace. Smoothing can therefore return a shorter route than the raw search graph. Display-only simplification does not change the returned path.
+Path smoothing is applied to the returned route: shortcuts are checked leaf by leaf against the directional movement rule, and every segment of the final route is verified again before it is returned. Smoothing can therefore return a shorter route than the raw search graph. Display-only simplification does not change the returned path.
 
 On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` exposes the actual mutable array of planar points:
 

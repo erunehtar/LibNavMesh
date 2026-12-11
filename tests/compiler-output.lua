@@ -101,4 +101,49 @@ local function checkBlock(x, z, parentLevel)
     end
 end
 checkBlock(0, 0, 7)
-print("compiler tile test passed: " .. present .. " triangles, " .. merged .. " merged leaves")
+
+-- A map compile adds the cluster graph: 16 cluster offsets, then per cluster its entrance portal keys and edge lists.
+local entrances, edges = 0, 0
+if tile.clusterGraph then
+    local data = tile.clusterGraph
+    local function u16(offset)
+        local low, high = string.byte(data, offset + 1, offset + 2)
+        return low + high * 256
+    end
+    local function u32(offset)
+        local a, b, c, d = string.byte(data, offset + 1, offset + 4)
+        return a + b * 256 + c * 65536 + d * 16777216
+    end
+    local expectedOffset = 64
+    for cluster = 0, 15 do
+        local offset = u32(cluster * 4)
+        assert(offset == expectedOffset, "cluster blocks must be contiguous and in order")
+        local count = u16(offset)
+        offset = offset + 2
+        local keys = {}
+        for index = 1, count do
+            local key = u32(offset)
+            local side = key % 4
+            assert(side >= 1 and side <= 3, "entrance key has an invalid side")
+            assert(not keys[key], "duplicate entrance in a cluster")
+            keys[key] = true
+            offset = offset + 4
+        end
+        for source = 0, count - 1 do
+            local edgeCount = u16(offset)
+            offset = offset + 2
+            for _ = 1, edgeCount do
+                local target, cost = u16(offset), u16(offset + 2)
+                assert(target < count and target ~= source, "edge target out of range")
+                assert(cost >= 1 and cost <= 65534, "edge cost out of range")
+                offset = offset + 4
+            end
+            edges = edges + edgeCount
+        end
+        entrances = entrances + count
+        expectedOffset = offset
+    end
+    assert(expectedOffset == #data, "cluster graph has trailing bytes")
+end
+print("compiler tile test passed: " .. present .. " triangles, " .. merged .. " merged leaves, "
+    .. entrances .. " cluster entrances, " .. edges .. " cluster edges")

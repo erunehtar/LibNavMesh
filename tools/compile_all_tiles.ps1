@@ -32,21 +32,6 @@ function Write-Manifest([string] $Path, [string] $Element, [string[]] $Entries) 
     [System.IO.File]::WriteAllText($Path, ($lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
 }
 
-function Test-EmptyGeometry([string] $Path) {
-    $reader = [System.IO.StreamReader]::new($Path)
-    try {
-        while (($line = $reader.ReadLine()) -ne $null) {
-            if ($line -match '^\s*[vf](\s|$)') {
-                return $false
-            }
-        }
-        return $true
-    }
-    finally {
-        $reader.Dispose()
-    }
-}
-
 if (-not (Test-Path -LiteralPath $ExportRoot -PathType Container)) {
     throw "Export directory does not exist: $ExportRoot"
 }
@@ -105,37 +90,29 @@ $empty = 0
 foreach ($map in $maps) {
     $mapPath = Join-Path (Join-Path (Join-Path $DataRoot $map.Product) $map.Version) $map.Map
     [System.IO.Directory]::CreateDirectory($mapPath) | Out-Null
-    $scripts = @()
     Write-Host "Compiling $($map.Product) $($map.Version) $($map.Map): $($map.Tiles.Count) tiles"
-    foreach ($tile in $map.Tiles) {
-        $outputName = ($tile.BaseName -replace '^adt_', 'tile_') + '.lua'
-        $output = Join-Path $mapPath $outputName
-        $temporary = $output + '.tmp'
-        try {
-            $ErrorActionPreference = 'Continue'
-            $result = @(& $compiler --input $tile.FullName --output $temporary --map-id $map.MapID `
-                --source-product $map.Product --source-build $map.Version 2>&1)
-            $exitCode = $LASTEXITCODE
-            $ErrorActionPreference = 'Stop'
-            if ($exitCode -ne 0) {
-                if (($result -join "`n") -match 'input OBJ contains no vertices or no triangle faces' -and (Test-EmptyGeometry $tile.FullName)) {
-                    Write-Warning "Skipping empty terrain tile: $($tile.FullName)"
-                    $empty++
-                    continue
-                }
-                throw "Failed to compile $($tile.FullName) (exit $exitCode):`n$($result -join "`n")"
-            }
-            Move-Item -LiteralPath $temporary -Destination $output -Force
-            $scripts += [System.IO.Path]::GetFileName($output)
-            $total++
-        }
-        finally {
-            $ErrorActionPreference = 'Stop'
-            if (Test-Path -LiteralPath $temporary) {
-                Remove-Item -LiteralPath $temporary -Force
-            }
-        }
+    # The map is compiled in one run so the cluster graph can follow portals across tile borders.
+    $ErrorActionPreference = 'Continue'
+    $result = @(& $compiler --map-input (Split-Path -Parent $map.Tiles[0].FullName) --map-output $mapPath --map-id $map.MapID `
+        --source-product $map.Product --source-build $map.Version 2>&1)
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($exitCode -ne 0) {
+        throw "Failed to compile $($map.Map) (exit $exitCode):`n$($result -join "`n")"
     }
+    $scripts = @(
+        foreach ($line in $result) {
+            $text = [string] $line
+            if ($text -match '^Output: (.+)$') {
+                [System.IO.Path]::GetFileName($Matches[1])
+            }
+            elseif ($text -match '^Skipping empty terrain tile: (.+)$') {
+                Write-Warning "Skipping empty terrain tile: $($Matches[1])"
+                $empty++
+            }
+        }
+    )
+    $total += $scripts.Count
     $manifests += [PSCustomObject]@{
         Path = Join-Path $mapPath 'tiles.xml'
         Entries = $scripts
