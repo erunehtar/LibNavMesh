@@ -19,6 +19,17 @@ end
 
 local core = upvalue(library.FindPath, "FindPathCore")
 local estimate = upvalue(core, "GetFindPathTopologyHeuristic")
+local pushHeap = upvalue(core, "PushFindPathHeap")
+local popHeap = upvalue(core, "PopFindPathHeap")
+local heap = { scores = {} }
+for node, score in ipairs({ 5, 2, 2, 5, 1, 1, 2, 2, 3, 1, 3, 1 }) do
+    pushHeap(heap, node, score)
+end
+for _, expected in ipairs({ 5, 10, 6, 12, 3, 8, 2, 7, 9, 11, 1, 4 }) do
+    assert(popHeap(heap) == expected)
+end
+assert(popHeap(heap) == nil)
+
 local patterns = {
     { { 1, 1 }, { 2, 0 }, { 2, 2 } },
     { { 0, 2 }, { 1, 1 }, { 2, 2 } },

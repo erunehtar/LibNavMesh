@@ -69,6 +69,14 @@ Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 
 Use `ascent` for least-ascent routing and `sample` instead of `none` for Lua-instruction sampling. Sampling adds overhead and attributes instructions to the executing Lua function, not time spent inside native calls. Timings are desktop measurements, not WoW frame times, and the reported memory delta is not a peak. The defaults reproduce the rounded coordinates from the reported route, not necessarily the exact in-game inputs.
 
+For a stronger differential check, use `trace` followed by a distinct output file for each run. Each trace records every heap insertion and removal, including node ID and the score at full precision; compare these files as well as stdout. Tracing adds substantial I/O overhead, so do not compare its query timings.
+
+```powershell
+lua tools\benchmark_pathfinding.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync trace before.trace > before.txt
+lua tools\benchmark_pathfinding.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync trace after.trace > after.txt
+(Get-FileHash before.trace).Hash -eq (Get-FileHash after.trace).Hash
+```
+
 On Windows with Lua 5.1 and 736 Azeroth tiles, three paired runs of the rounded forward planar route had median query times of 4.243 s before and 3.242 s after the search optimizations. All 23 waypoint coordinates matched exactly. The before/after end-of-query memory deltas were approximately 402/325 MiB, excluding the registered tiles; they include uncollected allocations and are not peak measurements. A sliced run produced the same route and 1,285 yields in each version. Reverse planar and both ascent directions also matched exactly.
 
 For the reported route in the live client, the user measured 10,625 ms before and 8,548 ms after, with both logs reporting 23 points and 5,430.0 yd. A subsequent unsliced, single-frame run reported 5,444 ms. These individual measurements include different scheduling and run-to-run effects; the rounded summaries do not establish exact waypoint equality.
@@ -76,6 +84,12 @@ For the reported route in the live client, the user measured 10,625 ms before an
 The desktop baseline's sampled instruction counts were 9,283 in adaptive-neighbor enumeration, 7,652 in adaptive-cell decoding, 7,190 in neighbor evaluation, 6,219 in heap popping, and 5,169 in gradient computation. These are sample counts, not milliseconds. The comparisons do not establish equivalence for every possible query.
 
 In a separate Lua 5.1 microbenchmark of three million iterations, the index-and-sum loop took 0.037 s, numeric table lookup 0.057 s, lookup using a string retrieved from another table 0.101 s, lookup after converting the index with `tostring` 0.788 s, and locally aliased `string.byte` 0.091 s. These include loop and indexing costs and are not interchangeable operations or in-game measurements. Search-node keys are already numeric; the string tile keys are used at tile lookup and seams, not for each heap operation.
+
+In a subsequent optimization round against commit `78c4b3ab`, three paired Lua 5.1 runs of the rounded forward route had median query times of 3.158 s before and 2.946 s after. End-of-query memory deltas were 325.4 and 245.3 MiB, respectively, including uncollected allocations rather than peak memory. Across forward and reverse planar and ascent routes, plus sliced forward planar, heap insertion/removal sequences, full-precision scores, and returned waypoints matched the baseline. The forward planar trace contained 429,898 insertions and 428,729 removals. Fine and adaptive synthetic fixtures also matched the baseline's waypoint coordinates and error returns.
+
+For the user's exact macro inputs, separate baseline and optimized WoW runs produced identical full-precision dumps of all 23 route points. The optimized synchronous run took 5,244 ms; the earlier baseline run took 5,444 ms, but these individual runs do not establish a reliable speedup. Desktop Lua 5.1 heap traces and waypoint output also matched using the exact in-game inputs.
+
+The forward trace visited 385,676 distinct nodes across 58 tiles, with sparse IDs on most tiles. Lua's table layout is runtime-dependent; numeric array entries can improve locality within each predecessor record, but separate records are not contiguous with one another. In one desktop experiment, replacing those records with seven sparse parallel tables took 3.500 s and a 300.4 MiB end-of-query delta versus 2.975 s and 245.3 MiB for the record representation. A separate per-tile node-table experiment took 3.213 s and 247.2 MiB versus 3.187 s and 245.3 MiB for the global node tables. Neither experiment was retained.
 
 Path smoothing is applied to the returned route: shortcuts are checked leaf by leaf against the directional movement rule and, for `LEAST_ASCENT`, must not increase length plus ascent relative to the route they replace. Smoothing can therefore return a shorter route than the raw search graph. Display-only simplification does not change the returned path.
 

@@ -1,4 +1,4 @@
--- usage: lua tools\benchmark_pathfinding.lua <library.lua> <data-dir> <planar|ascent> <sync|sliced> <sample|none> [originX originY goalX goalY]
+-- usage: lua tools\benchmark_pathfinding.lua <library.lua> <data-dir> <planar|ascent> <sync|sliced> <sample|none|trace> [trace-file] [originX originY goalX goalY]
 local assert = assert
 local clock = os.clock
 local collectgarbage = collectgarbage
@@ -10,9 +10,11 @@ local huge = math.huge
 local lines = io.lines
 local loadfile = loadfile
 local match = string.match
+local open = io.open
 local pairs = pairs
 local resume = coroutine.resume
 local sethook = debug.sethook
+local setupvalue = debug.setupvalue
 local setmetatable = setmetatable
 local sort = table.sort
 local status = coroutine.status
@@ -26,20 +28,24 @@ local source = assert(arg[1], "expected library source path")
 local dataDirectory = assert(arg[2], "expected data directory")
 local costName = assert(arg[3], "expected planar or ascent")
 local execution = assert(arg[4], "expected sync or sliced")
-local profiling = assert(arg[5], "expected sample or none")
+local profiling = assert(arg[5], "expected sample, none, or trace")
 assert(costName == "planar" or costName == "ascent")
 assert(execution == "sync" or execution == "sliced")
-assert(profiling == "sample" or profiling == "none")
-assert((not arg[6] and not arg[7] and not arg[8] and not arg[9]) or (arg[6] and arg[7] and arg[8] and arg[9]),
+assert(profiling == "sample" or profiling == "none" or profiling == "trace")
+local tracePath = profiling == "trace" and assert(arg[6], "expected trace file") or nil
+local coordinateStart = tracePath and 7 or 6
+assert((not arg[coordinateStart] and not arg[coordinateStart + 1] and not arg[coordinateStart + 2] and not arg[coordinateStart + 3])
+    or (arg[coordinateStart] and arg[coordinateStart + 1] and arg[coordinateStart + 2] and arg[coordinateStart + 3]),
     "provide either all four coordinates or none")
 local function coordinate(index, default)
-    if not arg[index] then
+    local value = arg[coordinateStart + index]
+    if not value then
         return default
     end
-    return assert(tonumber(arg[index]), "coordinates must be numeric")
+    return assert(tonumber(value), "coordinates must be numeric")
 end
-local origin = { mapID = 0, worldX = coordinate(6, -9143.166), worldY = coordinate(7, 376.158) }
-local destination = { mapID = 0, worldX = coordinate(8, -7952.633), worldY = coordinate(9, -1139.558) }
+local origin = { mapID = 0, worldX = coordinate(0, -9143.166), worldY = coordinate(1, 376.158) }
+local destination = { mapID = 0, worldX = coordinate(2, -7952.633), worldY = coordinate(3, -1139.558) }
 
 local library = {}
 LibStub = setmetatable({ NewLibrary = function() return library end }, { __call = function() return library end })
@@ -55,6 +61,33 @@ for index = 1, huge do
         core = value
         break
     end
+end
+local traceFile
+if tracePath then
+    traceFile = assert(open(tracePath, "wb"))
+    local writeTrace = traceFile.write
+    local hooked = 0
+    for index = 1, huge do
+        local name, original = getupvalue(core, index)
+        if not name then
+            break
+        elseif name == "PopFindPathHeap" then
+            setupvalue(core, index, function(heap)
+                if heap[1] then
+                    assert(writeTrace(traceFile, format("O %d %.17g\n", heap[1], heap.scores[1])))
+                end
+                return original(heap)
+            end)
+            hooked = hooked + 1
+        elseif name == "PushFindPathHeap" then
+            setupvalue(core, index, function(heap, node, score)
+                assert(writeTrace(traceFile, format("I %d %.17g\n", node, score)))
+                return original(heap, node, score)
+            end)
+            hooked = hooked + 1
+        end
+    end
+    assert(hooked == 2, "missing heap operations")
 end
 local count = 0
 local loadStarted = clock()
@@ -96,6 +129,10 @@ repeat
 until status(thread) == "dead"
 local elapsed = clock() - started
 sethook(thread)
+if traceFile then
+    local closeTrace = traceFile.close
+    assert(closeTrace(traceFile))
+end
 local points = assert(library.GetPathWaypoints(path))
 stderrWrite(stderr, format("tiles=%d load=%.3fs query=%.3fs yields=%d points=%d memory_delta=%.1fMiB\n",
     count, loadTime, elapsed, yields, #points, (collectgarbage("count") - memory) / 1024))

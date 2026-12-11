@@ -13,6 +13,16 @@ debugprofilestop = function()
 end
 assert(loadfile("LibNavMesh.lua"))("LibNavMesh")
 
+local function upvalue(fn, wanted)
+    for index = 1, math.huge do
+        local name, value = debug.getupvalue(fn, index)
+        assert(name, "missing upvalue: " .. wanted)
+        if name == wanted then
+            return value, index
+        end
+    end
+end
+
 local gridStep = (533 + 1 / 3) / 256
 local heightScale = 0.0001
 
@@ -125,8 +135,29 @@ assert(library.RegisterTile(openCells(40, -1, -1)))
 local openRoute = assert(library.GetPathWaypoints(assert(library.FindPath(point(40, 3, 3), point(40, 17, 3)))))
 assert(#openRoute == 2)
 assert(library.RegisterTile(openCells(41, 5, 6)))
+local core = upvalue(library.FindPath, "FindPathCore")
+local pushHeap, pushIndex = upvalue(core, "PushFindPathHeap")
+local seen, repeated = {}, 0
+debug.setupvalue(core, pushIndex, function(heap, id, score)
+    if seen[id] then
+        repeated = repeated + 1
+    end
+    seen[id] = true
+    return pushHeap(heap, id, score)
+end)
 local wallRoute = assert(library.GetPathWaypoints(assert(library.FindPath(point(41, 3, 3), point(41, 17, 3)))))
-assert(#wallRoute > 2)
+debug.setupvalue(core, pushIndex, pushHeap)
+assert(repeated > 0)
+local expectedWallRoute = {
+    { 6.25, 6.25 },
+    { 31.250000000000004, 21.527777777777782 },
+    { 27.083333333333336, 28.472222222222221 },
+    { 6.25, 35.416666666666671 },
+}
+assert(#wallRoute == #expectedWallRoute)
+for index, waypoint in ipairs(wallRoute) do
+    assert(waypoint.worldX == expectedWallRoute[index][1] and waypoint.worldY == expectedWallRoute[index][2])
+end
 for index = 2, #wallRoute do
     for sample = 0, 100 do
         local fraction = sample / 100
@@ -368,15 +399,6 @@ end
 local adaptiveTile = makeFullTile(70, 31, 31)
 adaptiveTile.adaptiveLevelMap = string.rep("\0", 8192)
 assert(library.RegisterTile(adaptiveTile))
-local core
-for index = 1, math.huge do
-    local name, value = debug.getupvalue(library.FindPath, index)
-    assert(name, "missing FindPathCore upvalue")
-    if name == "FindPathCore" then
-        core = value
-        break
-    end
-end
 local concurrentCases = {
     { origin = point(70, 20, 20), destination = point(70, 200, 180), cost = library.PathCost.PLANAR_DISTANCE },
     { origin = point(70, 200, 20), destination = point(70, 20, 180), cost = library.PathCost.LEAST_ASCENT },

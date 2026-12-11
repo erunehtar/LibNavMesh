@@ -160,6 +160,13 @@ local FIND_PATH_HEURISTIC_X = { 1, 0, -1, 0 }
 local FIND_PATH_HEURISTIC_Z = { 0, 1, 0, -1 }
 local FIND_PATH_HEURISTIC_DIAGONAL = { 1, 1, 0, 0 }
 local FIND_PATH_HEURISTIC_OTHER_DIAGONAL = { 1, 0, 0, 1 }
+local FIND_PATH_PREVIOUS_NODE = 1
+local FIND_PATH_PREVIOUS_WORLD_X = 2
+local FIND_PATH_PREVIOUS_WORLD_Y = 3
+local FIND_PATH_PREVIOUS_HALF_X = 4
+local FIND_PATH_PREVIOUS_HALF_Y = 5
+local FIND_PATH_PREVIOUS_CENTER_X = 6
+local FIND_PATH_PREVIOUS_CENTER_Y = 7
 
 --- Route optimization criteria for FindPath; LEAST_ASCENT adds uphill gain to planar distance.
 --- @enum LibNavMesh.PathCost
@@ -1401,15 +1408,19 @@ local function PopFindPathHeap(heap)
 
             local right = left + 1
             local smallest = left
-            if right <= size and scores[right] < scores[left] then
-                smallest = right
+            local smallestScore = scores[left]
+            if right <= size then
+                local rightScore = scores[right]
+                if rightScore < smallestScore then
+                    smallest, smallestScore = right, rightScore
+                end
             end
 
-            if lastScore <= scores[smallest] then
+            if lastScore <= smallestScore then
                 break
             end
             heap[index] = heap[smallest]
-            scores[index] = scores[smallest]
+            scores[index] = smallestScore
             index = smallest
         end
         heap[index] = last
@@ -1958,6 +1969,15 @@ local function SmoothPath(path, mapTiles, leastAscent, sliced, reportProgress)
     return path
 end
 
+--- @class LibNavMesh.FindPathPrevious
+--- @field [1] integer Previous node.
+--- @field [2] number Portal world X.
+--- @field [3] number Portal world Y.
+--- @field [4] number? Portal half extent along world X.
+--- @field [5] number? Portal half extent along world Y.
+--- @field [6] number Portal center world X.
+--- @field [7] number Portal center world Y.
+
 --- Find a terrain route across the compiled tiles of one map.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
@@ -2052,7 +2072,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     } --- @type LibNavMesh.FindPathHeuristicGoal
 
     local gScore = {}
-    local cameFrom = {} --- @type table<integer, {node: integer, worldX: number, worldY: number, halfX: number?, halfY: number?, centerX: number?, centerY: number?}>
+    local cameFrom = {} --- @type table<integer, LibNavMesh.FindPathPrevious>
     local closed = {}
     local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
     gScore[originNode] = 0
@@ -2119,15 +2139,15 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
 
             local tentative = gScore[current] + stepCost
             if not gScore[neighborID] or tentative < gScore[neighborID] then
-                cameFrom[neighborID] = {
-                    node = current,
-                    worldX = edgeWorldX,
-                    worldY = edgeWorldY,
-                    halfX = halfWorldX,
-                    halfY = halfWorldY,
-                    centerX = centerWorldX,
-                    centerY = centerWorldY,
-                }
+                local previous = cameFrom[neighborID]
+                if previous then
+                    previous[FIND_PATH_PREVIOUS_NODE] = current
+                    previous[FIND_PATH_PREVIOUS_WORLD_X], previous[FIND_PATH_PREVIOUS_WORLD_Y] = edgeWorldX, edgeWorldY
+                    previous[FIND_PATH_PREVIOUS_HALF_X], previous[FIND_PATH_PREVIOUS_HALF_Y] = halfWorldX, halfWorldY
+                    previous[FIND_PATH_PREVIOUS_CENTER_X], previous[FIND_PATH_PREVIOUS_CENTER_Y] = centerWorldX, centerWorldY
+                else
+                    cameFrom[neighborID] = { current, edgeWorldX, edgeWorldY, halfWorldX, halfWorldY, centerWorldX, centerWorldY }
+                end
                 gScore[neighborID] = tentative
                 local neighborToGoalX = destination.worldX - neighborWorldX
                 local neighborToGoalY = destination.worldY - neighborWorldY
@@ -2172,10 +2192,6 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
                 end
             end
 
-            local triangleType = floor(currentTriangleID / TILE_TRIANGLES_PER_TYPE)
-            local localTriangleID = currentTriangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-            local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-            local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
             currentGradientX, currentGradientZ, currentSteep, neighborError = nil, nil, nil, nil
             adaptive = adaptiveMaps[origin.mapID]
             -- Adaptive leaves without a steepness limit are priced from their entry point, since the centroid can be hundreds of yards off the route.
@@ -2183,12 +2199,16 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
                 local gradientX, gradientZ = GetFindPathTriangleGradient(currentTile, currentTriangleID)
                 if gradientX ~= nil and gradientZ ~= nil and gradientX * gradientX + gradientZ * gradientZ <= MAX_UPHILL_GRADIENT_SQUARED then
                     currentGradientX, currentGradientZ, currentSteep = gradientX, gradientZ, false
-                    currentWorldX, currentWorldY = cameFrom[current].worldX, cameFrom[current].worldY
+                    currentWorldX, currentWorldY = cameFrom[current][FIND_PATH_PREVIOUS_WORLD_X], cameFrom[current][FIND_PATH_PREVIOUS_WORLD_Y]
                 end
             end
             if adaptive then
                 VisitAdaptiveNeighbors(mapTiles, currentTile, currentTriangleID, VisitNeighbor)
             else
+                local triangleType = floor(currentTriangleID / TILE_TRIANGLES_PER_TYPE)
+                local localTriangleID = currentTriangleID - triangleType * TILE_TRIANGLES_PER_TYPE
+                local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
+                local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
                 for index = 1, 4 do
                     local neighborTile, neighborTriangleID, edgeWorldX, edgeWorldY
                     if index <= 3 then
@@ -2216,7 +2236,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     local current = goalNode
     while current ~= originNode do
         hops[#hops + 1] = current
-        current = cameFrom[current].node
+        current = cameFrom[current][FIND_PATH_PREVIOUS_NODE]
     end
 
     -- Triangles without a steepness limit allow any direction, so their centroids are skipped and their shared edges can slide.
@@ -2233,24 +2253,33 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     for index = #hops, 1, -1 do
         local node = hops[index]
         local previous = cameFrom[node]
-        local point = { mapID = origin.mapID, worldX = previous.worldX, worldY = previous.worldY }
+        local point = { mapID = origin.mapID, worldX = previous[FIND_PATH_PREVIOUS_WORLD_X], worldY = previous[FIND_PATH_PREVIOUS_WORLD_Y] }
         path[#path + 1] = point
-        if straighten and (previous.halfX ~= 0 or previous.halfY ~= 0) and IsFreeTriangle(previous.node) and IsFreeTriangle(node) then
-            portals[#path] = { halfX = previous.halfX, halfY = previous.halfY, centerX = previous.centerX, centerY = previous.centerY }
+        if straighten and (previous[FIND_PATH_PREVIOUS_HALF_X] ~= 0 or previous[FIND_PATH_PREVIOUS_HALF_Y] ~= 0)
+            and IsFreeTriangle(previous[FIND_PATH_PREVIOUS_NODE]) and IsFreeTriangle(node) then
+            portals[#path] = {
+                halfX = previous[FIND_PATH_PREVIOUS_HALF_X],
+                halfY = previous[FIND_PATH_PREVIOUS_HALF_Y],
+                centerX = previous[FIND_PATH_PREVIOUS_CENTER_X],
+                centerY = previous[FIND_PATH_PREVIOUS_CENTER_Y],
+            }
         end
 
         if node ~= goalNode then
             -- Entering and leaving through the same edge line would run the route along a triangle boundary, so step just inside the triangle.
             local following = cameFrom[hops[index - 1]]
-            local alongX = previous.halfY ~= 0 and following.halfY ~= 0 and previous.centerX == following.centerX
-            local alongY = previous.halfX ~= 0 and following.halfX ~= 0 and previous.centerY == following.centerY
+            local alongX = previous[FIND_PATH_PREVIOUS_HALF_Y] ~= 0 and following[FIND_PATH_PREVIOUS_HALF_Y] ~= 0
+                and previous[FIND_PATH_PREVIOUS_CENTER_X] == following[FIND_PATH_PREVIOUS_CENTER_X]
+            local alongY = previous[FIND_PATH_PREVIOUS_HALF_X] ~= 0 and following[FIND_PATH_PREVIOUS_HALF_X] ~= 0
+                and previous[FIND_PATH_PREVIOUS_CENTER_Y] == following[FIND_PATH_PREVIOUS_CENTER_Y]
             if (alongX or alongY) and straighten and IsFreeTriangle(node) then
                 local centroidX, centroidY = GetFindPathTriangleCentroid(DecodeNode(node))
-                local worldX, worldY = (previous.worldX + following.worldX) / 2, (previous.worldY + following.worldY) / 2
+                local worldX = (previous[FIND_PATH_PREVIOUS_WORLD_X] + following[FIND_PATH_PREVIOUS_WORLD_X]) / 2
+                local worldY = (previous[FIND_PATH_PREVIOUS_WORLD_Y] + following[FIND_PATH_PREVIOUS_WORLD_Y]) / 2
                 if alongX then
-                    worldX = worldX + (centroidX > previous.centerX and PATH_PORTAL_INSET or -PATH_PORTAL_INSET)
+                    worldX = worldX + (centroidX > previous[FIND_PATH_PREVIOUS_CENTER_X] and PATH_PORTAL_INSET or -PATH_PORTAL_INSET)
                 else
-                    worldY = worldY + (centroidY > previous.centerY and PATH_PORTAL_INSET or -PATH_PORTAL_INSET)
+                    worldY = worldY + (centroidY > previous[FIND_PATH_PREVIOUS_CENTER_Y] and PATH_PORTAL_INSET or -PATH_PORTAL_INSET)
                 end
                 path[#path + 1] = { mapID = origin.mapID, worldX = worldX, worldY = worldY }
             elseif not (straighten and IsFreeTriangle(node)) then
