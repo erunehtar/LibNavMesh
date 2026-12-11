@@ -40,29 +40,39 @@ end
 -- Lua local aliases
 local abs = math.abs
 local assert = assert
+local atan = math.atan
 local byte = string.byte
 local char = string.char
+local cocreate = coroutine.create
 local concat = table.concat
-local coroutineCreate = coroutine.create
-local coroutineResume = coroutine.resume
-local coroutineStatus = coroutine.status
+local coresume = coroutine.resume
+local costatus = coroutine.status
+local coyield = coroutine.yield
+local deg = math.deg
 local error = error
 local floor = math.floor
 local format = string.format
+local gmatch = string.gmatch
 local huge = math.huge
 local ipairs = ipairs
+local lower = string.lower
+local match = string.match
 local max = math.max
 local min = math.min
+local next = next
 local pairs = pairs
 local print = print
 local rad = math.rad
 local rep = string.rep
+local setmetatable = setmetatable
 local sort = table.sort
 local sqrt = math.sqrt
 local sub = string.sub
 local tan = math.tan
+local tinsert = table.insert
 local tonumber = tonumber
 local tostring = tostring
+local tremove = table.remove
 local type = type
 
 -- WoW API local aliases
@@ -100,7 +110,7 @@ for level = 0, 7 do
     end
     ADAPTIVE_LEVEL_ALIGNED[level] = aligned
 end
-local FULL_TILE_PRESENCE_MASK = string.rep("\255", TILE_PRESENCE_BYTE_COUNT)
+local FULL_TILE_PRESENCE_MASK = rep("\255", TILE_PRESENCE_BYTE_COUNT)
 local TILE_SIZE = 533 + (1 / 3)
 local TILE_GRID_STEP = TILE_SIZE / 256
 local TILE_GRID_STEP_TOLERANCE = 0.000001
@@ -682,7 +692,7 @@ local function SimplifyCanvasPath(points, tolerance)
     local pending = { { 1, #points } }
     local toleranceSquared = tolerance * tolerance
     while #pending > 0 do
-        local range = table.remove(pending)
+        local range = tremove(pending)
         local start, finish = points[range[1]], points[range[2]]
         local dx, dy = finish.x - start.x, finish.y - start.y
         local lengthSquared = dx * dx + dy * dy
@@ -1909,9 +1919,9 @@ local function SmoothPass(path, mapTiles, leastAscent, sliced, reportProgress, e
         tests = tests + 1
         if sliced and tests % PATH_SMOOTH_YIELD_INTERVAL == 0 then
             if reportProgress then
-                coroutine.yield(tests, sqrt((goal.worldX - path[from].worldX) ^ 2 + (goal.worldY - path[from].worldY) ^ 2))
+                coyield(tests, sqrt((goal.worldX - path[from].worldX) ^ 2 + (goal.worldY - path[from].worldY) ^ 2))
             else
-                coroutine.yield()
+                coyield()
             end
         end
         local walkable, cost = GetSegmentCost(from, to)
@@ -2198,9 +2208,9 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             if sliced and expanded % 300 == 0 then
                 if reportProgress then
                     local deltaX, deltaY = destination.worldX - currentWorldX, destination.worldY - currentWorldY
-                    coroutine.yield(expanded, sqrt(deltaX * deltaX + deltaY * deltaY))
+                    coyield(expanded, sqrt(deltaX * deltaX + deltaY * deltaY))
                 else
-                    coroutine.yield()
+                    coyield()
                 end
             end
 
@@ -2337,9 +2347,9 @@ local function RunAsyncSearches()
     local startedAt = DebugProfileStop()
     while asyncSearches[1] and DebugProfileStop() - startedAt < ASYNC_FRAME_BUDGET_MS do
         local search = asyncSearches[1]
-        local results = { coroutine.resume(search.thread) }
-        if coroutine.status(search.thread) == "dead" then
-            table.remove(asyncSearches, 1)
+        local results = { coresume(search.thread) }
+        if costatus(search.thread) == "dead" then
+            tremove(asyncSearches, 1)
             if results[1] then
                 search.callback(results[2], results[3], results[4])
             else
@@ -2368,7 +2378,7 @@ end
 --- @param progressCallback? fun(expanded: integer, distanceToGoal: number) Called at most once per second with search count and straight-line distance.
 function LibNavMesh.FindPathAsync(origin, destination, cost, callback, progressCallback)
     asyncSearches[#asyncSearches + 1] = {
-        thread = coroutine.create(function() return FindPathCore(origin, destination, cost, true, progressCallback ~= nil) end),
+        thread = cocreate(function() return FindPathCore(origin, destination, cost, true, progressCallback ~= nil) end),
         callback = callback,
         progressCallback = progressCallback,
         nextProgressAt = progressCallback and DebugProfileStop() + ASYNC_PROGRESS_INTERVAL_MS or 0,
@@ -2480,7 +2490,7 @@ function LibNavMesh.ShowPath(path)
         return nil, "UI_UNAVAILABLE", "the World Map canvas is unavailable"
     end
     local handle = {} --- @type LibNavMesh.PathDisplayHandle
-    local overlay = table.remove(unusedPathOverlays) or { pathSegmentTextures = {}, pathCapTextures = {} }
+    local overlay = tremove(unusedPathOverlays) or { pathSegmentTextures = {}, pathCapTextures = {} }
     overlay.path = path
     overlay.invalidPathWarning = nil
     pathOverlays[handle] = overlay
@@ -2609,7 +2619,7 @@ if LibNavMesh.DEBUG then
         local mapTiles = compiledTiles[worldPosition.mapID]
         local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
         if not tile then
-            return nil, string.format("compiled tile_%d_%d is not loaded for map ID %d", tileY, tileX, worldPosition.mapID)
+            return nil, format("compiled tile_%d_%d is not loaded for map ID %d", tileY, tileX, worldPosition.mapID)
         end
 
         local gridX = (worldPosition.worldY - tile.originX) / tile.gridStep
@@ -2691,20 +2701,20 @@ if LibNavMesh.DEBUG then
 
         local viewerTileX = floor(32 - worldPosition.worldY / TILE_SIZE)
         local viewerTileY = floor(32 - worldPosition.worldX / TILE_SIZE)
-        print(string.format("LibNavMesh: UIMapID=%d mapID=%d local x=%.6f y=%.6f", uiMapID, worldPosition.mapID, uiMapPosition.x, uiMapPosition.y))
-        print(string.format("LibNavMesh: worldX=%.3f worldY=%.3f candidate tile=adt_%d_%d.obj", worldPosition.worldX, worldPosition.worldY, viewerTileX, viewerTileY))
+        print(format("LibNavMesh: UIMapID=%d mapID=%d local x=%.6f y=%.6f", uiMapID, worldPosition.mapID, uiMapPosition.x, uiMapPosition.y))
+        print(format("LibNavMesh: worldX=%.3f worldY=%.3f candidate tile=adt_%d_%d.obj", worldPosition.worldX, worldPosition.worldY, viewerTileX, viewerTileY))
 
         local mapTiles = compiledTiles[worldPosition.mapID]
         local compiledTile = mapTiles and mapTiles[viewerTileX .. "_" .. viewerTileY]
         if compiledTile then
-            print(string.format("LibNavMesh: tile data loaded; terrain triangles=%d/%d", compiledTile.triangleCount, compiledTile.triangleSlots))
+            print(format("LibNavMesh: tile data loaded; terrain triangles=%d/%d", compiledTile.triangleCount, compiledTile.triangleSlots))
         else
             print("LibNavMesh: candidate tile data is not loaded.")
         end
 
         local roundTripPosition = GetUIMapPosition(worldPosition, uiMapID)
         if roundTripPosition then
-            print(string.format("LibNavMesh: world-to-local round-trip delta x=%+.8f y=%+.8f", roundTripPosition.x - uiMapPosition.x, roundTripPosition.y - uiMapPosition.y))
+            print(format("LibNavMesh: world-to-local round-trip delta x=%+.8f y=%+.8f", roundTripPosition.x - uiMapPosition.x, roundTripPosition.y - uiMapPosition.y))
         else
             print("LibNavMesh: world-to-local round trip is unavailable for this UI map.")
         end
@@ -2764,15 +2774,15 @@ if LibNavMesh.DEBUG then
             if leg >= #waypoints then
                 local handle, errorCode, message = LibNavMesh.ShowPath(CreatePathHandle(route))
                 if not handle then
-                    print(string.format("LibNavMesh path %d: overlay failed: %s: %s", debugPath.id, tostring(errorCode), tostring(message)))
+                    print(format("LibNavMesh path %d: overlay failed: %s: %s", debugPath.id, tostring(errorCode), tostring(message)))
                     return
                 end
                 debugPath.display = handle
                 debugPath.route = route
-                print(string.format("LibNavMesh path %d: routed %d legs, %d points, %.1f yd planar in %.0f ms. Open the World Map to view it.",
+                print(format("LibNavMesh path %d: routed %d legs, %d points, %.1f yd planar in %.0f ms. Open the World Map to view it.",
                     debugPath.id, #waypoints - 1, #route, routeLength, DebugProfileStop() - startedAt))
                 if mode ~= "async" then
-                    print(string.format("LibNavMesh path %d: %s search took %.0f ms without frame scheduling; %d coroutine yields.",
+                    print(format("LibNavMesh path %d: %s search took %.0f ms without frame scheduling; %d coroutine yields.",
                         debugPath.id, mode, searchMilliseconds, yields))
                 end
                 return
@@ -2784,7 +2794,7 @@ if LibNavMesh.DEBUG then
                 end
 
                 if not legPath then
-                    print(string.format("LibNavMesh path %d: leg %d -> %d failed: %s: %s", debugPath.id, leg, leg + 1, tostring(errorCode), tostring(message)))
+                    print(format("LibNavMesh path %d: leg %d -> %d failed: %s: %s", debugPath.id, leg, leg + 1, tostring(errorCode), tostring(message)))
                     return
                 end
 
@@ -2801,7 +2811,7 @@ if LibNavMesh.DEBUG then
             if mode == "async" then
                 LibNavMesh.FindPathAsync(waypoints[leg], waypoints[leg + 1], nil, FinishLeg, function(expanded, distanceToGoal)
                     if token == debugPath.refreshToken then
-                        print(string.format("LibNavMesh path %d: leg %d/%d: searched %d triangles; search point %.0f yd from goal (straight line); %.1f s elapsed...",
+                        print(format("LibNavMesh path %d: leg %d/%d: searched %d triangles; search point %.0f yd from goal (straight line); %.1f s elapsed...",
                             debugPath.id, leg, #waypoints - 1, expanded, distanceToGoal, (DebugProfileStop() - startedAt) / 1000))
                     end
                 end)
@@ -2811,13 +2821,13 @@ if LibNavMesh.DEBUG then
                 if mode == "sync" then
                     legPath, errorCode, message = LibNavMesh.FindPath(waypoints[leg], waypoints[leg + 1])
                 else
-                    local thread = coroutineCreate(function() return FindPathCore(waypoints[leg], waypoints[leg + 1], nil, true, true) end)
+                    local thread = cocreate(function() return FindPathCore(waypoints[leg], waypoints[leg + 1], nil, true, true) end)
                     while true do
-                        local ok, result, code, diagnostic = coroutineResume(thread)
+                        local ok, result, code, diagnostic = coresume(thread)
                         if not ok then
                             errorCode, message = "SEARCH_FAILED", tostring(result)
                             break
-                        elseif coroutineStatus(thread) == "dead" then
+                        elseif costatus(thread) == "dead" then
                             legPath, errorCode, message = result, code, diagnostic
                             break
                         end
@@ -2828,7 +2838,7 @@ if LibNavMesh.DEBUG then
                 FinishLeg(legPath, errorCode, message)
             end
         end
-        print(string.format("LibNavMesh path %d: routing %d legs...", debugPath.id, #waypoints - 1))
+        print(format("LibNavMesh path %d: routing %d legs...", debugPath.id, #waypoints - 1))
         RouteLeg(1)
     end
 
@@ -2849,13 +2859,13 @@ if LibNavMesh.DEBUG then
     --- Handle the "path" family of debug commands.
     --- @param arguments string[] Whitespace-separated arguments after "path".
     local function HandleDebugPathCommand(arguments)
-        local action = (arguments[1] or ""):lower()
+        local action = lower(arguments[1] or "")
         if action == "new" then
             local debugPath = { id = nextDebugPathID, waypoints = {}, closed = false, mode = "async" }
             nextDebugPathID = nextDebugPathID + 1
             debugPaths[debugPath.id] = debugPath
             currentDebugPath = debugPath
-            print(string.format("LibNavMesh path %d created and selected. Add waypoints with /libnavmesh path add [uiMapId] [x] [y].", debugPath.id))
+            print(format("LibNavMesh path %d created and selected. Add waypoints with /libnavmesh path add [uiMapId] [x] [y].", debugPath.id))
         elseif action == "add" then
             local debugPath = currentDebugPath
             if not debugPath then
@@ -2864,7 +2874,7 @@ if LibNavMesh.DEBUG then
             end
 
             if debugPath.closed then
-                print(string.format("LibNavMesh path %d is closed. Use /libnavmesh path new to start another path.", debugPath.id))
+                print(format("LibNavMesh path %d is closed. Use /libnavmesh path new to start another path.", debugPath.id))
                 return
             end
 
@@ -2906,22 +2916,22 @@ if LibNavMesh.DEBUG then
 
             local mapID, worldPosition = GetWorldPosFromMapPos(uiMapID, CreateVector2D(x, y))
             if not mapID or not worldPosition then
-                print(string.format("LibNavMesh path: UI map %d has no world position for (%.4f, %.4f).", uiMapID, x, y))
+                print(format("LibNavMesh path: UI map %d has no world position for (%.4f, %.4f).", uiMapID, x, y))
                 return
             end
 
             local waypoint = { mapID = mapID, worldX = worldPosition.x, worldY = worldPosition.y }
             if #debugPath.waypoints > 0 and debugPath.waypoints[1].mapID ~= mapID then
-                print(string.format("LibNavMesh path: waypoint is on map %d but path %d is on map %d; cross-map paths are not supported.", mapID, debugPath.id, debugPath.waypoints[1].mapID))
+                print(format("LibNavMesh path: waypoint is on map %d but path %d is on map %d; cross-map paths are not supported.", mapID, debugPath.id, debugPath.waypoints[1].mapID))
                 return
             end
 
             debugPath.waypoints[#debugPath.waypoints + 1] = waypoint
-            print(string.format("LibNavMesh path %d: waypoint %d = map %d worldX=%.3f worldY=%.3f tile=adt_%d_%d",
+            print(format("LibNavMesh path %d: waypoint %d = map %d worldX=%.3f worldY=%.3f tile=adt_%d_%d",
                 debugPath.id, #debugPath.waypoints, mapID, waypoint.worldX, waypoint.worldY,
                 floor(32 - waypoint.worldY / TILE_SIZE), floor(32 - waypoint.worldX / TILE_SIZE)))
         elseif action == "mode" then
-            local mode = (arguments[2] or ""):lower()
+            local mode = lower(arguments[2] or "")
             if (mode ~= "async" and mode ~= "sync" and mode ~= "sliced") or #arguments ~= 2 then
                 print("Usage: /libnavmesh path mode <async|sync|sliced>")
                 return
@@ -2929,7 +2939,7 @@ if LibNavMesh.DEBUG then
             local debugPath = ResolveDebugPath()
             if debugPath then
                 debugPath.mode = mode
-                print(string.format("LibNavMesh path %d: routing mode %s applies to the next routing.", debugPath.id, mode))
+                print(format("LibNavMesh path %d: routing mode %s applies to the next routing.", debugPath.id, mode))
                 if mode ~= "async" then
                     print("LibNavMesh path: this mode runs in one frame and may freeze the client or hit the script time limit.")
                 end
@@ -2940,10 +2950,10 @@ if LibNavMesh.DEBUG then
             if not debugPath then
                 print("LibNavMesh path: no path selected. Use /libnavmesh path new first.")
             elseif not index or index ~= floor(index) or index < 1 or index > #debugPath.waypoints then
-                print(string.format("Usage: /libnavmesh path remove [index]  (path %d has %d waypoints)", debugPath.id, #debugPath.waypoints))
+                print(format("Usage: /libnavmesh path remove [index]  (path %d has %d waypoints)", debugPath.id, #debugPath.waypoints))
             else
-                table.remove(debugPath.waypoints, index)
-                print(string.format("LibNavMesh path %d: removed waypoint %d; %d remaining.", debugPath.id, index, #debugPath.waypoints))
+                tremove(debugPath.waypoints, index)
+                print(format("LibNavMesh path %d: removed waypoint %d; %d remaining.", debugPath.id, index, #debugPath.waypoints))
                 HideDebugPath(debugPath)
             end
         elseif action == "close" then
@@ -2954,14 +2964,14 @@ if LibNavMesh.DEBUG then
                     return
                 end
                 debugPath.closed = true
-                print(string.format("LibNavMesh path %d closed with %d waypoints.", debugPath.id, #debugPath.waypoints))
+                print(format("LibNavMesh path %d closed with %d waypoints.", debugPath.id, #debugPath.waypoints))
                 RefreshDebugPath(debugPath)
             end
         elseif action == "select" then
             local debugPath = ResolveDebugPath(arguments[2])
             if debugPath then
                 currentDebugPath = debugPath
-                print(string.format("LibNavMesh path %d selected.", debugPath.id))
+                print(format("LibNavMesh path %d selected.", debugPath.id))
             end
         elseif action == "delete" then
             local debugPath = ResolveDebugPath(arguments[2])
@@ -2971,22 +2981,22 @@ if LibNavMesh.DEBUG then
                 if currentDebugPath == debugPath then
                     currentDebugPath = nil
                 end
-                print(string.format("LibNavMesh path %d deleted.", debugPath.id))
+                print(format("LibNavMesh path %d deleted.", debugPath.id))
             end
         elseif action == "dump" then
             local debugPath = ResolveDebugPath(arguments[2])
             if debugPath then
-                print(string.format("LibNavMesh path %d: %d input waypoints", debugPath.id, #debugPath.waypoints))
+                print(format("LibNavMesh path %d: %d input waypoints", debugPath.id, #debugPath.waypoints))
                 for index, waypoint in ipairs(debugPath.waypoints) do
-                    print(string.format("input %d: %d %.17g %.17g", index, waypoint.mapID, waypoint.worldX, waypoint.worldY))
+                    print(format("input %d: %d %.17g %.17g", index, waypoint.mapID, waypoint.worldX, waypoint.worldY))
                 end
                 if debugPath.route then
-                    print(string.format("LibNavMesh path %d: %d route points", debugPath.id, #debugPath.route))
+                    print(format("LibNavMesh path %d: %d route points", debugPath.id, #debugPath.route))
                     for index, point in ipairs(debugPath.route) do
-                        print(string.format("route %d: %d %.17g %.17g", index, point.mapID, point.worldX, point.worldY))
+                        print(format("route %d: %d %.17g %.17g", index, point.mapID, point.worldX, point.worldY))
                     end
                 else
-                    print(string.format("LibNavMesh path %d: route is unavailable or still routing.", debugPath.id))
+                    print(format("LibNavMesh path %d: route is unavailable or still routing.", debugPath.id))
                 end
             end
         elseif action == "list" then
@@ -2995,10 +3005,10 @@ if LibNavMesh.DEBUG then
                 local debugPath = debugPaths[id]
                 if debugPath then
                     count = count + 1
-                    print(string.format("LibNavMesh path %d%s: %s, %d waypoints%s", id, debugPath == currentDebugPath and " (selected)" or "",
+                    print(format("LibNavMesh path %d%s: %s, %d waypoints%s", id, debugPath == currentDebugPath and " (selected)" or "",
                         debugPath.closed and "closed" or "open", #debugPath.waypoints, debugPath.display and ", displayed" or ""))
                     for index, waypoint in ipairs(debugPath.waypoints) do
-                        print(string.format("  %d: map %d worldX=%.3f worldY=%.3f", index, waypoint.mapID, waypoint.worldX, waypoint.worldY))
+                        print(format("  %d: map %d worldX=%.3f worldY=%.3f", index, waypoint.mapID, waypoint.worldX, waypoint.worldY))
                     end
                 end
             end
@@ -3025,9 +3035,9 @@ if LibNavMesh.DEBUG then
                 return
             end
 
-            local heightText = sample.height and string.format("%.3f", sample.height) or "unavailable"
-            local slopeText = sample.surfaceSlopeDegrees and string.format("%.2f", sample.surfaceSlopeDegrees) or "unavailable"
-            print(string.format(
+            local heightText = sample.height and format("%.3f", sample.height) or "unavailable"
+            local slopeText = sample.surfaceSlopeDegrees and format("%.2f", sample.surfaceSlopeDegrees) or "unavailable"
+            print(format(
                 "LibNavMesh: sample grid=(%.3f,%.3f) triangle=%d height=%s surface-slope=%s degrees present=%s",
                 sample.gridX,
                 sample.gridZ,
@@ -3036,8 +3046,8 @@ if LibNavMesh.DEBUG then
                 slopeText,
                 sample.present and "yes" or "no"
             ))
-        elseif message == "route" or message:match("^route%s") then
-            local argument = message:match("^route%s*(.-)%s*$"):lower()
+        elseif message == "route" or match(message, "^route%s") then
+            local argument = lower(match(message, "^route%s*(.-)%s*$"))
             local cost
             if argument == "" or argument == "planar" then
                 cost = LibNavMesh.PathCost.PLANAR_DISTANCE
@@ -3062,7 +3072,7 @@ if LibNavMesh.DEBUG then
             local path, errorCode, errorMessage = LibNavMesh.FindPath(origin, destination, cost)
             local findElapsedMilliseconds = DebugProfileStop() - startedAt
             if not path then
-                print(string.format("LibNavMesh route failed after %.3f ms: %s: %s", findElapsedMilliseconds, tostring(errorCode), tostring(errorMessage)))
+                print(format("LibNavMesh route failed after %.3f ms: %s: %s", findElapsedMilliseconds, tostring(errorCode), tostring(errorMessage)))
                 return
             end
 
@@ -3072,30 +3082,30 @@ if LibNavMesh.DEBUG then
             local success, overlayErrorCode, overlayErrorMessage = SetDebugPath(path)
             local overlayElapsedMilliseconds = DebugProfileStop() - overlayStartedAt
             if not success then
-                print(string.format("LibNavMesh overlay failed after %.3f ms: %s: %s", overlayElapsedMilliseconds, tostring(overlayErrorCode), tostring(overlayErrorMessage)))
+                print(format("LibNavMesh overlay failed after %.3f ms: %s: %s", overlayElapsedMilliseconds, tostring(overlayErrorCode), tostring(overlayErrorMessage)))
                 return
             end
-            print(string.format("LibNavMesh route: origin=(%.3f, %.3f) destination=(%.3f, %.3f)", origin.worldX, origin.worldY, destination.worldX, destination.worldY))
-            print(string.format("LibNavMesh route: cost=%s; FindPath=%.3f ms; full waypoints=%d; route segments=%d", cost, findElapsedMilliseconds, #waypoints, max(0, #waypoints - 1)))
-            print(string.format("LibNavMesh route: displayed waypoints=%d; displayed segments=%d; overlay=%.3f ms", #displayPath, max(0, #displayPath - 1), overlayElapsedMilliseconds))
+            print(format("LibNavMesh route: origin=(%.3f, %.3f) destination=(%.3f, %.3f)", origin.worldX, origin.worldY, destination.worldX, destination.worldY))
+            print(format("LibNavMesh route: cost=%s; FindPath=%.3f ms; full waypoints=%d; route segments=%d", cost, findElapsedMilliseconds, #waypoints, max(0, #waypoints - 1)))
+            print(format("LibNavMesh route: displayed waypoints=%d; displayed segments=%d; overlay=%.3f ms", #displayPath, max(0, #displayPath - 1), overlayElapsedMilliseconds))
 
             local uiMapID = GetBestMapForUnit("player")
             if uiMapID then
                 local startLocal = GetUIMapPosition(origin, uiMapID)
                 local endLocal = GetUIMapPosition(destination, uiMapID)
                 if startLocal and endLocal then
-                    print(string.format("LibNavMesh route: UIMapID=%d local origin=(%.6f, %.6f) destination=(%.6f, %.6f)", uiMapID, startLocal.x, startLocal.y, endLocal.x, endLocal.y))
+                    print(format("LibNavMesh route: UIMapID=%d local origin=(%.6f, %.6f) destination=(%.6f, %.6f)", uiMapID, startLocal.x, startLocal.y, endLocal.x, endLocal.y))
                 else
                     print("LibNavMesh route: world-to-local conversion unavailable for the player's current UI map.")
                 end
             end
             print("LibNavMesh route: fixture route set. Open the World Map to view it.")
-        elseif message == "path" or message:match("^path%s") then
+        elseif message == "path" or match(message, "^path%s") then
             local arguments = {}
-            for token in message:gmatch("%S+") do
+            for token in gmatch(message, "%S+") do
                 arguments[#arguments + 1] = token
             end
-            table.remove(arguments, 1)
+            tremove(arguments, 1)
             HandleDebugPathCommand(arguments)
         elseif message == "clear" then
             ClearDebugOverlay()
