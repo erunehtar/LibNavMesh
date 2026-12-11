@@ -199,3 +199,7 @@ installation, build, maps, and output directory:
 
 The C++ terrain converter, batch task, output schema, and build instructions are documented in [heightfield-compiler.md](./heightfield-compiler.md). Compiled Lua chunks belong under `data/<product>/<version>/<map>/`, matching their export's product, version, and map.
 
+
+## Path Search Optimization
+
+The running log of path-search performance work, with the benchmark routes, the baseline, and every experiment tried, is in [path-search-optimization.md](./path-search-optimization.md).

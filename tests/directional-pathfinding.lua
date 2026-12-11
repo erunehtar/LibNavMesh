@@ -11,6 +11,11 @@ debugprofilestop = function()
     clock = clock + 5
     return clock
 end
+local update
+-- The library aliases CreateFrame when it loads, so define the stub first.
+CreateFrame = function()
+    return { SetScript = function(_, _, handler) update = handler end }
+end
 assert(loadfile("LibNavMesh.lua"))("LibNavMesh")
 
 local function upvalue(fn, wanted)
@@ -360,10 +365,6 @@ expectPath(crossPoint(100, tileSpan - 3), crossPoint(100, tileSpan + 3), true)
 expectPath(crossPoint(100, tileSpan + 3), crossPoint(100, tileSpan - 3), true)
 expectPath(crossPoint(tileSpan + 3, 100), crossPoint(100, tileSpan + 3), true)
 
-local update
-CreateFrame = function()
-    return { SetScript = function(_, _, handler) update = handler end }
-end
 local asyncOrigin, asyncDestination = crossPoint(100, 100), crossPoint(tileSpan + 3, 150)
 local syncWaypoints = assert(library.GetPathWaypoints(assert(library.FindPath(asyncOrigin, asyncDestination))))
 local asyncWaypoints

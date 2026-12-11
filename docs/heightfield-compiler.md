@@ -31,7 +31,7 @@ The tool writes one Lua file per tile. Keep compiled chunks under `data/<product
 
 ## Current Tile Schema
 
-The compiler accepts terrain tiles with a 533.333-unit horizontal extent, a 257-by-257 coordinate lattice at 533.333/256-unit spacing, the checked four-pattern triangle topology, and at most 65,536 canonical triangle slots. It validates grid alignment, triangle mapping, duplicate slots, edge manifoldness, and fixed neighbor relationships; unsupported geometry fails explicitly.
+The compiler accepts terrain tiles with a 533.333-yard horizontal extent, a 257-by-257 coordinate lattice at 533.333/256-yard spacing, the checked four-pattern triangle topology, and at most 65,536 canonical triangle slots. It validates grid alignment, triangle mapping, duplicate slots, edge manifoldness, and fixed neighbor relationships; unsupported geometry fails explicitly.
 
 Each tile file calls `LibNavMesh.RegisterTile` with:
 
@@ -53,7 +53,7 @@ The packed height payload is 66,050 bytes per tile, plus 8,192 bytes for the ada
 
 Identical repeated tile registrations succeed so multiple embedded copies can coexist; conflicting data for the same map and tile is rejected. Embedded copies containing older generated tile data must be updated before they can register tiles with the current runtime.
 
-With Lua 5.1 available, run `lua tests\directional-pathfinding.lua` from the repository root to test walking constraints and holes, `lua tests\heuristic.lua` to check topology-bound consistency, `lua tests\adaptive-mesh.lua` to test adaptive traversal across resolution and tile boundaries, and `lua tests\debug-route.lua` to test debug route argument handling. The directional and adaptive tests also cover path smoothing. Run `lua tests\compiler-output.lua <generated-tile.lua> [expected-triangle-count]` to check the presence mask, adaptive partition, and merged-triangle slope and presence constraints.
+Desktop tests and benchmarks should use Lua 5.1, the language version of the game client; later versions have different number types and VM performance. Build a stock Lua 5.1.5 interpreter with `cmake -S tools\lua51 -B tools\lua51\build` and `cmake --build tools\lua51\build --config Release`, which downloads the official source, verifies its hash, and writes `tools\lua51\bin\lua51.exe`; the build and binary directories are ignored by Git. With Lua 5.1 available, run `lua tests\directional-pathfinding.lua` from the repository root to test walking constraints and holes, `lua tests\heuristic.lua` to check topology-bound consistency, `lua tests\adaptive-mesh.lua` to test adaptive traversal across resolution and tile boundaries, and `lua tests\debug-route.lua` to test debug route argument handling. The directional and adaptive tests also cover path smoothing. Run `lua tests\compiler-output.lua <generated-tile.lua> [expected-triangle-count]` to check the presence mask, adaptive partition, and merged-triangle slope and presence constraints.
 
 ## Adaptive Cell Merging
 
@@ -75,7 +75,7 @@ On adaptive maps the search prices each step through the point where the route c
 
 The finished route is smoothed before it is returned. A greedy pass walks forward from each waypoint and keeps the farthest later waypoint reachable by a straight segment, so most intermediate waypoints disappear. Reachability is not monotonic along a route, so one or more further passes retry every later waypoint, farthest first, until the route stops shrinking. A segment is walkable only if every leaf it crosses is checked exactly: the segment is split at each leaf's diagonals, every triangle it covers must be present, and the directional rule must allow the segment's heading, which takes one dot product per triangle. Segments cross tile seams freely, and a probe that overshoots a tile edge by a tiny amount is clamped back inside. In least-ascent mode a shortcut must also not cost more than the route it replaces, with ascent integrated along the segment. Smoothing therefore never lengthens a planar route or breaks the movement rules, and it can return a shorter route than the raw search.
 
-Smoothing the long Elwynn-to-Redridge route on a desktop reduced it from 1,146 to 23 waypoints and about 5,430 yd. Bends remain where steep terrain forces them. Desktop timings are not in-game timings.
+Smoothing the route from the Stormwind entrance to the south entrance of Blackrock Mountain on a desktop reduced it from 1,146 to 23 waypoints and about 5,430 yd. Bends remain where steep terrain forces them. Desktop timings are not in-game timings.
 
 After reloading the addon in game with debugging enabled, run `/libnavmesh sample` to see the candidate tile and whether its data registered, interpolate terrain height, and report triangle presence and the unsigned steepest surface angle. This diagnostic does not test pathfinding or confirm that a movement threshold matches gameplay.
 
