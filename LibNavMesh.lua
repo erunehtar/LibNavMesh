@@ -118,7 +118,6 @@ local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floatin
 local MAX_UPHILL_GRADIENT_SQUARED = tan(rad(50)) ^ 2
 local PATH_SMOOTH_PROBE_STEP = 0.0001 -- Yards past a leaf boundary used to identify the next leaf.
 local PATH_SMOOTH_TIE_TOLERANCE = 0.000001 -- Treat a segment this close to a triangle diagonal as lying on both triangles.
-local PATH_SMOOTH_MAX_REFINEMENTS = 4 -- Extra exhaustive smoothing passes over an already smoothed route.
 local PATH_SMOOTH_SEAM_TOLERANCE = 0.01 -- Grid units a probe may overshoot a tile edge and still count as inside it.
 local PATH_SMOOTH_YIELD_INTERVAL = 500 -- Segment tests between yields of a sliced search.
 local PATH_BOUNDARY_TOLERANCE = 0.0001 -- Yards within which a segment is treated as lying on a leaf boundary line.
@@ -2269,21 +2268,14 @@ local function SmoothPass(path, mapTiles, context, exhaustive)
 end
 
 --- Drop waypoints that a straight, walkable segment makes unnecessary.
---- The first pass is fast but can stop at a blocked probe; repeat passes try every later waypoint until the route stops shrinking.
+--- The first pass is fast but can stop at a blocked probe; a second pass tries every later waypoint.
+--- A further exhaustive pass cannot shrink the route: each waypoint's farthest walkable successor is still a candidate, and every candidate past it already failed.
 --- @param path LibNavMesh.Waypoints Route waypoints.
 --- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
 --- @param context LibNavMesh.SearchContext Query state, for yielding.
 --- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
 local function SmoothPath(path, mapTiles, context)
-    path = SmoothPass(path, mapTiles, context)
-    for _ = 1, PATH_SMOOTH_MAX_REFINEMENTS do
-        local refined = SmoothPass(path, mapTiles, context, true)
-        if #refined >= #path then
-            break
-        end
-        path = refined
-    end
-    return path
+    return SmoothPass(SmoothPass(path, mapTiles, context), mapTiles, context, true)
 end
 
 --- Find a terrain route across the compiled tiles of one map.

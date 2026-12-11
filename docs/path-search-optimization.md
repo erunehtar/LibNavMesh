@@ -35,6 +35,7 @@ In game, the reference measurement is this macro, with debugging enabled locally
 | --- | --- | --- | --- | --- |
 | stormwind-blackrock | -9143.166, 376.158 | -7952.633, -1139.558 | medium | Stormwind front entrance (Elwynn Forest) to the south entrance of Blackrock Mountain (Burning Steppes); tiles `adt_31_49` to `adt_34_46`. The default benchmark route. |
 | plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | unreachable | North of Eastern Plaguelands to the south of Stranglethorn Vale; tiles `adt_38_25` to `adt_31_58`. Unreachable on terrain alone, most likely because the Dun Algaz pass runs through placed objects. |
+| stratholme-thandol | 3278.867, -3379.094 | -2238.133, -2454.267 | long | North of Eastern Plaguelands to Thandol Span (Wetlands); tiles `adt_38_25` to `adt_36_36`. A reachable long route. |
 
 More routes (short, long, cross-tile, unreachable) will be added when needed.
 
@@ -218,6 +219,18 @@ Results on the regenerated data:
 
 The earlier northern-route timings were taken while a compile was running, so part of that difference is load. A new compiler test checks that the hub masks are consistent along every edge; it caught a dangling-reference bug in the first version that silently dropped edges from the reachability pass.
 
+### Single Exhaustive Smoothing Pass (2026-12-11)
+
+On the reachable long route `stratholme-thandol`, the desktop query took about 325 ms: abstract search 72 ms, 86 refinement searches 117 ms, smoothing 131 ms. Smoothing ran a greedy pass (2,229 to 81 points, 18 ms), then repeated exhaustive passes until the route stopped shrinking (81 to 68 points, 66 ms; then 68 to 68, 50 ms). A second exhaustive pass can never shrink the route: from each kept waypoint, the farthest walkable later waypoint found by the first exhaustive pass is still a candidate, and every candidate beyond it was already tested and blocked. Smoothing now runs one greedy and one exhaustive pass, with identical output.
+
+| Query | Before | After |
+| --- | --- | --- |
+| stratholme-thandol, desktop (benchmark, sliced) | 0.395 s | 0.338 s, same route (7,400.508 yd, 68 points) |
+| Same, in game (sync) | 690 ms | 598 ms |
+| stormwind-blackrock, desktop | 0.190 s | 0.187 s, same route |
+
+Both routes pass the fine-mesh validation with no violations. The long route now spends about 120 ms in refinement, 87 ms in smoothing (mostly the exhaustive pass: 2,763 segment tests over 81 points) and 75 ms in the abstract search.
+
 ## Idea Backlog
 
 - Flatten per-tile caches (gradients, centroids, steepness) into flat arrays or precomputed compiler output.
@@ -225,7 +238,8 @@ The earlier northern-route timings were taken while a compile was running, so pa
 - Reduce the node count further, for example by merging more terrain into larger convex regions.
 - Off-mesh links (flight paths, portals, hearthstone) as extra abstract-graph edges.
 - A second hierarchy level or landmark (ALT) heuristic for long routes; the abstract search is now the largest phase.
-- Faster refinement (fewer, larger refinement searches) and smoothing.
+- Faster refinement: precompute intra-cluster routes offline (disk cost) or use fewer, larger refinement searches.
+- Cheaper exhaustive smoothing, for example a bounded look-ahead, measured against walking time.
 - Replace heights with per-leaf steepness and uphill-direction data, and use a denser string encoding than `\ddd` escapes.
 - Better heuristics, such as landmark (ALT) lower bounds, or bounded-suboptimal search with smoothing to recover quality.
 - Micro-optimizations: inline hot helpers, avoid closures and callbacks in the inner loop, and cheaper heap and closed-set storage.
