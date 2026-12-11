@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -13,12 +14,12 @@
 #include <mutex>
 #include <queue>
 #include <regex>
+#include <unordered_map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
-#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -908,6 +909,7 @@ constexpr double kEdgePruneAllowance = 2.0; // Yards by which a route through an
 constexpr double kEdgePruneFactor = 0.03; // Fraction of a dropped edge's cost that such a route may also exceed it by.
 constexpr double kGraphCostScale = 8.0; // Stored intra-cluster costs are in eighths of a yard.
 constexpr unsigned int kGraphMaxCost = 65534;
+constexpr int kReachabilityHubs = 16; // Largest strongly connected entrance groups whose reachability each entrance records.
 
 // Neighbor type, cell X/Z offset, and doubled edge midpoint per triangle type and side (runtime FIND_PATH_NEIGHBORS).
 constexpr int kNeighbors[kTriangleTypeCount][3][5] = {
@@ -977,6 +979,95 @@ struct GraphTileView
     std::vector<int> leafIndex; // Canonical triangle ID to leaf index, or -1.
 };
 
+constexpr std::chrono::seconds kProgressInterval{10}; // Least time between two progress lines of one phase.
+
+// Format a duration in seconds as "45s", "3m 05s" or "1h 02m".
+std::string FormatDuration(double seconds)
+{
+    const long long total = static_cast<long long>(std::llround(std::max(0.0, seconds)));
+    std::ostringstream text;
+    if (total >= 3600)
+    {
+        text << total / 3600 << "h " << std::setw(2) << std::setfill('0') << total % 3600 / 60 << 'm';
+    }
+    else if (total >= 60)
+    {
+        text << total / 60 << "m " << std::setw(2) << std::setfill('0') << total % 60 << 's';
+    }
+    else
+    {
+        text << total << 's';
+    }
+    return text.str();
+}
+
+// Thread-safe progress of a phase over a known number of items, printed at most every kProgressInterval with an estimate
+// of the remaining time from the average time per finished item.
+class Progress
+{
+public:
+    Progress(std::string label, std::size_t total) : label_(std::move(label)), total_(total), start_(Clock::now()), lastReport_(start_)
+    {
+        std::cout << label_ << ": " << total_ << " items\n" << std::flush;
+    }
+
+    void Advance()
+    {
+        const std::size_t done = ++done_;
+        const Clock::time_point now = Clock::now();
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (done >= total_ || now - lastReport_ < kProgressInterval)
+        {
+            return;
+        }
+        lastReport_ = now;
+        const double elapsed = Seconds(now);
+        std::cout << "  " << label_ << ": " << done << '/' << total_ << " (" << done * 100 / total_ << "%), "
+            << FormatDuration(elapsed) << " elapsed, ";
+        // Parallel workers finish their first items together, so wait for a full round and a few percent before estimating.
+        if (done >= std::max<std::size_t>(std::thread::hardware_concurrency(), 1) && done * 20 >= total_)
+        {
+            const double remaining = elapsed / static_cast<double>(done) * static_cast<double>(total_ - done);
+            std::cout << "about " << FormatDuration(remaining) << " left\n" << std::flush;
+        }
+        else
+        {
+            std::cout << "estimating time left\n" << std::flush;
+        }
+    }
+
+    void Finish()
+    {
+        std::cout << "  " << label_ << ": done in " << FormatDuration(Seconds(Clock::now())) << '\n' << std::flush;
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    double Seconds(Clock::time_point now) const
+    {
+        return std::chrono::duration<double>(now - start_).count();
+    }
+
+    std::string label_;
+    std::size_t total_;
+    std::atomic<std::size_t> done_{0};
+    Clock::time_point start_;
+    Clock::time_point lastReport_;
+    std::mutex mutex_;
+};
+
+// Run one step of the map graph build, reporting how long it took.
+template <typename Step>
+void RunGraphStep(const char* name, Step step)
+{
+    const auto start = std::chrono::steady_clock::now();
+    std::cout << name << "...\n" << std::flush;
+    step();
+    std::cout << "  " << name << ": done in "
+        << FormatDuration(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()) << '\n' << std::flush;
+}
+
 class MapGraphBuilder
 {
 public:
@@ -1002,11 +1093,12 @@ public:
 
     void Build()
     {
-        CollectLeaves();
-        CollectPortals();
-        CollectEntrances();
-        ComputeIntraClusterCosts();
-        EncodeTiles();
+        RunGraphStep("Collecting leaves", [&]() { CollectLeaves(); });
+        RunGraphStep("Collecting portals", [&]() { CollectPortals(); });
+        RunGraphStep("Grouping cluster entrances", [&]() { CollectEntrances(); });
+        RunGraphStep("Computing intra-cluster costs", [&]() { ComputeIntraClusterCosts(); });
+        RunGraphStep("Computing hub reachability", [&]() { ComputeHubReachability(); });
+        RunGraphStep("Encoding cluster graphs", [&]() { EncodeTiles(); });
     }
 
 private:
@@ -1019,6 +1111,7 @@ private:
     std::map<int, std::vector<int>> clusterLeaves_;
     std::map<int, std::vector<int>> clusterEntrances_;
     std::map<int, std::vector<std::vector<std::pair<int, std::uint16_t>>>> clusterEdges_;
+    std::unordered_map<int, std::pair<std::uint16_t, std::uint16_t>> hubMasks_; // Entrance portal: hubs it reaches, hubs reaching it.
 
     static std::int64_t LeafKey(const GraphTileView& view, int triangle)
     {
@@ -1366,8 +1459,10 @@ private:
         }
         std::vector<int> touched;
         std::size_t represented = 0;
+        Progress progress("  Border runs", groups.size());
         for (auto& entry : groups)
         {
+            progress.Advance();
             const int clusters[2] = {std::get<0>(entry.first), std::get<1>(entry.first)};
             std::vector<BorderPortal>& list = entry.second;
             std::sort(list.begin(), list.end(), [](const BorderPortal& p, const BorderPortal& q) { return p.along < q.along; });
@@ -1421,6 +1516,7 @@ private:
                 distance[touchedIndex] = std::numeric_limits<double>::infinity();
             }
         }
+        progress.Finish();
         std::cout << "Entrances: " << represented << " border portals represented by another entrance\n";
     }
 
@@ -1433,16 +1529,8 @@ private:
             clusterEdges_[entry.first].resize(entry.second.size());
         }
 
-        std::unordered_map<int, std::vector<int>> clusterLeaves;
-        for (std::size_t index = 0; index < leaves_.size(); ++index)
-        {
-            if (clusterEntrances_.count(leaves_[index].cluster) != 0)
-            {
-                clusterLeaves[leaves_[index].cluster].push_back(static_cast<int>(index));
-            }
-        }
-
         std::atomic<std::size_t> nextCluster{0};
+        Progress progress("  Clusters", clusters.size());
         std::mutex errorMutex;
         std::string error;
         const auto worker = [&]()
@@ -1458,13 +1546,14 @@ private:
             {
                 for (std::size_t item = nextCluster++; item < clusters.size(); item = nextCluster++)
                 {
+                    progress.Advance();
                     const int cluster = clusters[item];
                     const std::vector<int>& entrances = clusterEntrances_.at(cluster);
                     std::vector<std::vector<std::pair<int, std::uint16_t>>>& edges = clusterEdges_.at(cluster);
                     const std::size_t count = entrances.size();
 
                     local.clear();
-                    for (int leafIndex : clusterLeaves.at(cluster))
+                    for (int leafIndex : clusterLeaves_.at(cluster))
                     {
                         for (std::size_t link = leafPortalStart_[leafIndex]; link < leafPortalStart_[leafIndex + 1]; ++link)
                         {
@@ -1600,10 +1689,177 @@ private:
         {
             thread.join();
         }
+        progress.Finish();
         if (!error.empty())
         {
             Fail("intra-cluster cost computation failed: " + error);
         }
+    }
+
+    // Number strongly connected components with an iterative Tarjan search; returns each node's component.
+    static std::vector<int> StronglyConnectedComponents(const std::vector<std::vector<int>>& out, int& componentCount)
+    {
+        const int count = static_cast<int>(out.size());
+        std::vector<int> order(count, -1);
+        std::vector<int> low(count, 0);
+        std::vector<int> component(count, -1);
+        std::vector<int> stack;
+        std::vector<char> onStack(count, 0);
+        std::vector<std::pair<int, std::size_t>> calls;
+        int nextOrder = 0;
+        componentCount = 0;
+        for (int root = 0; root < count; ++root)
+        {
+            if (order[root] != -1)
+            {
+                continue;
+            }
+            order[root] = low[root] = nextOrder++;
+            stack.push_back(root);
+            onStack[root] = 1;
+            calls.push_back({root, 0});
+            while (!calls.empty())
+            {
+                auto& [node, next] = calls.back();
+                if (next < out[node].size())
+                {
+                    const int target = out[node][next++];
+                    if (order[target] == -1)
+                    {
+                        order[target] = low[target] = nextOrder++;
+                        stack.push_back(target);
+                        onStack[target] = 1;
+                        calls.push_back({target, 0});
+                    }
+                    else if (onStack[target])
+                    {
+                        low[node] = std::min(low[node], order[target]);
+                    }
+                    continue;
+                }
+
+                const int finished = node;
+                if (low[finished] == order[finished])
+                {
+                    int member;
+                    do
+                    {
+                        member = stack.back();
+                        stack.pop_back();
+                        onStack[member] = 0;
+                        component[member] = componentCount;
+                    } while (member != finished);
+                    ++componentCount;
+                }
+                calls.pop_back();
+                if (!calls.empty())
+                {
+                    low[calls.back().first] = std::min(low[calls.back().first], low[finished]);
+                }
+            }
+        }
+        return component;
+    }
+
+    // Steep terrain makes many moves one-way, so reachability is directed. The largest strongly connected groups of
+    // entrances become hubs, and each entrance records which hubs it can reach and which hubs can reach it. A query whose
+    // origin reaches a hub that reaches its destination is certain to have a route; otherwise every route avoids all hubs.
+    void ComputeHubReachability()
+    {
+        std::unordered_map<int, int> nodeOf;
+        std::vector<int> portalOf;
+        std::vector<std::vector<int>> out;
+        const auto node = [&](int portal)
+        {
+            const auto [entry, inserted] = nodeOf.emplace(portal, static_cast<int>(portalOf.size()));
+            if (inserted)
+            {
+                portalOf.push_back(portal);
+                out.emplace_back();
+            }
+            return entry->second;
+        };
+        for (const auto& [cluster, entrances] : clusterEntrances_)
+        {
+            const auto& edges = clusterEdges_.at(cluster);
+            for (std::size_t source = 0; source < entrances.size(); ++source)
+            {
+                const int from = node(entrances[source]);
+                for (const auto& edge : edges[source])
+                {
+                    // Number the target first: numbering a new node grows out, which would invalidate out[from].
+                    const int to = node(entrances[edge.first]);
+                    out[from].push_back(to);
+                }
+            }
+        }
+
+        const int count = static_cast<int>(out.size());
+        std::vector<std::vector<int>> in(count);
+        for (int from = 0; from < count; ++from)
+        {
+            for (int to : out[from])
+            {
+                in[to].push_back(from);
+            }
+        }
+        int componentCount = 0;
+        const std::vector<int> component = StronglyConnectedComponents(out, componentCount);
+        std::vector<int> sizes(componentCount, 0);
+        for (int index = 0; index < count; ++index)
+        {
+            ++sizes[component[index]];
+        }
+        std::vector<int> ranked(componentCount);
+        for (int index = 0; index < componentCount; ++index)
+        {
+            ranked[index] = index;
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [&](int left, int right) { return sizes[left] > sizes[right]; });
+
+        std::vector<std::uint16_t> reaches(count, 0);
+        std::vector<std::uint16_t> reachedBy(count, 0);
+        std::vector<int> seen(count, -1);
+        std::size_t hubNodes = 0;
+        const int hubCount = std::min(kReachabilityHubs, componentCount);
+        for (int hub = 0; hub < hubCount; ++hub)
+        {
+            const std::uint16_t bit = static_cast<std::uint16_t>(1u << hub);
+            hubNodes += sizes[ranked[hub]];
+            for (int direction = 0; direction < 2; ++direction)
+            {
+                const std::vector<std::vector<int>>& adjacency = direction == 0 ? out : in;
+                std::vector<std::uint16_t>& masks = direction == 0 ? reachedBy : reaches;
+                const int stamp = hub * 2 + direction;
+                std::vector<int> queue;
+                for (int index = 0; index < count; ++index)
+                {
+                    if (component[index] == ranked[hub])
+                    {
+                        seen[index] = stamp;
+                        queue.push_back(index);
+                    }
+                }
+                for (std::size_t head = 0; head < queue.size(); ++head)
+                {
+                    masks[queue[head]] |= bit;
+                    for (int next : adjacency[queue[head]])
+                    {
+                        if (seen[next] != stamp)
+                        {
+                            seen[next] = stamp;
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+        for (int index = 0; index < count; ++index)
+        {
+            hubMasks_[portalOf[index]] = {reaches[index], reachedBy[index]};
+        }
+        std::cout << "Reachability: " << count << " entrances in " << componentCount << " strongly connected groups; "
+            << hubCount << " hubs hold " << hubNodes << " entrances\n";
     }
 
     static void PutU16(std::vector<std::uint8_t>& bytes, unsigned int value)
@@ -1628,8 +1884,9 @@ private:
         std::size_t largestCluster = 0;
         for (GraphTileView& view : views_)
         {
-            // Layout: 16 uint32 cluster offsets, then per cluster: uint16 entrance count, uint32 portal keys, and per
-            // entrance a uint16 edge count followed by (uint16 target entrance index, uint16 cost in eighths of a yard).
+            // Layout: 16 uint32 cluster offsets, then per cluster: uint16 entrance count, uint32 portal keys, per entrance
+            // uint16 hubs it reaches and uint16 hubs reaching it, and per entrance a uint16 edge count followed by
+            // (uint16 target entrance index, uint16 cost in eighths of a yard).
             std::vector<std::uint8_t>& bytes = view.tile->clusterGraph;
             bytes.assign(kClustersPerTile * 4, 0);
             const int tileIndex = view.tile->tileY * 64 + view.tile->tileX;
@@ -1655,6 +1912,12 @@ private:
                 for (int portal : entrances->second)
                 {
                     PutU32(bytes, portals_[portal].key);
+                }
+                for (int portal : entrances->second)
+                {
+                    const auto& masks = hubMasks_.at(portal);
+                    PutU16(bytes, masks.first);
+                    PutU16(bytes, masks.second);
                 }
                 const auto& edges = clusterEdges_.at(cluster);
                 for (const auto& row : edges)
@@ -1711,6 +1974,7 @@ void CompileMap(const Options& options)
     std::vector<std::string> errors(inputs.size());
     std::vector<char> empty(inputs.size(), 0);
     std::atomic<std::size_t> nextInput{0};
+    Progress progress("Compiling tiles", inputs.size());
     const auto worker = [&]()
     {
         for (std::size_t index = nextInput++; index < inputs.size(); index = nextInput++)
@@ -1718,6 +1982,7 @@ void CompileMap(const Options& options)
             try
             {
                 tiles[index] = CompileTile(inputs[index]);
+                progress.Advance();
             }
             catch (const std::exception& exception)
             {
@@ -1742,6 +2007,7 @@ void CompileMap(const Options& options)
     {
         thread.join();
     }
+    progress.Finish();
     for (const std::string& error : errors)
     {
         if (!error.empty())
@@ -1765,14 +2031,17 @@ void CompileMap(const Options& options)
 
     MapGraphBuilder(compiled).Build();
 
+    Progress writing("Writing tiles", compiled.size());
     for (const CompiledTile& tile : compiled)
     {
+        writing.Advance();
         const fs::path output = options.mapOutput / ("tile_" + std::to_string(tile.tileY) + "_" + std::to_string(tile.tileX) + ".lua");
         const fs::path temporary = output.string() + ".tmp";
         WriteLuaFile(temporary, options, tile);
         fs::rename(temporary, output);
-        std::cout << "Output: " << output.string() << '\n';
+        std::cout << "Output: " << output.string() << '\n' << std::flush;
     }
+    writing.Finish();
     std::cout << "Compiled " << compiled.size() << " tiles\n";
 }
 

@@ -4,7 +4,7 @@
         {
             "label": "Compile all exported terrain tiles",
             "type": "process",
-            "command": "powershell.exe",
+            "command": "pwsh",
             "args": [
                 "-NoProfile",
                 "-ExecutionPolicy",

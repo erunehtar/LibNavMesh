@@ -34,6 +34,7 @@ In game, the reference measurement is this macro, with debugging enabled locally
 | Name | Origin (worldX, worldY) | Destination (worldX, worldY) | Class | Notes |
 | --- | --- | --- | --- | --- |
 | stormwind-blackrock | -9143.166, 376.158 | -7952.633, -1139.558 | medium | Stormwind front entrance (Elwynn Forest) to the south entrance of Blackrock Mountain (Burning Steppes); tiles `adt_31_49` to `adt_34_46`. The default benchmark route. |
+| plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | unreachable | North of Eastern Plaguelands to the south of Stranglethorn Vale; tiles `adt_38_25` to `adt_31_58`. Unreachable on terrain alone, most likely because the Dun Algaz pass runs through placed objects. |
 
 More routes (short, long, cross-tile, unreachable) will be added when needed.
 
@@ -96,6 +97,7 @@ Each entry records the idea, the change, the measurements against the previous b
 | 2026-12-11 | Hierarchy prototype, centroid costs | — | — | 7,014.4 yd | Rejected: wrong corridor |
 | 2026-12-11 | Hierarchy prototype, portal graph, 32-cell clusters | 0.088 s | 13,036 | 5,408.720 yd | Promising; see below |
 | 2026-12-11 | Hierarchical search in the library, full Azeroth data | 0.144–0.175 s (313 ms in game) | 16,800 | 5,410.462 yd | Adopted; see below |
+| 2026-12-11 | Reachability hubs, unreachable plaguelands-stranglethorn | 226 s → 38 ms | 4.97 M → 5,785 | `NO_PATH` | Adopted; see below |
 
 Weighted A* (multiplying the heuristic in the heap score; scratch copy, not committed) gives up to about four times fewer seconds with smoothed routes within about 1% of the optimum, but expansions plateau above 120,000 because the search still floods the dead end before turning. It remains a cheap fallback and may combine with a hierarchy; it is not adopted on its own yet.
 
@@ -170,7 +172,7 @@ Mutual reachability with 2 yd / 3% pruning was adopted: it is correct by constru
 | Query memory retained | — | +4.5 MiB (sampled peak +20.2 MiB) |
 | Fine-mesh validation | pass | pass (21,657 samples, no violations) |
 
-The flat portal search, used when a map lacks cluster graphs or the hierarchy finds no route, takes 6.96 s for the same route (608,700 expansions, 5,405.7 yd), more than twice the old leaf search. Unreachable destinations currently pay for both searches; offline connected components would answer them immediately.
+The flat portal search, used when a map lacks cluster graphs or the hierarchy finds no route, takes 6.96 s for the same route (608,700 expansions, 5,405.7 yd), more than twice the old leaf search. Unreachable destinations paid for both searches; see [Reachability Hubs](#reachability-hubs-2026-12-11).
 
 **Data size.** Graph totals: Azeroth 494,472 entrances and 4.0 M edges (18.1 MB binary), Kalimdor 691,838 and 5.2 M (23.9 MB), map 2991 25,948 and 153 k (0.7 MB). Because every byte is written as a `\ddd` escape, the tile files grow much more than the binary size:
 
@@ -181,13 +183,47 @@ The flat portal search, used when a map lacks cluster graphs or the hierarchy fi
 | 2991 | 9.5 MB | 12.5 MB |
 | Total | 521.1 MB | 696.3 MB (+34%) |
 
+### Reachability Hubs (2026-12-11)
+
+A long route from the north of Eastern Plaguelands (3278.867, -3379.094) to the south of Stranglethorn Vale (-14244.513, 325.602) hit the script time limit in game. On the desktop the abstract search exhausted 62,000 entrances in about 1 s and found no route, then the flat fallback searched 4.9 million portals for 225 s before also returning `NO_PATH`. The route is genuinely unreachable with terrain alone: from the same origin, Arathi Highlands and the Wetlands route, but Dun Morogh does not. The most likely cause is the pass at Dun Algaz between the Wetlands and Loch Modan, which runs through placed objects that the compiler does not include yet; this cuts the northern Eastern Kingdoms off from the south.
+
+Unreachable queries needed a fast answer. Measurements over the abstract graphs (entrances as nodes, intra-cluster edges):
+
+| Map | Entrances | Strongly connected groups | Single-entrance groups | Largest groups |
+| --- | --- | --- | --- | --- |
+| Azeroth | 247,236 | 117,673 | 112,178 | 34,697; 32,048; 13,366; 7,634 |
+| Kalimdor | 345,919 | 175,781 | 168,078 | 87,890; 18,521; 5,649 |
+
+Most groups are single entrances on steep slopes, which can be walked down but not up. No group dominates, so a "main component" scheme does not work: with only the largest group as reference, proving `NO_PATH` could still require searching up to 170,000 entrances. Using the K largest groups as hubs (random entrance pairs, desktop analysis):
+
+| Map | Hubs | Pairs proven connected by a hub | Pairs connected without any hub | Search to prove `NO_PATH`: p99 / max |
+| --- | --- | --- | --- | --- |
+| Azeroth | 1 | 700 of 4,000 | 351 | 162,882 / 164,150 |
+| Azeroth | 4 | 1,002 | 9 | 3,978 / 9,700 |
+| Azeroth | 16 | 1,063 | 1 | 680 / 3,300 |
+| Azeroth | 32 | 1,020 | 0 | 398 / 1,392 |
+| Kalimdor | 16 | 1,160 | 0 | 766 / 3,486 |
+
+Sixteen hubs were adopted: two 16-bit masks per entrance, 18.9 MB more on disk in total (+2.7%). A query first combines the masks of the entrances reached by the endpoint floods. If no hub links them, any route must avoid every hub, so the search skips hub entrances and stays small. The flat fallback no longer runs after the hierarchy fails.
+
+Results on the regenerated data:
+
+| Query | Before | After |
+| --- | --- | --- |
+| Eastern Plaguelands to Stranglethorn Vale (unreachable), desktop | 226 s | 38 ms |
+| Same, in game (async) | over 220 s, stopped | 116 ms |
+| Eastern Plaguelands to Arathi Highlands, desktop | 0.85 s | 0.35 s |
+| Eastern Plaguelands to the Wetlands, desktop | 1.0 s | 0.44 s |
+| stormwind-blackrock, desktop | 0.17 s | 0.19 s, same route |
+
+The earlier northern-route timings were taken while a compile was running, so part of that difference is load. A new compiler test checks that the hub masks are consistent along every edge; it caught a dangling-reference bug in the first version that silently dropped edges from the reachability pass.
+
 ## Idea Backlog
 
 - Flatten per-tile caches (gradients, centroids, steepness) into flat arrays or precomputed compiler output.
 - Precompute leaf adjacency and portal geometry offline instead of walking leaf edges at query time.
 - Reduce the node count further, for example by merging more terrain into larger convex regions.
 - Off-mesh links (flight paths, portals, hearthstone) as extra abstract-graph edges.
-- Offline connected components, so unreachable destinations return `NO_PATH` without searching.
 - A second hierarchy level or landmark (ALT) heuristic for long routes; the abstract search is now the largest phase.
 - Faster refinement (fewer, larger refinement searches) and smoothing.
 - Replace heights with per-leaf steepness and uphill-direction data, and use a denser string encoding than `\ddd` escapes.

@@ -91,31 +91,33 @@ foreach ($map in $maps) {
     $mapPath = Join-Path (Join-Path (Join-Path $DataRoot $map.Product) $map.Version) $map.Map
     [System.IO.Directory]::CreateDirectory($mapPath) | Out-Null
     Write-Host "Compiling $($map.Product) $($map.Version) $($map.Map): $($map.Tiles.Count) tiles"
-    # The map is compiled in one run so the cluster graph can follow portals across tile borders.
+    # The map is compiled in one run so the cluster graph can follow portals across tile seams. Its output is streamed so
+    # progress shows while it runs; Output lines name the generated scripts and are collected for the manifest.
+    $scripts = [System.Collections.Generic.List[string]]::new()
     $ErrorActionPreference = 'Continue'
-    $result = @(& $compiler --map-input (Split-Path -Parent $map.Tiles[0].FullName) --map-output $mapPath --map-id $map.MapID `
-        --source-product $map.Product --source-build $map.Version 2>&1)
+    & $compiler --map-input (Split-Path -Parent $map.Tiles[0].FullName) --map-output $mapPath --map-id $map.MapID `
+        --source-product $map.Product --source-build $map.Version 2>&1 | ForEach-Object {
+        $text = [string] $_
+        if ($text -match '^Output: (.+)$') {
+            $scripts.Add([System.IO.Path]::GetFileName($Matches[1]))
+        }
+        elseif ($text -match '^Skipping empty terrain tile: (.+)$') {
+            Write-Warning "Skipping empty terrain tile: $($Matches[1])"
+            $empty++
+        }
+        else {
+            Write-Host "  $text"
+        }
+    }
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     if ($exitCode -ne 0) {
-        throw "Failed to compile $($map.Map) (exit $exitCode):`n$($result -join "`n")"
+        throw "Failed to compile $($map.Map) (exit $exitCode); see the compiler output above."
     }
-    $scripts = @(
-        foreach ($line in $result) {
-            $text = [string] $line
-            if ($text -match '^Output: (.+)$') {
-                [System.IO.Path]::GetFileName($Matches[1])
-            }
-            elseif ($text -match '^Skipping empty terrain tile: (.+)$') {
-                Write-Warning "Skipping empty terrain tile: $($Matches[1])"
-                $empty++
-            }
-        }
-    )
     $total += $scripts.Count
     $manifests += [PSCustomObject]@{
         Path = Join-Path $mapPath 'tiles.xml'
-        Entries = $scripts
+        Entries = @($scripts)
         Product = $map.Product
         Version = $map.Version
         Map = $map.Map

@@ -102,7 +102,7 @@ local function checkBlock(x, z, parentLevel)
 end
 checkBlock(0, 0, 7)
 
--- A map compile adds the cluster graph: 16 cluster offsets, then per cluster its entrance portal keys and edge lists.
+-- A map compile adds the cluster graph: 16 cluster offsets, then per cluster its entrance portal keys, hub masks, and edge lists.
 local entrances, edges = 0, 0
 if tile.clusterGraph then
     local data = tile.clusterGraph
@@ -113,6 +113,26 @@ if tile.clusterGraph then
     local function u32(offset)
         local a, b, c, d = string.byte(data, offset + 1, offset + 4)
         return a + b * 256 + c * 65536 + d * 16777216
+    end
+    -- Whether every bit of a 16-bit mask is also set in another, and how many bits two masks share.
+    local function contains(outer, inner)
+        for _ = 1, 16 do
+            if inner % 2 == 1 and outer % 2 == 0 then
+                return false
+            end
+            outer, inner = math.floor(outer / 2), math.floor(inner / 2)
+        end
+        return true
+    end
+    local function shared(left, right)
+        local count = 0
+        for _ = 1, 16 do
+            if left % 2 == 1 and right % 2 == 1 then
+                count = count + 1
+            end
+            left, right = math.floor(left / 2), math.floor(right / 2)
+        end
+        return count
     end
     local expectedOffset = 64
     for cluster = 0, 15 do
@@ -129,6 +149,13 @@ if tile.clusterGraph then
             keys[key] = true
             offset = offset + 4
         end
+        local reaches, reachedBy = {}, {}
+        for index = 0, count - 1 do
+            reaches[index], reachedBy[index] = u16(offset), u16(offset + 2)
+            -- Hubs are disjoint strongly connected groups, so an entrance belongs to at most one.
+            assert(shared(reaches[index], reachedBy[index]) <= 1, "entrance belongs to more than one hub")
+            offset = offset + 4
+        end
         for source = 0, count - 1 do
             local edgeCount = u16(offset)
             offset = offset + 2
@@ -136,6 +163,8 @@ if tile.clusterGraph then
                 local target, cost = u16(offset), u16(offset + 2)
                 assert(target < count and target ~= source, "edge target out of range")
                 assert(cost >= 1 and cost <= 65534, "edge cost out of range")
+                assert(contains(reaches[source], reaches[target]), "edge source must reach every hub its target reaches")
+                assert(contains(reachedBy[target], reachedBy[source]), "edge target must be reached from every hub reaching its source")
                 offset = offset + 4
             end
             edges = edges + edgeCount

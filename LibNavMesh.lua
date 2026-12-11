@@ -189,6 +189,7 @@ local CLUSTERS_PER_AXIS = TILE_CELLS_PER_AXIS / CLUSTER_CELLS
 local CLUSTERS_PER_TILE = CLUSTERS_PER_AXIS * CLUSTERS_PER_AXIS
 local CLUSTER_GRAPH_HEADER_BYTES = CLUSTERS_PER_TILE * 4
 local CLUSTER_COST_SCALE = 1 / 8 -- Yards per unit of a stored intra-cluster cost.
+local CLUSTER_HUB_BITS = 16 -- Reachability hubs recorded per cluster entrance.
 
 --- Route optimization criteria for FindPath.
 --- @enum LibNavMesh.PathCost
@@ -1451,6 +1452,37 @@ local function ReadUInt16(data, offset)
     return low + high * 256
 end
 
+--- Combine two hub masks.
+--- @param left integer Mask of up to CLUSTER_HUB_BITS bits.
+--- @param right integer Mask of up to CLUSTER_HUB_BITS bits.
+--- @return integer union Bits set in either mask.
+local function UnionHubMasks(left, right)
+    local union, value = 0, 1
+    for _ = 1, CLUSTER_HUB_BITS do
+        local leftBit, rightBit = left % 2, right % 2
+        if leftBit == 1 or rightBit == 1 then
+            union = union + value
+        end
+        left, right, value = (left - leftBit) / 2, (right - rightBit) / 2, value * 2
+    end
+    return union
+end
+
+--- Report whether two hub masks share a bit.
+--- @param left integer Mask of up to CLUSTER_HUB_BITS bits.
+--- @param right integer Mask of up to CLUSTER_HUB_BITS bits.
+--- @return boolean shared Whether some bit is set in both masks.
+local function HubMasksIntersect(left, right)
+    while left > 0 and right > 0 do
+        local leftBit, rightBit = left % 2, right % 2
+        if leftBit == 1 and rightBit == 1 then
+            return true
+        end
+        left, right = (left - leftBit) / 2, (right - rightBit) / 2
+    end
+    return false
+end
+
 --- Read a little-endian unsigned 32-bit integer.
 --- @param data string Packed bytes.
 --- @param offset integer Zero-based byte offset.
@@ -1602,7 +1634,7 @@ local function CollectSearchPortals(context, leafKey, leaf)
                 local nextSegment = segment + 1
                 local fineX = horizontal and (leafX + (deltaX > 0 and size or -1)) or segment
                 local fineZ = horizontal and segment or (leafZ + (deltaZ > 0 and size or -1))
-                local neighborTile, neighborTileIndex = tile, tileIndex
+                local neighborTile, neighborTileIndex = tile, tileIndex --- @type LibNavMesh.CompiledHeightfieldTile?, integer
                 if fineX < 0 or fineX >= TILE_CELLS_PER_AXIS or fineZ < 0 or fineZ >= TILE_CELLS_PER_AXIS then
                     -- Increasing grid X is decreasing tileY; increasing grid Z is decreasing tileX.
                     local tileY, tileX = tile.tileY, tile.tileX
@@ -1697,12 +1729,12 @@ local function GetEntranceInfo(context, portalKey)
     local clusterA = tileIndex * CLUSTERS_PER_TILE + floor(leafZ / CLUSTER_CELLS) * CLUSTERS_PER_AXIS + floor(leafX / CLUSTER_CELLS)
 
     -- The owner's side is wholly covered by one neighbor leaf, so any fine cell across it identifies that leaf.
-    local clusterB = clusterA
+    local clusterB = clusterA --- @type integer?
     local deltaX, deltaZ = entry[2], entry[3]
     if deltaX ~= 0 or deltaZ ~= 0 then
         local fineX = deltaX > 0 and leafX + size or deltaX < 0 and leafX - 1 or leafX
         local fineZ = deltaZ > 0 and leafZ + size or deltaZ < 0 and leafZ - 1 or leafZ
-        local neighborTileIndex = tileIndex
+        local neighborTileIndex = tileIndex --- @type integer?
         if fineX < 0 or fineX >= TILE_CELLS_PER_AXIS or fineZ < 0 or fineZ >= TILE_CELLS_PER_AXIS then
             local tileY, tileX = tile.tileY, tile.tileX
             if fineX >= TILE_CELLS_PER_AXIS then
@@ -1786,7 +1818,7 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
         end
 
         local steep, gradientX, gradientZ = leaf.steep, leaf.gradientX, leaf.gradientZ
-        local keys, sides = leaf.portalKeys, leaf.portalSides
+        local keys, sides = leaf.portalKeys --[[@as integer[] ]], leaf.portalSides --[[@as integer[] ]]
         for index = 1, #keys do
             local node = keys[index]
             if sides[index] ~= enteredSide and not closed[node] then
@@ -1849,6 +1881,9 @@ end
 --- @field keys integer[] Entrance portal keys.
 --- @field indexOf table<integer, integer> Entrance index by portal key.
 --- @field rows integer[] Zero-based byte offset of each entrance's edge list.
+--- @field reaches integer[] Mask of the hubs each entrance can walk to.
+--- @field reachedBy integer[] Mask of the hubs that can walk to each entrance.
+--- @field inHub boolean[] Whether each entrance belongs to a hub.
 
 local clusterBlockCache = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, LibNavMesh.ClusterBlock>>
 
@@ -1874,10 +1909,17 @@ local function GetClusterBlock(tiles, cluster)
         local offset = ReadUInt32(data, localCluster * 4)
         local count = ReadUInt16(data, offset)
         offset = offset + 2
-        block = { keys = {}, indexOf = {}, rows = {} }
+        block = { keys = {}, indexOf = {}, rows = {}, reaches = {}, reachedBy = {}, inHub = {} }
         for index = 1, count do
             local key = ReadUInt32(data, offset)
             block.keys[index], block.indexOf[key] = key, index
+            offset = offset + 4
+        end
+        for index = 1, count do
+            local reaches, reachedBy = ReadUInt16(data, offset), ReadUInt16(data, offset + 2)
+            -- An entrance that reaches a hub and is reached from it belongs to that hub.
+            block.reaches[index], block.reachedBy[index] = reaches, reachedBy
+            block.inHub[index] = HubMasksIntersect(reaches, reachedBy)
             offset = offset + 4
         end
         for index = 1, count do
@@ -1895,9 +1937,10 @@ end
 --- @param destinationCluster integer Cluster containing the destination.
 --- @param fromOrigin table<integer, number> Costs from the origin to nodes of its cluster.
 --- @param toDestination table<integer, number> Costs from nodes of the destination's cluster to the destination.
+--- @param avoidHubs boolean Whether to skip hub entrances, which no route can use when no hub links the endpoints.
 --- @return integer[]? hops Nodes from the origin to the destination, or nil if the cluster graph has no route.
 --- @return integer[]? hopClusters Cluster in which each hop is walked, indexed by the hop's end.
-local function SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination)
+local function SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination, avoidHubs)
     local tiles, destination = context.tiles, context.destination
     local distance, parent, parentCluster, closed = { [FIND_PATH_ORIGIN] = 0 }, {}, {}, {}
     local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
@@ -1950,10 +1993,12 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
             local currentCost = distance[current]
             if current == FIND_PATH_ORIGIN then
                 local block = GetClusterBlock(tiles, originCluster)
-                for index = 1, block and #block.keys or 0 do
-                    local cost = fromOrigin[block.keys[index]]
-                    if cost then
-                        Relax(block.keys[index], cost, originCluster)
+                if block then
+                    for index = 1, #block.keys do
+                        local cost = fromOrigin[block.keys[index]]
+                        if cost and not (avoidHubs and block.inHub[index]) then
+                            Relax(block.keys[index], cost, originCluster)
+                        end
                     end
                 end
                 if originCluster == destinationCluster then
@@ -1973,13 +2018,16 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                     if cluster and (which == 1 or cluster ~= clusterA) then
                         block, data = GetClusterBlock(tiles, cluster)
                     end
-                    local index = block and block.indexOf[current]
-                    if index then
+                    local index = block and data and block.indexOf[current]
+                    if block and data and index then
                         local offset = block.rows[index]
-                        local keys = block.keys
+                        local keys, inHub = block.keys, block.inHub
                         for edgeOffset = offset + 2, offset + ReadUInt16(data, offset) * 4 - 2, 4 do
                             local targetLow, targetHigh, costLow, costHigh = byte(data, edgeOffset + 1, edgeOffset + 4)
-                            Relax(keys[targetLow + targetHigh * 256 + 1], currentCost + (costLow + costHigh * 256) * CLUSTER_COST_SCALE, cluster)
+                            local target = targetLow + targetHigh * 256 + 1
+                            if not (avoidHubs and inHub[target]) then
+                                Relax(keys[target], currentCost + (costLow + costHigh * 256) * CLUSTER_COST_SCALE, cluster)
+                            end
                         end
                     end
                     if cluster == destinationCluster and toDestination[current] then
@@ -2284,6 +2332,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     local tiles = compiledTilesByIndex[origin.mapID]
     local originLeafKey = (tile.tileY * 64 + tile.tileX) * TILE_TRIANGLE_SLOTS + originTriangleID
     local destinationLeafKey = (destinationTile.tileY * 64 + destinationTile.tileX) * TILE_TRIANGLE_SLOTS + destinationTriangleID
+    --- @type LibNavMesh.SearchContext
     local context = {
         tiles = tiles,
         leaves = {},
@@ -2302,7 +2351,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         expanded = 0,
         sliced = sliced,
         reportProgress = reportProgress,
-    } --- @type LibNavMesh.SearchContext
+    }
     local originLeaf = GetSearchLeaf(context, originLeafKey)
     local destinationLeaf = GetSearchLeaf(context, destinationLeafKey)
     if not originLeaf or not destinationLeaf then
@@ -2313,7 +2362,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     if originLeafKey ~= destinationLeafKey then
         CollectSearchPortals(context, destinationLeafKey, destinationLeaf)
         local enterable = false
-        local keys = destinationLeaf.portalKeys
+        local keys = destinationLeaf.portalKeys --[[@as integer[] ]]
         for index = 1, #keys do
             local portalKey = keys[index]
             local deltaX = destination.worldX - context.portalX[portalKey]
@@ -2333,38 +2382,73 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     if originLeafKey == destinationLeafKey then
         nodes = { FIND_PATH_ORIGIN, FIND_PATH_DESTINATION }
     elseif hierarchicalMaps[origin.mapID] then
-        local fromOrigin = SearchPortalGraph(context, originLeaf.cluster, false, FIND_PATH_ORIGIN)
-        local toDestination = SearchPortalGraph(context, destinationLeaf.cluster, true, FIND_PATH_DESTINATION)
-        local hops, hopClusters = SearchClusterGraph(context, originLeaf.cluster, destinationLeaf.cluster, fromOrigin, toDestination)
-        if hops then
-            -- Walk each hop with a portal search inside its cluster.
-            nodes = { FIND_PATH_ORIGIN }
-            for index = 2, #hops do
-                local from, to = hops[index - 1], hops[index]
-                if not context.endpoints[from] then
-                    EnsureSearchPortal(context, from)
-                end
-                if not context.endpoints[to] then
-                    EnsureSearchPortal(context, to)
-                end
-                local _, parent = SearchPortalGraph(context, hopClusters[to], false, from, to)
-                if not parent[to] then
-                    nodes = nil
+        local originCluster, destinationCluster = originLeaf.cluster, destinationLeaf.cluster
+        local fromOrigin = SearchPortalGraph(context, originCluster, false, FIND_PATH_ORIGIN)
+        local toDestination = SearchPortalGraph(context, destinationCluster, true, FIND_PATH_DESTINATION)
+
+        -- A route certainly exists when the origin reaches a hub that reaches the destination, or stays in one cluster.
+        local linked = false
+        if originCluster == destinationCluster then
+            for node in pairs(fromOrigin) do
+                if toDestination[node] then
+                    linked = true
                     break
                 end
-                local segment, node = {}, to
-                while node ~= from do
-                    segment[#segment + 1] = node
-                    node = parent[node]
+            end
+        end
+        if not linked then
+            local originReaches, destinationReachedBy = 0, 0
+            local originBlock = GetClusterBlock(tiles, originCluster)
+            if originBlock then
+                for index = 1, #originBlock.keys do
+                    if fromOrigin[originBlock.keys[index]] then
+                        originReaches = UnionHubMasks(originReaches, originBlock.reaches[index])
+                    end
                 end
-                for segmentIndex = #segment, 1, -1 do
-                    nodes[#nodes + 1] = segment[segmentIndex]
+            end
+            local destinationBlock = GetClusterBlock(tiles, destinationCluster)
+            if destinationBlock then
+                for index = 1, #destinationBlock.keys do
+                    if toDestination[destinationBlock.keys[index]] then
+                        destinationReachedBy = UnionHubMasks(destinationReachedBy, destinationBlock.reachedBy[index])
+                    end
                 end
+            end
+            linked = HubMasksIntersect(originReaches, destinationReachedBy)
+        end
+
+        -- Without a linking hub, any route avoids every hub, which bounds the search that proves there is none.
+        local hops, hopClusters = SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination, not linked)
+        if not hops or not hopClusters then
+            return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
+        end
+        -- Walk each hop with a portal search inside its cluster.
+        nodes = { FIND_PATH_ORIGIN }
+        for index = 2, #hops do
+            local from, to = hops[index - 1], hops[index]
+            if not context.endpoints[from] then
+                EnsureSearchPortal(context, from)
+            end
+            if not context.endpoints[to] then
+                EnsureSearchPortal(context, to)
+            end
+            local _, parent = SearchPortalGraph(context, hopClusters[to], false, from, to)
+            if not parent[to] then
+                nodes = nil
+                break
+            end
+            local segment, node = {}, to
+            while node ~= from do
+                segment[#segment + 1] = node
+                node = parent[node]
+            end
+            for segmentIndex = #segment, 1, -1 do
+                nodes[#nodes + 1] = segment[segmentIndex]
             end
         end
     end
     if not nodes then
-        -- No cluster graph, or the cluster graph found no route: search the whole map's portal graph.
+        -- No cluster graph, or a hop could not be walked inside its cluster: search the whole map's portal graph.
         local _, parent = SearchPortalGraph(context, nil, false, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
         if not parent[FIND_PATH_DESTINATION] then
             return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
@@ -2874,7 +2958,8 @@ if LibNavMesh.DEBUG then
                 end
 
                 if not legPath then
-                    print(format("LibNavMesh path %d: leg %d -> %d failed: %s: %s", debugPath.id, leg, leg + 1, tostring(errorCode), tostring(message)))
+                    print(format("LibNavMesh path %d: leg %d -> %d failed after %.0f ms: %s: %s", debugPath.id, leg, leg + 1,
+                        DebugProfileStop() - startedAt, tostring(errorCode), tostring(message)))
                     return
                 end
 
