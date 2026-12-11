@@ -399,6 +399,12 @@ end
 local adaptiveTile = makeFullTile(70, 31, 31)
 adaptiveTile.adaptiveLevelMap = string.rep("\0", 8192)
 assert(library.RegisterTile(adaptiveTile))
+local progressThread = coroutine.create(function()
+    return core(point(70, 20, 20), point(70, 200, 180), library.PathCost.PLANAR_DISTANCE, true, true)
+end)
+local progressOK, adaptiveExpanded, adaptiveDistance = coroutine.resume(progressThread)
+assert(progressOK and adaptiveExpanded == 300 and adaptiveDistance == 326.58829606012642)
+
 local concurrentCases = {
     { origin = point(70, 20, 20), destination = point(70, 200, 180), cost = library.PathCost.PLANAR_DISTANCE },
     { origin = point(70, 200, 20), destination = point(70, 20, 180), cost = library.PathCost.LEAST_ASCENT },

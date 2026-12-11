@@ -48,7 +48,9 @@ local coroutineResume = coroutine.resume
 local coroutineStatus = coroutine.status
 local error = error
 local floor = math.floor
+local format = string.format
 local huge = math.huge
+local ipairs = ipairs
 local max = math.max
 local min = math.min
 local pairs = pairs
@@ -127,6 +129,12 @@ local FIND_PATH_PATTERNS = {
     { { 0, 0 }, { 0, 2 }, { 1, 1 } },
     { { 0, 0 }, { 1, 1 }, { 2, 0 } },
 }
+local FIND_PATH_GRADIENT_DELTAS = {}
+for triangleType = 1, 4 do
+    local pattern = FIND_PATH_PATTERNS[triangleType]
+    local a, b, c = pattern[1], pattern[2], pattern[3]
+    FIND_PATH_GRADIENT_DELTAS[triangleType] = { b[1] - a[1], b[2] - a[2], c[1] - a[1], c[2] - a[2] }
+end
 -- Checkerboard sample offsets relative to the leaf's even-row, even-column origin.
 local FIND_PATH_HEIGHT_OFFSETS = {}
 for level = 0, 7 do
@@ -1209,8 +1217,7 @@ local function GetFindPathTriangleGradient(tile, triangleID)
     if cellX ~= leafX or cellZ ~= leafZ then
         return nil
     end
-    local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-    local a, b, c = pattern[1], pattern[2], pattern[3]
+    local deltas = FIND_PATH_GRADIENT_DELTAS[triangleType + 1]
     local sampleBase = cellZ * 257 + cellX
     local offsets = FIND_PATH_HEIGHT_OFFSETS[level][triangleType + 1]
     local heightA = GetHeightSampleByIndex(tile, sampleBase + offsets[1])
@@ -1220,10 +1227,10 @@ local function GetFindPathTriangleGradient(tile, triangleID)
         return nil
     end
 
-    local ax = (b[1] - a[1]) * tile.gridStep * size
-    local az = (b[2] - a[2]) * tile.gridStep * size
-    local bx = (c[1] - a[1]) * tile.gridStep * size
-    local bz = (c[2] - a[2]) * tile.gridStep * size
+    local ax = deltas[1] * tile.gridStep * size
+    local az = deltas[2] * tile.gridStep * size
+    local bx = deltas[3] * tile.gridStep * size
+    local bz = deltas[4] * tile.gridStep * size
     local determinant = ax * bz - bx * az
     local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
     local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
@@ -2179,8 +2186,10 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             currentTileNodeBase = current - currentTriangleID
             if current == originNode then
                 currentWorldX, currentWorldY = origin.worldX, origin.worldY
-            else
+            elseif sliced and expanded % 300 == 0 then
                 currentWorldX, currentWorldY = GetFindPathTriangleCentroid(currentTile, currentTriangleID)
+            else
+                currentWorldX, currentWorldY = nil, nil
             end
 
             if sliced and expanded % 300 == 0 then
@@ -2201,6 +2210,9 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
                     currentGradientX, currentGradientZ, currentSteep = gradientX, gradientZ, false
                     currentWorldX, currentWorldY = cameFrom[current][FIND_PATH_PREVIOUS_WORLD_X], cameFrom[current][FIND_PATH_PREVIOUS_WORLD_Y]
                 end
+            end
+            if currentWorldX == nil then
+                currentWorldX, currentWorldY = GetFindPathTriangleCentroid(currentTile, currentTriangleID)
             end
             if adaptive then
                 VisitAdaptiveNeighbors(mapTiles, currentTile, currentTriangleID, VisitNeighbor)
@@ -2903,7 +2915,6 @@ if LibNavMesh.DEBUG then
             print(string.format("LibNavMesh path %d: waypoint %d = map %d worldX=%.3f worldY=%.3f tile=adt_%d_%d",
                 debugPath.id, #debugPath.waypoints, mapID, waypoint.worldX, waypoint.worldY,
                 floor(32 - waypoint.worldY / TILE_SIZE), floor(32 - waypoint.worldX / TILE_SIZE)))
-            RefreshDebugPath(debugPath)
         elseif action == "mode" then
             local mode = (arguments[2] or ""):lower()
             if (mode ~= "async" and mode ~= "sync" and mode ~= "sliced") or #arguments ~= 2 then
@@ -2928,13 +2939,18 @@ if LibNavMesh.DEBUG then
             else
                 table.remove(debugPath.waypoints, index)
                 print(string.format("LibNavMesh path %d: removed waypoint %d; %d remaining.", debugPath.id, index, #debugPath.waypoints))
-                RefreshDebugPath(debugPath)
+                HideDebugPath(debugPath)
             end
         elseif action == "close" then
             local debugPath = ResolveDebugPath(arguments[2])
             if debugPath then
+                if #debugPath.waypoints < 2 then
+                    print(format("LibNavMesh path %d: add at least two waypoints before closing.", debugPath.id))
+                    return
+                end
                 debugPath.closed = true
                 print(string.format("LibNavMesh path %d closed with %d waypoints.", debugPath.id, #debugPath.waypoints))
+                RefreshDebugPath(debugPath)
             end
         elseif action == "select" then
             local debugPath = ResolveDebugPath(arguments[2])
