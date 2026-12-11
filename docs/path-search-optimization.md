@@ -231,6 +231,22 @@ On the reachable long route `stratholme-thandol`, the desktop query took about 3
 
 Both routes pass the fine-mesh validation with no violations. The long route now spends about 120 ms in refinement, 87 ms in smoothing (mostly the exhaustive pass: 2,763 segment tests over 81 points) and 75 ms in the abstract search.
 
+### Straight-Line Hops (2026-12-11)
+
+Before refining an abstract hop with a portal search, the query tests the straight segment between the hop's two points with the same exact walkability test as smoothing and verification; when it passes, the hop needs no search. Most hops cross open ground, but the remaining ones are on steep or broken terrain and cost the most.
+
+| Query | Before | After |
+| --- | --- | --- |
+| stratholme-thandol, refinement searches | 86 | 31 (29 hops, 2 endpoint floods) |
+| stratholme-thandol, desktop (benchmark, sliced) | 0.338 s, 7,400.508 yd, 68 points | 0.301 s, 7,408.561 yd (+0.11%), 66 points |
+| Same, in game (sync) | 598 ms | 559 ms |
+| stormwind-blackrock, refinement searches | 60 | 20 |
+| stormwind-blackrock, desktop | 0.187 s, 5,410.462 yd, 28 points | 0.163–0.176 s, 5,414.746 yd (+0.08%), 27 points |
+
+Routes are slightly longer because a straight hop pins the route to both entrance points, which gives smoothing different input. On the long route the remaining searches take 95 ms: the 29 blocked hops 70 ms (about 390 expansions each), the origin flood 15 ms and the destination flood 10 ms. Storing intra-cluster routes offline would remove the 70 ms at a disk cost; the first and last hops could also reuse the endpoint floods' parents instead of searching again.
+
+The benchmark's fine-mesh validation reported one uncovered sample on stormwind-blackrock. Compiled tile origins are up to 0.00065 yd off the 533⅓ yd grid, so a sample 0.0003 yd from a tile seam fell outside the tile the validator computed; points 0.001 yd away were present and allowed on both tiles. The validator now accepts a sample it cannot locate only when all four diagonal points 0.001 yd away are present and allowed.
+
 ## Idea Backlog
 
 - Flatten per-tile caches (gradients, centroids, steepness) into flat arrays or precomputed compiler output.
@@ -238,7 +254,7 @@ Both routes pass the fine-mesh validation with no violations. The long route now
 - Reduce the node count further, for example by merging more terrain into larger convex regions.
 - Off-mesh links (flight paths, portals, hearthstone) as extra abstract-graph edges.
 - A second hierarchy level or landmark (ALT) heuristic for long routes; the abstract search is now the largest phase.
-- Faster refinement: precompute intra-cluster routes offline (disk cost) or use fewer, larger refinement searches.
+- Faster refinement: precompute intra-cluster routes offline for hops whose straight line is blocked (disk cost), and reuse the endpoint floods for the first and last hops.
 - Cheaper exhaustive smoothing, for example a bounded look-ahead, measured against walking time.
 - Replace heights with per-leaf steepness and uphill-direction data, and use a denser string encoding than `\ddd` escapes.
 - Better heuristics, such as landmark (ALT) lower bounds, or bounded-suboptimal search with smoothing to recover quality.

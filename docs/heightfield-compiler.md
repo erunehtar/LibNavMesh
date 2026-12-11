@@ -88,7 +88,7 @@ Steep slopes make many moves one-way: a slope can be walked down but not up. Rea
 
 ### Query
 
-A query locates both endpoints, floods the origin's cluster forward and the destination's cluster backward over the portal graph to connect them to their entrances, and runs A* with a straight-line heuristic over the abstract graph. If a hub is reachable from an origin entrance and reaches a destination entrance, a route is certain and the search runs normally. Otherwise every route avoids all hubs, so the search skips hub entrances: it either finds such a route or fails after a few thousand entrances at most. Each abstract hop is then refined by an A* search over portals limited to that hop's cluster. Maps without cluster graphs, and the unexpected case of a hop that cannot be refined, use a flat A* over the whole portal graph instead.
+A query locates both endpoints, floods the origin's cluster forward and the destination's cluster backward over the portal graph to connect them to their entrances, and runs A* with a straight-line heuristic over the abstract graph. If a hub is reachable from an origin entrance and reaches a destination entrance, a route is certain and the search runs normally. Otherwise every route avoids all hubs, so the search skips hub entrances: it either finds such a route or fails after a few thousand entrances at most. Each abstract hop is then walked in a straight line when the segment between its two points passes the walkability test used for smoothing, and otherwise refined by an A* search over portals limited to that hop's cluster. Maps without cluster graphs, and the unexpected case of a hop that cannot be refined, use a flat A* over the whole portal graph instead.
 
 ### Smoothing and Verification
 

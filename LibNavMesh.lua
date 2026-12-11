@@ -2414,28 +2414,38 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         if not hops or not hopClusters then
             return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
         end
-        -- Walk each hop with a portal search inside its cluster.
+        -- Walk each hop in a straight line when that is allowed, otherwise with a portal search inside its cluster.
+        local endpoints, portalX, portalY = context.endpoints, context.portalX, context.portalY
         nodes = { FIND_PATH_ORIGIN }
         for index = 2, #hops do
             local from, to = hops[index - 1], hops[index]
-            if not context.endpoints[from] then
+            local fromEndpoint, toEndpoint = endpoints[from], endpoints[to]
+            if not fromEndpoint then
                 EnsureSearchPortal(context, from)
             end
-            if not context.endpoints[to] then
+            if not toEndpoint then
                 EnsureSearchPortal(context, to)
             end
-            local _, parent = SearchPortalGraph(context, hopClusters[to], false, from, to)
-            if not parent[to] then
-                nodes = nil
-                break
-            end
-            local segment, node = {}, to
-            while node ~= from do
-                segment[#segment + 1] = node
-                node = parent[node]
-            end
-            for segmentIndex = #segment, 1, -1 do
-                nodes[#nodes + 1] = segment[segmentIndex]
+            local fromX = fromEndpoint and fromEndpoint.worldX or portalX[from]
+            local fromY = fromEndpoint and fromEndpoint.worldY or portalY[from]
+            local toX = toEndpoint and toEndpoint.worldX or portalX[to]
+            local toY = toEndpoint and toEndpoint.worldY or portalY[to]
+            if IsSegmentWalkable(mapTiles, fromX, fromY, toX, toY) then
+                nodes[#nodes + 1] = to
+            else
+                local _, parent = SearchPortalGraph(context, hopClusters[to], false, from, to)
+                if not parent[to] then
+                    nodes = nil
+                    break
+                end
+                local segment, node = {}, to
+                while node ~= from do
+                    segment[#segment + 1] = node
+                    node = parent[node]
+                end
+                for segmentIndex = #segment, 1, -1 do
+                    nodes[#nodes + 1] = segment[segmentIndex]
+                end
             end
         end
     end

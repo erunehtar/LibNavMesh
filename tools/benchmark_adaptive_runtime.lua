@@ -13,6 +13,7 @@ local floor = math.floor
 local format = string.format
 local getupvalue = debug.getupvalue
 local huge = math.huge
+local ipairs = ipairs
 local lines = io.lines
 local loadfile = loadfile
 local max = math.max
@@ -36,6 +37,7 @@ local destination = {
     worldY = tonumber(arg[coordinateStart + 3]) or -1139.558,
 }
 local FINE_VALIDATION_STEP = 0.25
+local SEAM_NUDGES = { { 0.001, 0.001 }, { 0.001, -0.001 }, { -0.001, 0.001 }, { -0.001, -0.001 } } -- Diagonal offsets that leave any tile seam or corner on every side.
 
 local library = {}
 LibStub = setmetatable({ NewLibrary = function() return library end }, {
@@ -166,7 +168,20 @@ do
             if atCorner then
                 checked = checked - 1
             elseif not triangleID then
-                uncovered = uncovered + 1
+                -- Tile origins are not exactly on the 533⅓ yd grid, so a sample on a seam can fall a hair outside its tile;
+                -- such a sample counts only when every point a hair away diagonally is present and allowed.
+                local seamCovered = true
+                for _, nudge in ipairs(SEAM_NUDGES) do
+                    local nudged = { worldX = position.worldX + nudge[1], worldY = position.worldY + nudge[2] }
+                    local nudgedTile = compiledTiles[origin.mapID][floor(32 - nudged.worldY / (533 + 1 / 3)) .. "_" .. floor(32 - nudged.worldX / (533 + 1 / 3))]
+                    local nudgedID = nudgedTile and getContaining(nudgedTile, nudged)
+                    if not nudgedID or isDirectionAllowed(nudgedTile, nudgedID, dx, dy) ~= true then
+                        seamCovered = false
+                    end
+                end
+                if not seamCovered then
+                    uncovered = uncovered + 1
+                end
             elseif isDirectionAllowed(tile, triangleID, dx, dy) ~= true then
                 violations = violations + 1
                 if violations == 1 then
