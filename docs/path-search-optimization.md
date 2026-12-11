@@ -242,6 +242,7 @@ Before refining an abstract hop with a portal search, the query tests the straig
 | Same, in game (sync) | 598 ms | 559 ms |
 | stormwind-blackrock, refinement searches | 60 | 20 |
 | stormwind-blackrock, desktop | 0.187 s, 5,410.462 yd, 28 points | 0.163–0.176 s, 5,414.746 yd (+0.08%), 27 points |
+| Same, in game (sync) | 313 ms | 291 ms |
 
 Routes are slightly longer because a straight hop pins the route to both entrance points, which gives smoothing different input. On the long route the remaining searches take 95 ms: the 29 blocked hops 70 ms (about 390 expansions each), the origin flood 15 ms and the destination flood 10 ms. Storing intra-cluster routes offline would remove the 70 ms at a disk cost; the first and last hops could also reuse the endpoint floods' parents instead of searching again.
 
