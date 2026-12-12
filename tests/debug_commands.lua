@@ -1,15 +1,9 @@
-local library = {}
-LibStub = {
-    NewLibrary = function()
-        return library
-    end,
-}
+local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "support.lua")
 C_Map = {
     GetBestMapForUnit = function() return nil end,
     GetWorldPosFromMapPos = function(_, position) return 0, { x = position.x * 100, y = position.y * 100 } end,
 }
 CreateVector2D = function(x, y) return { x = x, y = y } end
-SlashCmdList = {}
 local clock = 0
 debugprofilestop = function() return clock end
 
@@ -19,27 +13,10 @@ print = function(message)
     messages[#messages + 1] = message
 end
 
-local file = assert(io.open("LibNavMesh.lua", "r"))
-local source = file:read("*a")
-file:close()
-local replacements
-source, replacements = source:gsub("LibNavMesh%.DEBUG = %a+", "LibNavMesh.DEBUG = true", 1)
-assert(replacements == 1)
-assert((loadstring or load)(source, "@LibNavMesh.lua"))("LibNavMesh")
+local library = support.loadLibrary({ debug = true })
 local realFindPath, realGetPathWaypoints = library.FindPath, library.GetPathWaypoints
 
-local calls = {}
 local hidden = 0
-library.FindPath = function(origin, destination, cost)
-    calls[#calls + 1] = { origin = origin, destination = destination, cost = cost }
-    return {}
-end
-library.GetPathWaypoints = function()
-    return {
-        { mapID = 0, worldX = -9117.619, worldY = -443.988 },
-        { mapID = 0, worldX = -9249.615, worldY = -505.066 },
-    }
-end
 library.ShowPath = function()
     return {}
 end
@@ -49,28 +26,6 @@ library.HidePath = function()
 end
 
 local command = assert(SlashCmdList.LIBNAVMESH)
-command("route")
-assert(#calls == 1 and calls[1].cost == library.PathCost.PLANAR_DISTANCE)
-local messageCount = #messages
-command("route planar")
-assert(#calls == 1 and hidden == 0)
-assert(messages[messageCount + 1] == "Usage: /libnavmesh route")
-command("route   ASCENT  ")
-assert(#calls == 1 and hidden == 0)
-assert(messages[#messages] == "Usage: /libnavmesh route")
-command("route ")
-assert(#calls == 2 and calls[2].cost == library.PathCost.PLANAR_DISTANCE)
-assert(calls[2].origin.worldX == calls[1].origin.worldX)
-assert(calls[2].destination.worldY == calls[1].destination.worldY)
-assert(hidden == 1)
-
-local reportedCost = false
-for _, message in ipairs(messages) do
-    if message:find("cost=PLANAR_DISTANCE", 1, true) then
-        reportedCost = true
-    end
-end
-assert(reportedCost)
 
 local pending
 library.GetPathWaypoints = function(path) return path end
@@ -159,15 +114,7 @@ command("path close 2")
 assert(messages[#messages - 1] == "LibNavMesh path 2: routed 1 legs, 2 points, 14.1 yd planar in 125 ms. Open the World Map to view it.")
 assert(messages[#messages] == "LibNavMesh path 2: sync search took 125 ms without frame scheduling; 0 coroutine yields.")
 
-local function upvalue(fn, wanted)
-    for index = 1, math.huge do
-        local name, value = debug.getupvalue(fn, index)
-        assert(name, "missing upvalue: " .. wanted)
-        if name == wanted then
-            return value, index
-        end
-    end
-end
+local upvalue = support.upvalue
 local handler = upvalue(command, "HandleDebugPathCommand")
 local refresh = upvalue(handler, "RefreshDebugPath")
 local originalCore, coreIndex = upvalue(refresh, "FindPathCore")
@@ -199,12 +146,7 @@ assert(messages[#messages]:find("forced sliced failure", 1, true))
 debug.setupvalue(refresh, coreIndex, originalCore)
 
 library.FindPath, library.GetPathWaypoints = realFindPath, realGetPathWaypoints
-assert(library.RegisterTile({
-    schemaVersion = 1, sourceProduct = "test", sourceBuild = "test", mapID = 0,
-    tileY = 31, tileX = 31, gridSide = 257, triangleSlots = 65536, triangleCount = 65536,
-    originX = 0, originZ = 0, gridStep = (533 + 1 / 3) / 256, heightMinimum = 0, heightScale = 1,
-    maxGridError = 0, heightSamples = string.rep("\0", 66050),
-}))
+assert(library.RegisterTile(support.flatTile({ heightScale = 1 })))
 local function routedPoints(mode, id)
     command("path new")
     command("path mode " .. mode)
@@ -229,4 +171,4 @@ for index, point in ipairs(syncPoints) do
 end
 
 print = originalPrint
-print("debug route command tests passed")
+print("debug command tests passed")

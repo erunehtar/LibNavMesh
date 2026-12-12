@@ -1,8 +1,9 @@
--- usage: lua tools\benchmark_pathfinding.lua <library.lua> <data-dir> <planar> <sync|sliced> <sample|none|trace> [trace-file] [originX originY goalX goalY]
+-- usage: lua tools\benchmarks\compare.lua <library.lua> <data-dir> <planar> <sync|sliced> <sample|none|trace> [trace-file] [originX originY goalX goalY]
 local assert = assert
 local clock = os.clock
 local collectgarbage = collectgarbage
 local create = coroutine.create
+local dofile = dofile
 local format = string.format
 local getinfo = debug.getinfo
 local getupvalue = debug.getupvalue
@@ -47,21 +48,9 @@ end
 local origin = { mapID = 0, worldX = coordinate(0, -9143.166), worldY = coordinate(1, 376.158) }
 local destination = { mapID = 0, worldX = coordinate(2, -7952.633), worldY = coordinate(3, -1139.558) }
 
-local library = {}
-LibStub = setmetatable({ NewLibrary = function() return library end }, { __call = function() return library end })
-C_Map = {}
-SlashCmdList = {}
-assert(loadfile(source))("LibNavMesh")
-
-local core
-for index = 1, huge do
-    local name, value = getupvalue(library.FindPath, index)
-    assert(name, "missing FindPathCore upvalue")
-    if name == "FindPathCore" then
-        core = value
-        break
-    end
-end
+local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
+local library = support.loadLibrary({ path = source })
+local core = support.upvalue(library.FindPath, "FindPathCore")
 local traceFile
 if tracePath then
     traceFile = assert(open(tracePath, "wb"))

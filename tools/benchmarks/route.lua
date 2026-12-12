@@ -1,5 +1,5 @@
--- Benchmark the adaptive layout through LibNavMesh's production pathfinder.
--- usage: lua tools\benchmark_adaptive_runtime.lua <data-dir> <adaptive|flat> [originX originY goalX goalY]
+-- Benchmark LibNavMesh's production pathfinder on compiled tiles and validate the route against the fine mesh.
+-- usage: lua tools\benchmarks\route.lua <data-dir> <adaptive|flat> [originX originY goalX goalY]
 -- adaptive uses the compiled cluster graph; flat drops it to measure the whole-map portal search fallback.
 local abs = math.abs
 local assert = assert
@@ -8,6 +8,7 @@ local clock = os.clock
 local collectgarbage = collectgarbage
 local ceil = math.ceil
 local create = coroutine.create
+local dofile = dofile
 local error = error
 local floor = math.floor
 local format = string.format
@@ -26,7 +27,7 @@ local status = coroutine.status
 local tonumber = tonumber
 local tostring = tostring
 
-local dataDirectory = assert(arg[1], "usage: benchmark_adaptive_runtime.lua <data-dir> <adaptive|flat> [coordinates]")
+local dataDirectory = assert(arg[1], "usage: route.lua <data-dir> <adaptive|flat> [coordinates]")
 local mode = assert(arg[2], "expected adaptive or flat mode")
 assert(mode == "adaptive" or mode == "flat", "mode must be adaptive or flat")
 local coordinateStart = 3
@@ -39,29 +40,9 @@ local destination = {
 local FINE_VALIDATION_STEP = 0.25
 local SEAM_NUDGES = { { 0.005, 0.005 }, { 0.005, -0.005 }, { -0.005, 0.005 }, { -0.005, -0.005 } } -- Diagonal offsets that clear any seam gap or corner on every side.
 
-local library = {}
-LibStub = setmetatable({ NewLibrary = function() return library end }, {
-    __call = function() return library end,
-})
-C_Map = {}
-SlashCmdList = {}
-assert(loadfile("LibNavMesh.lua"))("LibNavMesh")
-
---- @param fn function
---- @param wanted string
---- @return any
-local function upvalue(fn, wanted)
-    for index = 1, huge do
-        local name, value = getupvalue(fn, index)
-        if not name then
-            break
-        end
-        if name == wanted then
-            return value
-        end
-    end
-    error("missing pathfinding helper: " .. wanted)
-end
+local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
+local library = support.loadLibrary()
+local upvalue = support.upvalue
 
 local core = upvalue(library.FindPath, "FindPathCore")
 local compiledTiles = upvalue(library.RegisterTile, "compiledTiles")
@@ -134,15 +115,21 @@ print(format("  tiles %.3f s / %.1f MiB; query retained +%.1f MiB; sampled peak 
 
 do
     local getContaining = upvalue(core, "FindContainingTerrainTriangle")
-    local isDirectionAllowed = upvalue(upvalue(upvalue(core, "IsSegmentWalkable"), "IsSegmentInteriorWalkable"), "IsFindPathDirectionAllowed")
-    local getGradient = upvalue(isDirectionAllowed, "GetFindPathTriangleGradient")
-    local centroidCache = upvalue(upvalue(getContaining, "GetFindPathTriangleCentroid"), "findPathCentroidCache")
-    local gradientCache = upvalue(getGradient, "findPathGradientCache")
+    local getSearchLeaf = upvalue(core, "GetSearchLeaf")
+    local getGradient = upvalue(getSearchLeaf, "GetFindPathTriangleGradient")
+    local maxGradientSquared = upvalue(getSearchLeaf, "MAX_UPHILL_GRADIENT_SQUARED")
+    -- The engine's directional rule on one triangle; nil when the triangle has a missing height.
+    local function isDirectionAllowed(tile, triangleID, deltaWorldX, deltaWorldY)
+        local gradientX, gradientZ = getGradient(tile, triangleID)
+        if gradientX == nil then
+            return nil
+        end
+        return not (gradientX * gradientX + gradientZ * gradientZ > maxGradientSquared and gradientX * deltaWorldY + gradientZ * deltaWorldX > 0)
+    end
     local savedLayouts = {}
     for _, tile in pairs(compiledTiles[origin.mapID]) do
         savedLayouts[tile] = adaptiveLayouts[tile]
         adaptiveLayouts[tile] = nil
-        centroidCache[tile], gradientCache[tile] = nil, nil
     end
     local checked, violations, uncovered = 0, 0, 0
     for index = 2, #points do

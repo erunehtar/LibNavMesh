@@ -59,11 +59,11 @@ These are goals for future work, not additional guarantees of the current protot
 
 ### Reproducing pathfinding measurements
 
-`tools\benchmark_pathfinding.lua` loads the registered tiles and runs the production pathfinder without frame scheduling. It prints query timing and memory to stderr, and every waypoint with 17 significant digits to stdout. Compare stdout from the original and modified library using the same Lua runtime, tiles, and unrounded endpoint coordinates; the optional four coordinates follow the profiling argument. `sync` performs one unsliced search, while `sliced` resumes immediately after each yield and does not simulate frame delays.
+`tools\benchmarks\compare.lua` loads the registered tiles and runs the production pathfinder without frame scheduling. It prints query timing and memory to stderr, and every waypoint with 17 significant digits to stdout. Compare stdout from the original and modified library using the same Lua runtime, tiles, and unrounded endpoint coordinates; the optional four coordinates follow the profiling argument. `sync` performs one unsliced search, while `sliced` resumes immediately after each yield and does not simulate frame delays.
 
 ```powershell
-lua tools\benchmark_pathfinding.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync none > before.txt
-lua tools\benchmark_pathfinding.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync none > after.txt
+lua tools\benchmarks\compare.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync none > before.txt
+lua tools\benchmarks\compare.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync none > after.txt
 Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 ```
 
@@ -72,8 +72,8 @@ Use `sample` instead of `none` for Lua-instruction sampling. Sampling adds overh
 For a stronger differential check, use `trace` followed by a distinct output file for each run. Each trace records every heap insertion and removal, including node ID and the score at full precision; compare these files as well as stdout. Tracing adds substantial I/O overhead, so do not compare its query timings.
 
 ```powershell
-lua tools\benchmark_pathfinding.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync trace before.trace > before.txt
-lua tools\benchmark_pathfinding.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync trace after.trace > after.txt
+lua tools\benchmarks\compare.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync trace before.trace > before.txt
+lua tools\benchmarks\compare.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync trace after.trace > after.txt
 (Get-FileHash before.trace).Hash -eq (Get-FileHash after.trace).Hash
 ```
 

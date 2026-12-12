@@ -133,7 +133,7 @@ for level = 0, 7 do
 end
 
 -- Terrain sampling and walkability
-local TILE_ENDPOINT_GRID_TOLERANCE = 0.0001 -- Grid units a route endpoint may lie outside its tile grid.
+local TILE_ENDPOINT_GRID_TOLERANCE = 0.002 -- Grid units a route endpoint may lie outside its tile grid; covers seam gaps from tile origins up to 0.0013 yd off the tile grid.
 local PARALLEL_EPSILON = 0.000000000001 -- Below this, a denominator or slope difference counts as zero.
 local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floating-point rounding.
 local MAX_UPHILL_GRADIENT_SQUARED = tan(rad(50)) ^ 2 -- Squared gradient of the steepest walkable uphill slope, 50 degrees.
@@ -290,29 +290,12 @@ local adaptiveLevelMaps = setmetatable({}, { __mode = "k" }) --- @type table<Lib
 local mapTileCounts = {} --- @type table<integer, integer> Registered tiles per map ID.
 local mapClusterGraphCounts = {} --- @type table<integer, integer> Registered tiles with a cluster graph per map ID.
 local hierarchicalMaps = {} --- @type table<integer, boolean> Maps whose every registered tile has a cluster graph.
-local findPathCentroidCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>> Leaf centroids by tile and triangle ID.
-local findPathGradientCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>> Leaf gradients by tile and triangle ID.
 
 --- Check whether a value is a finite number.
 --- @param value any Number value to check.
 --- @return boolean isFinite True when the value is finite.
 local function IsFiniteNumber(value)
     return type(value) == "number" and value == value and value ~= huge and value ~= -huge
-end
-
---- Get the zero-based checkerboard height-sample index for a grid vertex.
---- @param gridX integer Exported X grid coordinate.
---- @param gridZ integer Exported Z grid coordinate.
---- @return integer? sampleIndex Zero-based sample index, or nil if the vertex is invalid.
-local function GetHeightSampleIndex(gridX, gridZ)
-    if gridX < 0 or gridX >= TILE_GRID_SIDE or gridZ < 0 or gridZ >= TILE_GRID_SIDE or (gridX + gridZ) % 2 ~= 0 then
-        return nil
-    end
-
-        if gridZ % 2 == 0 then
-        return floor(gridZ / 2) * TILE_HEIGHT_ROW_PAIR_SAMPLES + floor(gridX / 2)
-    end
-    return floor(gridZ / 2) * TILE_HEIGHT_ROW_PAIR_SAMPLES + TILE_HEIGHT_EVEN_ROW_SAMPLES + floor((gridX - 1) / 2)
 end
 
 --- Decode a height sample by its zero-based index.
@@ -331,20 +314,6 @@ local function GetHeightSampleByIndex(tile, sampleIndex)
         return nil
     end
     return tile.heightMinimum + encodedHeight * tile.heightScale
-end
-
---- Decode one height sample at an integer grid vertex.
---- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile containing the sample.
---- @param gridX integer Exported X grid coordinate.
---- @param gridZ integer Exported Z grid coordinate.
---- @return number? height Decoded exported height, or nil if the sample is absent.
-local function GetHeightSample(tile, gridX, gridZ)
-    local sampleIndex = GetHeightSampleIndex(gridX, gridZ)
-    if sampleIndex == nil then
-        return nil
-    end
-
-    return GetHeightSampleByIndex(tile, sampleIndex)
 end
 
 --- Return the adaptive level and aligned leaf origin for a fine cell.
@@ -1284,12 +1253,6 @@ end
 --- @return number? gradientX Height change per exported X unit, or nil if a height is missing.
 --- @return number? gradientZ Height change per exported Z unit.
 local function GetFindPathTriangleGradient(tile, triangleID)
-    local tileCache = findPathGradientCache[tile]
-    local gradient = tileCache and tileCache[triangleID]
-    if gradient then
-        return gradient[1], gradient[2]
-    end
-
     local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
     local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
     local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
@@ -1315,61 +1278,10 @@ local function GetFindPathTriangleGradient(tile, triangleID)
     local determinant = ax * bz - bx * az
     local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
     local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
-    if not tileCache then
-        tileCache = {}
-        findPathGradientCache[tile] = tileCache
-    end
-    tileCache[triangleID] = { gradientX, gradientZ }
     return gradientX, gradientZ
 end
 
---- Check walking direction on one triangle; steep downhill and level travel remain allowed.
---- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
---- @param triangleID integer Present canonical triangle ID.
---- @param deltaWorldX number Travel along WoW's vertical-on-map axis.
---- @param deltaWorldY number Travel along WoW's horizontal-on-map axis.
---- @return boolean? allowed Nil if the triangle has a missing height.
-local function IsFindPathDirectionAllowed(tile, triangleID, deltaWorldX, deltaWorldY)
-    local gradientX, gradientZ = GetFindPathTriangleGradient(tile, triangleID)
-    if gradientX == nil or gradientZ == nil then
-        return nil
-    end
-    local steep = gradientX * gradientX + gradientZ * gradientZ > MAX_UPHILL_GRADIENT_SQUARED
-    local uphill = gradientX * deltaWorldY + gradientZ * deltaWorldX > 0
-    return not (steep and uphill)
-end
-
---- Return world planar coordinates for the centroid of a canonical triangle.
---- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
---- @param triangleID integer Canonical triangle ID.
---- @return number worldX Vertical-on-map world coordinate.
---- @return number worldY Horizontal-on-map world coordinate.
-local function GetFindPathTriangleCentroid(tile, triangleID)
-    local centroidCache = findPathCentroidCache[tile]
-    local centroid = centroidCache and centroidCache[triangleID]
-    if centroid then
-        return centroid[1], centroid[2]
-    end
-
-    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
-    local _, leafX, leafZ, size = GetAdaptiveCell(tile, cellX, cellZ)
-    local gridX = leafX * 2 + FIND_PATH_CENTROID_X_SUM[triangleType + 1] / 3 * size
-    local gridZ = leafZ * 2 + FIND_PATH_CENTROID_Z_SUM[triangleType + 1] / 3 * size
-
-    local worldX = tile.originZ + gridZ * tile.gridStep
-    local worldY = tile.originX + gridX * tile.gridStep
-    if not centroidCache then
-        centroidCache = {}
-        findPathCentroidCache[tile] = centroidCache
-    end
-    centroidCache[triangleID] = { worldX, worldY }
-    return worldX, worldY
-end
-
---- Find a present triangle containing an endpoint.
+--- Find a present triangle containing an endpoint, preferring one whose heights are complete.
 --- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
 --- @param worldPosition LibNavMesh.WorldPosition Endpoint to locate.
 --- @return integer? triangleID Present triangle containing the endpoint.
@@ -1380,9 +1292,13 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
     if gridX < -tolerance or gridX > TILE_GRID_LAST + tolerance or gridZ < -tolerance or gridZ > TILE_GRID_LAST + tolerance then
         return nil
     end
+    -- An endpoint in the seam gap between neighboring tile grids lies on the nearest edge of this grid.
+    gridX = max(0, min(TILE_GRID_LAST, gridX))
+    gridZ = max(0, min(TILE_GRID_LAST, gridZ))
 
-    -- At shared boundaries, choose the containing triangle with the nearest centroid.
+    -- At shared boundaries, choose a containing triangle with complete heights, then the one with the nearest centroid.
     local selectedTriangleID
+    local selectedComplete = false
     local selectedDistance = huge
     local cellX = min(floor(gridX / 2), TILE_CELLS_PER_AXIS - 1)
     local cellZ = min(floor(gridZ / 2), TILE_CELLS_PER_AXIS - 1)
@@ -1402,13 +1318,12 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
                             local x = (gridX - leafX * 2) / size
                             local z = (gridZ - leafZ * 2) / size
                             if GetTriangleWeights(x, z, pattern[1], pattern[2], pattern[3]) ~= nil and FindPathTriangleIsPresent(tile, triangleID) then
-                                local centroidWorldX, centroidWorldY = GetFindPathTriangleCentroid(tile, triangleID)
-                                local deltaWorldX = worldPosition.worldX - centroidWorldX
-                                local deltaWorldY = worldPosition.worldY - centroidWorldY
-                                local distance = deltaWorldX * deltaWorldX + deltaWorldY * deltaWorldY
-                                if distance < selectedDistance then
-                                    selectedDistance = distance
-                                    selectedTriangleID = triangleID
+                                local complete = GetFindPathTriangleGradient(tile, triangleID) ~= nil
+                                local deltaX = gridX - (leafX * 2 + FIND_PATH_CENTROID_X_SUM[triangleType + 1] / 3 * size)
+                                local deltaZ = gridZ - (leafZ * 2 + FIND_PATH_CENTROID_Z_SUM[triangleType + 1] / 3 * size)
+                                local distance = deltaX * deltaX + deltaZ * deltaZ
+                                if (complete and not selectedComplete) or (complete == selectedComplete and distance < selectedDistance) then
+                                    selectedTriangleID, selectedComplete, selectedDistance = triangleID, complete, distance
                                 end
                             end
                         end
@@ -1562,6 +1477,7 @@ end
 
 --- Per-query state shared by the portal searches of one route.
 --- @class LibNavMesh.SearchContext
+--- @field mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Map tiles by tile key ("tileY_tileX").
 --- @field tiles table<integer, LibNavMesh.CompiledHeightfieldTile> Map tiles by tile index (tileY * 64 + tileX).
 --- @field leaves table<integer, LibNavMesh.SearchLeaf|false> Leaves by leaf key, or false for a leaf without heights.
 --- @field portalX table<integer, number> Portal midpoint on the vertical-on-map axis.
@@ -2111,13 +2027,14 @@ end
 
 --- Test whether walking a straight segment stays on present terrain and never climbs a steep triangle.
 --- The walk visits each leaf the segment crosses and splits it at the leaf's diagonals, so the cost follows the mesh resolution.
---- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
+--- @param context LibNavMesh.SearchContext Query state, whose leaves cache the triangles checked.
 --- @param startX number Segment start on the vertical-on-map axis.
 --- @param startY number Segment start on the horizontal-on-map axis.
 --- @param endX number Segment end on the vertical-on-map axis.
 --- @param endY number Segment end on the horizontal-on-map axis.
 --- @return boolean walkable Whether the whole segment is allowed.
-local function IsSegmentInteriorWalkable(mapTiles, startX, startY, endX, endY)
+local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
+    local mapTiles = context.mapTiles
     local deltaX, deltaY = endX - startX, endY - startY
     local length = sqrt(deltaX * deltaX + deltaY * deltaY)
     if length < PATH_SMOOTH_PROBE_STEP then
@@ -2261,7 +2178,9 @@ local function IsSegmentInteriorWalkable(mapTiles, startX, startY, endX, endY)
                 end
                 if inside then
                     local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
-                    if not FindPathTriangleIsPresent(tile, triangleID) or not IsFindPathDirectionAllowed(tile, triangleID, deltaX, deltaY) then
+                    local leafKey = (tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX) * TILE_TRIANGLE_SLOTS + triangleID
+                    local leaf = FindPathTriangleIsPresent(tile, triangleID) and GetSearchLeaf(context, leafKey)
+                    if not leaf or (leaf.steep and leaf.gradientX * deltaY + leaf.gradientZ * deltaX > 0) then
                         return false
                     end
                 end
@@ -2274,18 +2193,18 @@ end
 
 --- Test whether a straight segment is walkable, treating a segment that lies on a leaf boundary as touching both sides.
 --- A segment along a cell line borders the leaves on both sides of it, so it is also checked slightly to each side.
---- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
+--- @param context LibNavMesh.SearchContext Query state, whose leaves cache the triangles checked.
 --- @param startX number Segment start on the vertical-on-map axis.
 --- @param startY number Segment start on the horizontal-on-map axis.
 --- @param endX number Segment end on the vertical-on-map axis.
 --- @param endY number Segment end on the horizontal-on-map axis.
 --- @return boolean walkable Whether the whole segment is allowed.
-local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
-    if not IsSegmentInteriorWalkable(mapTiles, startX, startY, endX, endY) then
+local function IsSegmentWalkable(context, startX, startY, endX, endY)
+    if not IsSegmentInteriorWalkable(context, startX, startY, endX, endY) then
         return false
     end
 
-    local tile = mapTiles[floor(WORLD_TILE_CENTER - startY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - startX / TILE_SIZE)]
+    local tile = context.mapTiles[floor(WORLD_TILE_CENTER - startY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - startX / TILE_SIZE)]
     if not tile then
         return true
     end
@@ -2293,14 +2212,14 @@ local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
     if abs(endX - startX) <= PATH_BOUNDARY_TOLERANCE then
         local half = (startX - tile.originZ) / tile.gridStep / 2
         if abs(half - floor(half + 0.5)) * 2 * tile.gridStep <= PATH_BOUNDARY_TOLERANCE then
-            return IsSegmentInteriorWalkable(mapTiles, startX + offset, startY, endX + offset, endY)
-                and IsSegmentInteriorWalkable(mapTiles, startX - offset, startY, endX - offset, endY)
+            return IsSegmentInteriorWalkable(context, startX + offset, startY, endX + offset, endY)
+                and IsSegmentInteriorWalkable(context, startX - offset, startY, endX - offset, endY)
         end
     elseif abs(endY - startY) <= PATH_BOUNDARY_TOLERANCE then
         local half = (startY - tile.originX) / tile.gridStep / 2
         if abs(half - floor(half + 0.5)) * 2 * tile.gridStep <= PATH_BOUNDARY_TOLERANCE then
-            return IsSegmentInteriorWalkable(mapTiles, startX, startY + offset, endX, endY + offset)
-                and IsSegmentInteriorWalkable(mapTiles, startX, startY - offset, endX, endY - offset)
+            return IsSegmentInteriorWalkable(context, startX, startY + offset, endX, endY + offset)
+                and IsSegmentInteriorWalkable(context, startX, startY - offset, endX, endY - offset)
         end
     end
     return true
@@ -2308,11 +2227,10 @@ end
 
 --- Drop waypoints that a straight, walkable segment makes unnecessary.
 --- @param path LibNavMesh.Waypoints Route waypoints.
---- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
---- @param context LibNavMesh.SearchContext Query state, for yielding.
+--- @param context LibNavMesh.SearchContext Query state, for walkability tests and yielding.
 --- @param exhaustive boolean? Whether to try every later waypoint, since reachability is not monotonic along a route.
 --- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
-local function SmoothPass(path, mapTiles, context, exhaustive)
+local function SmoothPass(path, context, exhaustive)
     local count = #path
     local goal = path[count]
     local tests = 0
@@ -2326,7 +2244,7 @@ local function SmoothPass(path, mapTiles, context, exhaustive)
             end
         end
         local a, b = path[from], path[to]
-        return IsSegmentWalkable(mapTiles, a.worldX, a.worldY, b.worldX, b.worldY)
+        return IsSegmentWalkable(context, a.worldX, a.worldY, b.worldX, b.worldY)
     end
 
     local smoothed = { path[1] }
@@ -2374,11 +2292,10 @@ end
 --- The first pass is fast but can stop at a blocked probe; a second pass tries every later waypoint.
 --- A further exhaustive pass cannot shrink the route: each waypoint's farthest walkable successor is still a candidate, and every candidate past it already failed.
 --- @param path LibNavMesh.Waypoints Route waypoints.
---- @param mapTiles table<string, LibNavMesh.CompiledHeightfieldTile> Compiled tiles of the map.
---- @param context LibNavMesh.SearchContext Query state, for yielding.
+--- @param context LibNavMesh.SearchContext Query state, for walkability tests and yielding.
 --- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
-local function SmoothPath(path, mapTiles, context)
-    return SmoothPass(SmoothPass(path, mapTiles, context), mapTiles, context, true)
+local function SmoothPath(path, context)
+    return SmoothPass(SmoothPass(path, context), context, true)
 end
 
 --- Find a terrain route across the compiled tiles of one map.
@@ -2429,6 +2346,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     local destinationLeafKey = (destinationTile.tileY * WORLD_TILES_PER_AXIS + destinationTile.tileX) * TILE_TRIANGLE_SLOTS + destinationTriangleID
     --- @type LibNavMesh.SearchContext
     local context = {
+        mapTiles = mapTiles,
         tiles = tiles,
         leaves = {},
         portalX = {},
@@ -2453,8 +2371,15 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         return nil, "NO_PATH", "terrain triangle has a missing height sample"
     end
 
+    -- Inside one leaf, walk straight unless that climbs a steep triangle; a route may still leave the leaf and descend back into it.
+    local direct = false
+    if originLeafKey == destinationLeafKey then
+        local uphill = destinationLeaf.gradientX * (destination.worldY - origin.worldY) + destinationLeaf.gradientZ * (destination.worldX - origin.worldX)
+        direct = not destinationLeaf.steep or uphill <= 0
+    end
+
     -- Cheaply reject a destination that no neighboring leaf may walk into, such as a steep peak.
-    if originLeafKey ~= destinationLeafKey then
+    if not direct then
         CollectSearchPortals(context, destinationLeafKey, destinationLeaf)
         local enterable = false
         local keys = destinationLeaf.portalKeys --[[@as integer[] ]]
@@ -2474,7 +2399,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     end
 
     local nodes --- @type integer[]?
-    if originLeafKey == destinationLeafKey then
+    if direct then
         nodes = { FIND_PATH_ORIGIN, FIND_PATH_DESTINATION }
     elseif hierarchicalMaps[origin.mapID] then
         local originCluster, destinationCluster = originLeaf.cluster, destinationLeaf.cluster
@@ -2533,7 +2458,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             local fromY = fromEndpoint and fromEndpoint.worldY or portalY[from]
             local toX = toEndpoint and toEndpoint.worldX or portalX[to]
             local toY = toEndpoint and toEndpoint.worldY or portalY[to]
-            if IsSegmentWalkable(mapTiles, fromX, fromY, toX, toY) then
+            if IsSegmentWalkable(context, fromX, fromY, toX, toY) then
                 nodes[#nodes + 1] = to
             else
                 local _, parent = SearchPortalGraph(context, hopClusters[to], false, from, to)
@@ -2579,12 +2504,12 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             worldY = endpoint and endpoint.worldY or context.portalY[node],
         }
     end
-    path = SmoothPath(path, mapTiles, context)
+    path = SmoothPath(path, context)
 
     -- Never return a route that leaves present terrain or climbs a steep triangle.
     for index = 2, #path do
         local from, to = path[index - 1], path[index]
-        if not IsSegmentWalkable(mapTiles, from.worldX, from.worldY, to.worldX, to.worldY) then
+        if not IsSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY) then
             return nil, "NO_PATH", "the found route failed walkability verification"
         end
     end
@@ -2835,162 +2760,6 @@ end
 -- Debugging and testing region
 ------------------------------------------------------------------------------------------------------------------------
 if LibNavMesh.DEBUG then
-    local debugPathHandle --- @type LibNavMesh.PathDisplayHandle? Route shown by the debug route command.
-
-    --- Clear the debug-only route.
-    local function ClearDebugOverlay()
-        if debugPathHandle then
-            LibNavMesh.HidePath(debugPathHandle)
-            debugPathHandle = nil
-        end
-    end
-
-    --- Display a debug route without affecting other consumers.
-    --- @param path LibNavMesh.PathHandle Route to display.
-    --- @return boolean? success True on success.
-    --- @return LibNavMesh.SetDestinationErrorCode? errorCode Stable failure code.
-    --- @return string? message Diagnostic failure message.
-    local function SetDebugPath(path)
-        local handle, errorCode, message = LibNavMesh.ShowPath(path)
-        if not handle then
-            return nil, errorCode, message
-        end
-        ClearDebugOverlay()
-        debugPathHandle = handle
-        return true
-    end
-
-    --- Interpolated height and presence at a point on a compiled terrain triangle.
-    --- @class LibNavMesh.CompiledTerrainSample
-    --- @field triangleID integer Zero-based canonical triangle ID.
-    --- @field gridX number Fractional grid coordinate in exported X.
-    --- @field gridZ number Fractional grid coordinate in exported Z.
-    --- @field height number? Interpolated exported height, or nil if a corner sample is absent.
-    --- @field surfaceSlopeDegrees number? Unsigned steepest angle of the triangle surface.
-    --- @field present boolean Whether the triangle exists in the source terrain.
-
-    --- Canonical triangle corner coordinates within a two-by-two grid cell.
-    --- @type integer[][][]
-    local TRIANGLE_PATTERNS = {
-        { { 1, 1 }, { 2, 0 }, { 2, 2 } },
-        { { 0, 2 }, { 1, 1 }, { 2, 2 } },
-        { { 0, 0 }, { 0, 2 }, { 1, 1 } },
-        { { 0, 0 }, { 1, 1 }, { 2, 0 } },
-    }
-
-    --- Query the registered terrain triangle beneath an exported world position.
-    --- @param worldPosition LibNavMesh.WorldPosition Planar exported position.
-    --- @return LibNavMesh.CompiledTerrainSample? sample Interpolated terrain sample, or nil on failure.
-    --- @return string? errorMessage Why the position could not be sampled.
-    local function QueryCompiledTerrain(worldPosition)
-        local tileY = floor(WORLD_TILE_CENTER - worldPosition.worldY / TILE_SIZE)
-        local tileX = floor(WORLD_TILE_CENTER - worldPosition.worldX / TILE_SIZE)
-        local mapTiles = compiledTiles[worldPosition.mapID]
-        local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
-        if not tile then
-            return nil, format("compiled tile_%d_%d is not loaded for map ID %d", tileY, tileX, worldPosition.mapID)
-        end
-
-        local gridX = (worldPosition.worldY - tile.originX) / tile.gridStep
-        local gridZ = (worldPosition.worldX - tile.originZ) / tile.gridStep
-        local gridTolerance = TILE_ENDPOINT_GRID_TOLERANCE
-        local outsideGrid = gridX < -gridTolerance or gridX > TILE_GRID_LAST + gridTolerance
-            or gridZ < -gridTolerance or gridZ > TILE_GRID_LAST + gridTolerance
-        if outsideGrid then
-            return nil, "position falls outside the compiled tile grid"
-        end
-        gridX = max(0, min(TILE_GRID_LAST, gridX))
-        gridZ = max(0, min(TILE_GRID_LAST, gridZ))
-
-        local cellX = min(floor(gridX / 2), TILE_CELLS_PER_AXIS - 1)
-        local cellZ = min(floor(gridZ / 2), TILE_CELLS_PER_AXIS - 1)
-        local localX = gridX - cellX * 2
-        local localZ = gridZ - cellZ * 2
-        local selectedSample --- @type LibNavMesh.CompiledTerrainSample?
-        local selectedScore = -1
-        for triangleType, pattern in ipairs(TRIANGLE_PATTERNS) do
-            local a = pattern[1]
-            local b = pattern[2]
-            local c = pattern[3]
-            local weightA, weightB, weightC = GetTriangleWeights(localX, localZ, a, b, c)
-            if weightA ~= nil then
-                local triangleID = (triangleType - 1) * TILE_TRIANGLES_PER_TYPE + cellZ * TILE_CELLS_PER_AXIS + cellX
-                local present = FindPathTriangleIsPresent(tile, triangleID)
-                local heightA = GetHeightSample(tile, cellX * 2 + a[1], cellZ * 2 + a[2])
-                local heightB = GetHeightSample(tile, cellX * 2 + b[1], cellZ * 2 + b[2])
-                local heightC = GetHeightSample(tile, cellX * 2 + c[1], cellZ * 2 + c[2])
-                local height
-                local surfaceSlopeDegrees
-                if heightA ~= nil and heightB ~= nil and heightC ~= nil then
-                    height = weightA * heightA + weightB * heightB + weightC * heightC
-                    local deltaAX = (b[1] - a[1]) * tile.gridStep
-                    local deltaAZ = (b[2] - a[2]) * tile.gridStep
-                    local deltaBX = (c[1] - a[1]) * tile.gridStep
-                    local deltaBZ = (c[2] - a[2]) * tile.gridStep
-                    local deltaAH = heightB - heightA
-                    local deltaBH = heightC - heightA
-                    local determinant = deltaAX * deltaBZ - deltaBX * deltaAZ
-                    local gradientX = (deltaAH * deltaBZ - deltaBH * deltaAZ) / determinant
-                    local gradientZ = (deltaAX * deltaBH - deltaBX * deltaAH) / determinant
-                    surfaceSlopeDegrees = deg(atan(sqrt(gradientX * gradientX + gradientZ * gradientZ)))
-                end
-
-                -- Prefer present triangles, then those with complete height samples at shared boundaries.
-                local score = (present and 2 or 0) + (height ~= nil and 1 or 0)
-                if score > selectedScore then
-                    selectedScore = score
-                    selectedSample = {
-                        triangleID = triangleID,
-                        gridX = gridX,
-                        gridZ = gridZ,
-                        height = height,
-                        surfaceSlopeDegrees = surfaceSlopeDegrees,
-                        present = present,
-                    }
-                end
-            end
-        end
-
-        if not selectedSample then
-            return nil, "position did not map to a canonical terrain triangle"
-        end
-        return selectedSample
-    end
-
-    --- Print the player's map and world coordinates and their expected ADT tile.
-    --- @return LibNavMesh.WorldPosition? worldPosition Current player position, or nil when unavailable.
-    local function PrintPlayerPosition()
-        local uiMapID = GetBestMapForUnit("player")
-        local uiMapPosition = uiMapID and GetPlayerMapPosition(uiMapID, "player")
-        local worldPosition = GetPlayerWorldPosition()
-        if not uiMapID or not uiMapPosition or not worldPosition then
-            print("LibNavMesh: the player's current map position is unavailable.")
-            return nil
-        end
-
-        local viewerTileX = floor(WORLD_TILE_CENTER - worldPosition.worldY / TILE_SIZE)
-        local viewerTileY = floor(WORLD_TILE_CENTER - worldPosition.worldX / TILE_SIZE)
-        print(format("LibNavMesh: UIMapID=%d mapID=%d local x=%.6f y=%.6f", uiMapID, worldPosition.mapID, uiMapPosition.x, uiMapPosition.y))
-        print(format("LibNavMesh: worldX=%.3f worldY=%.3f candidate tile=adt_%d_%d.obj", worldPosition.worldX, worldPosition.worldY, viewerTileX, viewerTileY))
-
-        local mapTiles = compiledTiles[worldPosition.mapID]
-        local compiledTile = mapTiles and mapTiles[viewerTileX .. "_" .. viewerTileY]
-        if compiledTile then
-            print(format("LibNavMesh: tile data loaded; terrain triangles=%d/%d", compiledTile.triangleCount, compiledTile.triangleSlots))
-        else
-            print("LibNavMesh: candidate tile data is not loaded.")
-        end
-
-        local roundTripPosition = GetUIMapPosition(worldPosition, uiMapID)
-        if roundTripPosition then
-            print(format("LibNavMesh: world-to-local round-trip delta x=%+.8f y=%+.8f", roundTripPosition.x - uiMapPosition.x, roundTripPosition.y - uiMapPosition.y))
-        else
-            print("LibNavMesh: world-to-local round trip is unavailable for this UI map.")
-        end
-
-        return worldPosition
-    end
-
     --- A user-built debug path made of UI-map waypoints, routed leg by leg with FindPath.
     --- @class LibNavMesh.DebugPath
     --- @field id integer Path index shown in listings.
@@ -3293,80 +3062,7 @@ if LibNavMesh.DEBUG then
     --- Run in-game commands for testing coordinates and the path overlay.
     --- @param message string Command text passed by SlashCmdList.
     local function HandleLibNavMeshSlashCommand(message)
-        if message == "sample" then
-            local worldPosition = PrintPlayerPosition()
-            if not worldPosition then
-                return
-            end
-
-            local sample, errorMessage = QueryCompiledTerrain(worldPosition)
-            if not sample then
-                print("LibNavMesh: terrain sample failed: " .. tostring(errorMessage))
-                return
-            end
-
-            local heightText = sample.height and format("%.3f", sample.height) or "unavailable"
-            local slopeText = sample.surfaceSlopeDegrees and format("%.2f", sample.surfaceSlopeDegrees) or "unavailable"
-            print(format(
-                "LibNavMesh: sample grid=(%.3f,%.3f) triangle=%d height=%s surface-slope=%s degrees present=%s",
-                sample.gridX,
-                sample.gridZ,
-                sample.triangleID,
-                heightText,
-                slopeText,
-                sample.present and "yes" or "no"
-            ))
-        elseif message == "route" or match(message, "^route%s") then
-            local argument = lower(match(message, "^route%s*(.-)%s*$"))
-            if argument ~= "" then
-                print("Usage: /libnavmesh route")
-                return
-            end
-            local cost = LibNavMesh.PathCost.PLANAR_DISTANCE
-
-            local origin = {
-                mapID = 0,
-                worldX = -9117.619,
-                worldY = -443.988,
-            }
-            local destination = {
-                mapID = 0,
-                worldX = -9249.615,
-                worldY = -505.066,
-            }
-            local startedAt = DebugProfileStop()
-            local path, errorCode, errorMessage = LibNavMesh.FindPath(origin, destination, cost)
-            local findElapsedMilliseconds = DebugProfileStop() - startedAt
-            if not path then
-                print(format("LibNavMesh route failed after %.3f ms: %s: %s", findElapsedMilliseconds, tostring(errorCode), tostring(errorMessage)))
-                return
-            end
-
-            local waypoints = assert(LibNavMesh.GetPathWaypoints(path))
-            local displayPath = SimplifyPathForOverlay(waypoints)
-            local overlayStartedAt = DebugProfileStop()
-            local success, overlayErrorCode, overlayErrorMessage = SetDebugPath(path)
-            local overlayElapsedMilliseconds = DebugProfileStop() - overlayStartedAt
-            if not success then
-                print(format("LibNavMesh overlay failed after %.3f ms: %s: %s", overlayElapsedMilliseconds, tostring(overlayErrorCode), tostring(overlayErrorMessage)))
-                return
-            end
-            print(format("LibNavMesh route: origin=(%.3f, %.3f) destination=(%.3f, %.3f)", origin.worldX, origin.worldY, destination.worldX, destination.worldY))
-            print(format("LibNavMesh route: cost=%s; FindPath=%.3f ms; full waypoints=%d; route segments=%d", cost, findElapsedMilliseconds, #waypoints, max(0, #waypoints - 1)))
-            print(format("LibNavMesh route: displayed waypoints=%d; displayed segments=%d; overlay=%.3f ms", #displayPath, max(0, #displayPath - 1), overlayElapsedMilliseconds))
-
-            local uiMapID = GetBestMapForUnit("player")
-            if uiMapID then
-                local startLocal = GetUIMapPosition(origin, uiMapID)
-                local endLocal = GetUIMapPosition(destination, uiMapID)
-                if startLocal and endLocal then
-                    print(format("LibNavMesh route: UIMapID=%d local origin=(%.6f, %.6f) destination=(%.6f, %.6f)", uiMapID, startLocal.x, startLocal.y, endLocal.x, endLocal.y))
-                else
-                    print("LibNavMesh route: world-to-local conversion unavailable for the player's current UI map.")
-                end
-            end
-            print("LibNavMesh route: fixture route set. Open the World Map to view it.")
-        elseif message == "path" or match(message, "^path%s") then
+        if message == "path" or match(message, "^path%s") then
             local arguments = {}
             for token in gmatch(message, "%S+") do
                 arguments[#arguments + 1] = token
@@ -3374,14 +3070,13 @@ if LibNavMesh.DEBUG then
             tremove(arguments, 1)
             HandleDebugPathCommand(arguments)
         elseif message == "clear" then
-            ClearDebugOverlay()
             LibNavMesh.ClearDestination()
             for _, debugPath in pairs(debugPaths) do
                 HideDebugPath(debugPath)
             end
             print("LibNavMesh: path overlay cleared.")
         else
-            print("Usage: /libnavmesh sample | route | path ... | clear")
+            print("Usage: /libnavmesh path ... | clear")
         end
     end
 

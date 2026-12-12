@@ -1,11 +1,4 @@
-local library = {}
-LibStub = {
-    NewLibrary = function()
-        return library
-    end,
-}
-C_Map = {}
-SlashCmdList = {}
+local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "support.lua")
 local clock = 0
 debugprofilestop = function()
     clock = clock + 5
@@ -16,19 +9,9 @@ local update
 CreateFrame = function()
     return { SetScript = function(_, _, handler) update = handler end }
 end
-assert(loadfile("LibNavMesh.lua"))("LibNavMesh")
-
-local function upvalue(fn, wanted)
-    for index = 1, math.huge do
-        local name, value = debug.getupvalue(fn, index)
-        assert(name, "missing upvalue: " .. wanted)
-        if name == wanted then
-            return value, index
-        end
-    end
-end
-
-local gridStep = (533 + 1 / 3) / 256
+local library = support.loadLibrary()
+local upvalue = support.upvalue
+local gridStep = support.GRID_STEP
 local heightScale = 0.0001
 
 local function makeTile(mapID, slopeDegrees, triangleIDs, missingSample, heightAt, scale)
@@ -56,25 +39,13 @@ local function makeTile(mapID, slopeDegrees, triangleIDs, missingSample, heightA
     for index = 1, #mask do
         mask[index] = string.char(mask[index])
     end
-    return {
-        schemaVersion = 1,
-        sourceProduct = "test",
-        sourceBuild = "test",
+    return support.flatTile({
         mapID = mapID,
-        tileY = 31,
-        tileX = 31,
-        gridSide = 257,
-        triangleSlots = 65536,
         triangleCount = #triangleIDs,
-        originX = 0,
-        originZ = 0,
-        gridStep = gridStep,
-        heightMinimum = 0,
         heightScale = tileHeightScale,
-        maxGridError = 0,
         heightSamples = table.concat(heights),
         trianglePresenceMask = table.concat(mask),
-    }
+    })
 end
 
 local function point(mapID, gridX, gridZ)
@@ -399,9 +370,13 @@ assert(not update and failureCode == "SEARCH_FAILED" and failureMessage:find("fo
 -- A segment that ends exactly on a portal touches the triangle beyond it without entering it.
 local isSegmentWalkable = upvalue(core, "IsSegmentWalkable")
 local compiledTiles = upvalue(core, "compiledTiles")
+local compiledTilesByIndex = upvalue(core, "compiledTilesByIndex")
+local function segmentContext(mapID)
+    return { mapTiles = compiledTiles[mapID], tiles = compiledTilesByIndex[mapID], leaves = {} }
+end
 local function walkable(mapID, fromGridX, fromGridZ, toGridX, toGridZ)
     local from, to = point(mapID, fromGridX, fromGridZ), point(mapID, toGridX, toGridZ)
-    return isSegmentWalkable(compiledTiles[mapID], from.worldX, from.worldY, to.worldX, to.worldY)
+    return isSegmentWalkable(segmentContext(mapID), from.worldX, from.worldY, to.worldX, to.worldY)
 end
 assert(walkable(3, 2, 1, 1.5, 1.5))
 assert(walkable(3, 1.5, 1.5, 2, 1))
@@ -425,13 +400,13 @@ end
 assert(library.RegisterTile(makeSeamTile(50, 31, -seamGap, risingFrom(254, 256))))
 assert(library.RegisterTile(makeSeamTile(50, 30, 0)))
 local seamEnd = 256 * gridStep - seamGap
-assert(isSegmentWalkable(compiledTiles[50], 100.6 * gridStep, seamEnd, 100.6 * gridStep, seamEnd + 3))
-assert(not isSegmentWalkable(compiledTiles[50], 100.6 * gridStep, seamEnd - 2, 100.6 * gridStep, seamEnd + 3))
+assert(isSegmentWalkable(segmentContext(50), 100.6 * gridStep, seamEnd, 100.6 * gridStep, seamEnd + 3))
+assert(not isSegmentWalkable(segmentContext(50), 100.6 * gridStep, seamEnd - 2, 100.6 * gridStep, seamEnd + 3))
 assert(library.RegisterTile(makeSeamTile(51, 31, -seamGap)))
 assert(library.RegisterTile(makeSeamTile(51, 30, 0, risingFrom(0, 2))))
 local seamStart = 256 * gridStep
-assert(isSegmentWalkable(compiledTiles[51], 100.6 * gridStep, seamEnd - 3, 100.6 * gridStep, seamStart))
-assert(not isSegmentWalkable(compiledTiles[51], 100.6 * gridStep, seamEnd - 3, 100.6 * gridStep, seamStart + 1))
+assert(isSegmentWalkable(segmentContext(51), 100.6 * gridStep, seamEnd - 3, 100.6 * gridStep, seamStart))
+assert(not isSegmentWalkable(segmentContext(51), 100.6 * gridStep, seamEnd - 3, 100.6 * gridStep, seamStart + 1))
 
 -- A segment along a seam touches both tiles, so a steep triangle on either side may block it.
 local function steepAlongSeam(firstGridX, lastGridX)
@@ -446,13 +421,50 @@ assert(library.RegisterTile(makeSeamTile(53, 31, -seamGap)))
 assert(library.RegisterTile(makeSeamTile(53, 30, 0, steepAlongSeam(0, 2))))
 for _, mapID in ipairs({ 52, 53 }) do
     for _, seamLine in ipairs({ seamEnd, seamStart }) do
-        assert(not isSegmentWalkable(compiledTiles[mapID], 99 * gridStep, seamLine, 103 * gridStep, seamLine))
-        assert(isSegmentWalkable(compiledTiles[mapID], 103 * gridStep, seamLine, 99 * gridStep, seamLine))
+        assert(not isSegmentWalkable(segmentContext(mapID), 99 * gridStep, seamLine, 103 * gridStep, seamLine))
+        assert(isSegmentWalkable(segmentContext(mapID), 103 * gridStep, seamLine, 99 * gridStep, seamLine))
     end
 end
+
+-- An endpoint in a seam gap, just outside its nominal tile's grid, still lands on the nearest grid edge.
+assert(library.RegisterTile(makeSeamTile(83, 31, -seamGap)))
+assert(library.RegisterTile(makeSeamTile(83, 30, 0)))
+local gapPoint = { mapID = 83, worldX = 100.6 * gridStep, worldY = 256 * gridStep - seamGap / 2 }
+assert(library.FindPath(gapPoint, point(83, 260, 100.6)))
+assert(library.FindPath(point(83, 250, 100.6), gapPoint))
+
+-- So does an endpoint just outside a tile whose origin is off the nominal tile grid.
+local offsetTile = makeTile(80, 0, allTriangles)
+offsetTile.originX, offsetTile.triangleCount, offsetTile.trianglePresenceMask = 0.001, 65536, nil
+assert(library.RegisterTile(offsetTile))
+assert(library.FindPath({ mapID = 80, worldX = 10, worldY = 0.0009 }, { mapID = 80, worldX = 10, worldY = 20 }))
+
+-- On a shared edge, an endpoint takes the containing triangle with complete heights, even if another's centroid is nearer.
+local incomplete = makeTile(81, 0, allTriangles, true)
+incomplete.triangleCount, incomplete.trianglePresenceMask = 65536, nil
+assert(library.RegisterTile(incomplete))
+assert(library.FindPath(point(81, 1.5 - 0.00000001, 0.5 - 0.00000001), point(81, 20, 20)))
+
+-- Origin and destination share a steep triangle, and the direct move climbs it, but a route leaves it downhill, climbs a ramp
+-- onto the plateau above the cliff, and walks back down into the triangle.
+local function plateauHeight(gridX, gridZ)
+    if gridX < 22 then
+        return 0
+    end
+    return math.max(0, 5 - math.max(0, gridZ - 60) * gridStep * 0.25)
+end
+local plateau = makeTile(82, 0, allTriangles, false, plateauHeight)
+plateau.triangleCount, plateau.trianglePresenceMask = 65536, nil
+assert(library.RegisterTile(plateau))
+local cliffOrigin, cliffDestination = point(82, 21.6, 21), point(82, 21.9, 21)
+local detour = assert(library.FindPath(cliffOrigin, cliffDestination))
+assert(#assert(library.GetPathWaypoints(detour)) > 2)
+assert(library.FindPath(cliffDestination, cliffOrigin))
+-- From the cliff's foot every way out of the triangle climbs it, so no route exists.
+expectPath(point(82, 21.2, 21), cliffDestination, false)
 
 -- The tile beyond the gap is not loaded.
 local uncovered, uncoveredCode = library.FindPath(crossPoint(100, 100), crossPoint(100, 2 * tileSpan + 10))
 assert(uncovered == nil and uncoveredCode == "NO_COVERAGE")
 
-print("directional pathfinding tests passed")
+print("pathfinding tests passed")

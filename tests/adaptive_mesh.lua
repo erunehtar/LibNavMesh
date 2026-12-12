@@ -1,33 +1,8 @@
-local library = {}
-LibStub = {
-    NewLibrary = function()
-        return library
-    end,
-}
-C_Map = {}
-SlashCmdList = {}
-assert(loadfile("LibNavMesh.lua"))("LibNavMesh")
+local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "support.lua")
+local library = support.loadLibrary()
 
-local gridStep = (533 + 1 / 3) / 256
-local heights = string.rep("\0\0", 33025)
-local tile = {
-    schemaVersion = 1,
-    sourceProduct = "test",
-    sourceBuild = "test",
-    mapID = 30,
-    tileY = 31,
-    tileX = 31,
-    gridSide = 257,
-    triangleSlots = 65536,
-    triangleCount = 65536,
-    originX = 0,
-    originZ = 0,
-    gridStep = gridStep,
-    heightMinimum = 0,
-    heightScale = 0,
-    maxGridError = 0,
-    heightSamples = heights,
-}
+local gridStep = support.GRID_STEP
+local tile = support.flatTile({ mapID = 30 })
 assert(library.RegisterTile(tile))
 
 local function point(gridX, gridZ)
@@ -139,15 +114,7 @@ local reverseSeamPath = assert(library.FindPath(
 local reverseSeamWaypoints = assert(library.GetPathWaypoints(reverseSeamPath))
 assert(#reverseSeamWaypoints >= 2)
 
-local function upvalue(fn, wanted)
-    for index = 1, math.huge do
-        local name, value = debug.getupvalue(fn, index)
-        assert(name, "missing upvalue: " .. wanted)
-        if name == wanted then
-            return value
-        end
-    end
-end
+local upvalue = support.upvalue
 
 local core = upvalue(library.FindPath, "FindPathCore")
 local getSearchLeaf = upvalue(core, "GetSearchLeaf")

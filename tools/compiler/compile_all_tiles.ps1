@@ -9,10 +9,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $ExportRoot) {
-    $ExportRoot = Join-Path $PSScriptRoot '..\export'
+    $ExportRoot = Join-Path $PSScriptRoot '..\..\export'
 }
 if (-not $DataRoot) {
-    $DataRoot = Join-Path $PSScriptRoot '..\data'
+    $DataRoot = Join-Path $PSScriptRoot '..\..\data'
 }
 $mapIDs = @{
     azeroth = 0
@@ -52,7 +52,7 @@ $maps = @(
                             $mapID = [int] $map.Name
                         }
                         else {
-                            throw "Unknown map '$($map.Name)'; name its folder by numeric map ID or add it to `$mapIDs in tools\compile_all_tiles.ps1."
+                            throw "Unknown map '$($map.Name)'; name its folder by numeric map ID or add it to `$mapIDs in tools\compiler\compile_all_tiles.ps1."
                         }
                         [PSCustomObject]@{
                             Product = $product.Name
@@ -75,7 +75,15 @@ if (-not @($maps | Where-Object { $_.Product -ceq $ActiveProduct -and $_.Version
     throw "No exported tiles found for active product '$ActiveProduct' and version '$ActiveVersion'."
 }
 
-& cmake -S (Join-Path $PSScriptRoot '.') -B $build -G 'Visual Studio 17 2022' -A x64
+# A build tree configured from another source folder, such as the compiler's former location, cannot be reused.
+$cache = Join-Path $build 'CMakeCache.txt'
+if (Test-Path $cache) {
+    $cachedSource = (Select-String -Path $cache -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$').Matches | Select-Object -First 1
+    if ($cachedSource -and [System.IO.Path]::GetFullPath($cachedSource.Groups[1].Value) -ne [System.IO.Path]::GetFullPath($PSScriptRoot)) {
+        Remove-Item -Recurse -Force $build
+    }
+}
+& cmake -S $PSScriptRoot -B $build -G 'Visual Studio 17 2022' -A x64
 if ($LASTEXITCODE -ne 0) {
     throw "CMake configuration failed with exit code $LASTEXITCODE."
 }

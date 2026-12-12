@@ -10,7 +10,7 @@
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
-                "${workspaceFolder}\\tools\\compile_all_tiles.ps1",
+                "${workspaceFolder}\\tools\\compiler\\compile_all_tiles.ps1",
                 "-ActiveProduct",
                 "${input:activeProduct}",
                 "-ActiveVersion",

@@ -14,7 +14,7 @@ Running log of the path-search performance work: goals, how to measure, results,
 Benchmarks run with the stock Lua 5.1.5 interpreter described in [heightfield-compiler.md](./heightfield-compiler.md#testing-compiled-tiles). Desktop timings are not in-game timings, but the ratio has been stable enough to compare changes.
 
 ```powershell
-tools\lua51\bin\lua51.exe tools\benchmark_adaptive_runtime.lua data\wowf\1.60.1.71346\azeroth adaptive
+tools\lua51\bin\lua51.exe tools\benchmarks\route.lua data\wowf\1.60.1.71346\azeroth adaptive
 ```
 
 The benchmark runs the production `FindPathCore` in sliced mode, reports the smoothed route length, point count, expansions and query time, and validates the route against the fine mesh.
@@ -145,7 +145,7 @@ The prototype was moved into the compiler and the library, replacing the leaf A*
 - **Least-ascent cost removed.** The library has not shipped, so the feature was dropped rather than carried into the new search; it can return later if there is demand. Only planar distance is supported.
 - **Heights remain for debugging only.** No ground-height API is planned, so heights can later be replaced by per-leaf steepness data (see the backlog).
 - **Walkability is verified, not assumed.** After smoothing, every segment of the returned route is checked again against presence and the steep-uphill rule, with segments on a cell line also checked 0.002 yd to each side. A route that fails is reported as `NO_PATH`. The benchmark's independent fine-mesh sampling has found no violations in any run.
-- **Map compilation.** The compiler compiles a whole map in one run (`--map-input`/`--map-output`) so the cluster graph crosses tile seams; `tools/compile_all_tiles.ps1` calls it once per map. A full regeneration of all maps takes about 29 minutes with 24 threads and peaks at 5 GB. The first version gave each cost worker arrays sized to every portal of the map and peaked at 10 GB; an out-of-memory exception in a worker thread then ended the Kalimdor compile without a message. Each cluster is now searched on a local copy of its portal graph (byte-identical output), and worker errors are reported.
+- **Map compilation.** The compiler compiles a whole map in one run (`--map-input`/`--map-output`) so the cluster graph crosses tile seams; `tools/compiler/compile_all_tiles.ps1` calls it once per map. A full regeneration of all maps takes about 29 minutes with 24 threads and peaks at 5 GB. The first version gave each cost worker arrays sized to every portal of the map and peaked at 10 GB; an out-of-memory exception in a worker thread then ended the Kalimdor compile without a message. Each cluster is now searched on a local copy of its portal graph (byte-identical output), and worker errors are reported.
 
 **Entrance grouping.** Grouping steep-adjacent portals into singletons, as in the prototype, made entrances and edges explode across the map. Instead, a border portal joins its run's representative only when bounded searches show that both reach each other within 1.5 × their gap + 4 yd, in both directions and on both sides of the border. This keeps every grouped portal mutually reachable, so no connectivity is lost, at the cost of more entrances than the prototype (105,184 versus 46,392 on the 130-tile region).
 
