@@ -396,6 +396,61 @@ assert(update)
 update()
 assert(not update and failureCode == "SEARCH_FAILED" and failureMessage:find("forced async failure", 1, true))
 
+-- A segment that ends exactly on a portal touches the triangle beyond it without entering it.
+local isSegmentWalkable = upvalue(core, "IsSegmentWalkable")
+local compiledTiles = upvalue(core, "compiledTiles")
+local function walkable(mapID, fromGridX, fromGridZ, toGridX, toGridZ)
+    local from, to = point(mapID, fromGridX, fromGridZ), point(mapID, toGridX, toGridZ)
+    return isSegmentWalkable(compiledTiles[mapID], from.worldX, from.worldY, to.worldX, to.worldY)
+end
+assert(walkable(3, 2, 1, 1.5, 1.5))
+assert(walkable(3, 1.5, 1.5, 2, 1))
+assert(not walkable(3, 2, 1, 1.4, 1.6))
+
+-- Neighboring tile grids can leave a hair-wide gap at a seam; a segment crossing it is checked in the tile it enters.
+local seamGap = 0.00065
+local function makeSeamTile(mapID, tileY, originShift, heightAt)
+    local tile = makeTile(mapID, 0, allTriangles, false, heightAt)
+    tile.tileY, tile.tileX = tileY, 31
+    tile.originX = (31 - tileY) * (533 + 1 / 3) + originShift
+    tile.triangleCount = 65536
+    tile.trianglePresenceMask = nil
+    return tile
+end
+local function risingFrom(firstGridX, lastGridX)
+    return function(gridX)
+        return math.tan(math.rad(55)) * math.max(0, math.min(gridX, lastGridX) - firstGridX) * gridStep
+    end
+end
+assert(library.RegisterTile(makeSeamTile(50, 31, -seamGap, risingFrom(254, 256))))
+assert(library.RegisterTile(makeSeamTile(50, 30, 0)))
+local seamEnd = 256 * gridStep - seamGap
+assert(isSegmentWalkable(compiledTiles[50], 100.6 * gridStep, seamEnd, 100.6 * gridStep, seamEnd + 3))
+assert(not isSegmentWalkable(compiledTiles[50], 100.6 * gridStep, seamEnd - 2, 100.6 * gridStep, seamEnd + 3))
+assert(library.RegisterTile(makeSeamTile(51, 31, -seamGap)))
+assert(library.RegisterTile(makeSeamTile(51, 30, 0, risingFrom(0, 2))))
+local seamStart = 256 * gridStep
+assert(isSegmentWalkable(compiledTiles[51], 100.6 * gridStep, seamEnd - 3, 100.6 * gridStep, seamStart))
+assert(not isSegmentWalkable(compiledTiles[51], 100.6 * gridStep, seamEnd - 3, 100.6 * gridStep, seamStart + 1))
+
+-- A segment along a seam touches both tiles, so a steep triangle on either side may block it.
+local function steepAlongSeam(firstGridX, lastGridX)
+    return function(gridX, gridZ)
+        local inside = gridX >= firstGridX and gridX <= lastGridX
+        return inside and math.tan(math.rad(55)) * math.max(0, math.min(gridZ, 102) - 100) * gridStep or 0
+    end
+end
+assert(library.RegisterTile(makeSeamTile(52, 31, -seamGap, steepAlongSeam(254, 256))))
+assert(library.RegisterTile(makeSeamTile(52, 30, 0)))
+assert(library.RegisterTile(makeSeamTile(53, 31, -seamGap)))
+assert(library.RegisterTile(makeSeamTile(53, 30, 0, steepAlongSeam(0, 2))))
+for _, mapID in ipairs({ 52, 53 }) do
+    for _, seamLine in ipairs({ seamEnd, seamStart }) do
+        assert(not isSegmentWalkable(compiledTiles[mapID], 99 * gridStep, seamLine, 103 * gridStep, seamLine))
+        assert(isSegmentWalkable(compiledTiles[mapID], 103 * gridStep, seamLine, 99 * gridStep, seamLine))
+    end
+end
+
 -- The tile beyond the gap is not loaded.
 local uncovered, uncoveredCode = library.FindPath(crossPoint(100, 100), crossPoint(100, 2 * tileSpan + 10))
 assert(uncovered == nil and uncoveredCode == "NO_COVERAGE")

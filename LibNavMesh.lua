@@ -74,6 +74,7 @@ local tonumber = tonumber
 local tostring = tostring
 local tremove = table.remove
 local type = type
+local unpack = unpack
 
 -- WoW API local aliases
 local CreateFrame = _G.CreateFrame
@@ -87,16 +88,36 @@ local GetWorldPosFromMapPos = C_Map.GetWorldPosFromMapPos
 local HookSecureFunc = _G.hooksecurefunc
 
 -- Constants
-local TILE_GRID_SIDE = 257
-local TILE_TRIANGLE_SLOTS = 65536
-local TILE_CELLS_PER_AXIS = 128
-local TILE_LAST_CELL = TILE_CELLS_PER_AXIS - 1
-local TILE_TRIANGLES_PER_TYPE = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS
-local TILE_HEIGHT_SAMPLE_COUNT = 33025
-local TILE_HEIGHT_BYTE_COUNT = TILE_HEIGHT_SAMPLE_COUNT * 2
-local TILE_PRESENCE_BYTE_COUNT = TILE_TRIANGLE_SLOTS / 8
-local ADAPTIVE_LEVEL_MAP_BYTE_COUNT = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS / 2
-local ADAPTIVE_LEVEL_SIZES = { [0] = 1, 2, 4, 8, 16, 32, 64, 128 }
+
+-- World and tile geometry
+local WORLD_TILES_PER_AXIS = 64 -- Tiles per side of a map's tile grid.
+local WORLD_TILE_CENTER = WORLD_TILES_PER_AXIS / 2 -- Tile coordinate of the world origin.
+local TILE_SIZE = 533 + (1 / 3) -- Yards per side of a map tile.
+local TILE_GRID_SIDE = 257 -- Lattice samples per side of a tile grid.
+local TILE_GRID_LAST = TILE_GRID_SIDE - 1 -- Highest grid coordinate of a tile, and grid steps per tile side.
+local TILE_GRID_STEP = TILE_SIZE / TILE_GRID_LAST -- Yards between neighboring grid samples.
+local TILE_CELLS_PER_AXIS = 128 -- Fine cells per side of a tile; each cell spans two grid steps.
+local TILE_LAST_CELL = TILE_CELLS_PER_AXIS - 1 -- Highest cell coordinate of a tile.
+
+-- Compiled tile data layout
+local TILE_TRIANGLE_SLOTS = 65536 -- Triangle IDs per tile: four triangle types for each cell.
+local TILE_TRIANGLES_PER_TYPE = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS -- Triangle IDs of each triangle type.
+local TILE_HEIGHT_EVEN_ROW_SAMPLES = (TILE_GRID_SIDE + 1) / 2 -- Checkerboard samples on an even grid row.
+local TILE_HEIGHT_ROW_PAIR_SAMPLES = TILE_GRID_SIDE -- Checkerboard samples on an even row and the following odd row.
+local TILE_HEIGHT_SAMPLE_COUNT = TILE_HEIGHT_ROW_PAIR_SAMPLES * (TILE_GRID_LAST / 2) + TILE_HEIGHT_EVEN_ROW_SAMPLES -- Checkerboard height samples per tile.
+local TILE_HEIGHT_BYTE_COUNT = TILE_HEIGHT_SAMPLE_COUNT * 2 -- Bytes of packed uint16 height samples per tile.
+local TILE_HEIGHT_ABSENT = 65535 -- Encoded height of an absent sample.
+local TILE_PRESENCE_BYTE_COUNT = TILE_TRIANGLE_SLOTS / 8 -- Bytes of a triangle presence bitmask.
+local FULL_TILE_PRESENCE_MASK = rep("\255", TILE_PRESENCE_BYTE_COUNT) -- Presence bitmask of a tile whose every triangle is present.
+
+-- Tile registration validation
+local TILE_GRID_STEP_TOLERANCE = 0.000001 -- Yards a registered tile's grid step may differ from TILE_GRID_STEP.
+local TILE_MAX_GRID_ERROR = 0.01 -- Largest accepted compiler grid error of a registered tile.
+
+-- Adaptive quadtree levels
+local ADAPTIVE_LEVEL_MAP_BYTE_COUNT = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS / 2 -- Bytes of an adaptive level map, two 4-bit cell levels per byte.
+local ADAPTIVE_LEVEL_SIZES = { [0] = 1, 2, 4, 8, 16, 32, 64, 128 } -- Leaf side length in cells for each adaptive level.
+-- Levels of the even and odd cells packed in one level map byte, and each cell coordinate aligned down to each level's leaf origin.
 local ADAPTIVE_LEVEL_LOW, ADAPTIVE_LEVEL_HIGH = {}, {}
 local ADAPTIVE_LEVEL_ALIGNED = {}
 for packed = 0, 255 do
@@ -110,33 +131,22 @@ for level = 0, 7 do
     end
     ADAPTIVE_LEVEL_ALIGNED[level] = aligned
 end
-local FULL_TILE_PRESENCE_MASK = rep("\255", TILE_PRESENCE_BYTE_COUNT)
-local TILE_SIZE = 533 + (1 / 3)
-local TILE_GRID_STEP = TILE_SIZE / 256
-local TILE_GRID_STEP_TOLERANCE = 0.000001
+
+-- Terrain sampling and walkability
+local TILE_ENDPOINT_GRID_TOLERANCE = 0.0001 -- Grid units a route endpoint may lie outside its tile grid.
+local PARALLEL_EPSILON = 0.000000000001 -- Below this, a denominator or slope difference counts as zero.
 local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floating-point rounding.
-local MAX_UPHILL_GRADIENT_SQUARED = tan(rad(50)) ^ 2
-local PATH_SMOOTH_PROBE_STEP = 0.0001 -- Yards past a leaf boundary used to identify the next leaf.
-local PATH_SMOOTH_TIE_TOLERANCE = 0.000001 -- Treat a segment this close to a triangle diagonal as lying on both triangles.
-local PATH_SMOOTH_SEAM_TOLERANCE = 0.01 -- Grid units a probe may overshoot a tile edge and still count as inside it.
-local PATH_SMOOTH_YIELD_INTERVAL = 500 -- Segment tests between yields of a sliced search.
-local PATH_BOUNDARY_TOLERANCE = 0.0001 -- Yards within which a segment is treated as lying on a leaf boundary line.
-local PATH_BOUNDARY_OFFSET = 0.002 -- Yards to each side at which a segment on a leaf boundary is also checked.
-local TEXTURE_DIR = "Interface\\AddOns\\" .. addonName .. (addonName == MAJOR and "\\textures\\" or "\\Libs\\LibNavMesh\\textures\\")
-local PATH_LINE_TEXTURE = TEXTURE_DIR .. "path-line.png"
-local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png"
-local PATH_WIDTH = 3
-local PATH_QUAD_SCALE = 16 / 12
-local PATH_MIN_SEGMENT_LENGTH = 4
-local ASYNC_FRAME_BUDGET_MS = 8
-local ASYNC_PROGRESS_INTERVAL_MS = 1000
+local MAX_UPHILL_GRADIENT_SQUARED = tan(rad(50)) ^ 2 -- Squared gradient of the steepest walkable uphill slope, 50 degrees.
+
+-- Leaf triangle geometry
+-- Vertices of each triangle type as {x, z}, in units of half its leaf side.
 local FIND_PATH_PATTERNS = {
     { { 1, 1 }, { 2, 0 }, { 2, 2 } },
     { { 0, 2 }, { 1, 1 }, { 2, 2 } },
     { { 0, 0 }, { 0, 2 }, { 1, 1 } },
     { { 0, 0 }, { 1, 1 }, { 2, 0 } },
 }
-local FIND_PATH_GRADIENT_DELTAS = {}
+local FIND_PATH_GRADIENT_DELTAS = {} -- Edge vectors from the first vertex of each triangle type, for computing its gradient.
 for triangleType = 1, 4 do
     local pattern = FIND_PATH_PATTERNS[triangleType]
     local a, b, c = pattern[1], pattern[2], pattern[3]
@@ -152,12 +162,13 @@ for level = 0, 7 do
         for index = 1, 3 do
             local vertex = FIND_PATH_PATTERNS[triangleType][index]
             local x, z = vertex[1] * size, vertex[2] * size
-            vertices[index] = floor(z / 2) * 257 + floor(x / 2) + (z % 2 == 0 and 0 or 129)
+            vertices[index] = floor(z / 2) * TILE_HEIGHT_ROW_PAIR_SAMPLES + floor(x / 2) + (z % 2 == 0 and 0 or TILE_HEIGHT_EVEN_ROW_SAMPLES)
         end
         offsets[triangleType] = vertices
     end
     FIND_PATH_HEIGHT_OFFSETS[level] = offsets
 end
+-- Sum of each triangle type's vertex coordinates in units of half its leaf side; a third of it is the centroid.
 local FIND_PATH_CENTROID_X_SUM = { 5, 3, 1, 3 }
 local FIND_PATH_CENTROID_Z_SUM = { 3, 5, 3, 1 }
 -- Neighbor type, cell X/Z offset, and twice the shared-edge midpoint in cell coordinates.
@@ -180,15 +191,58 @@ for triangleType = 1, 4 do
         end
     end
 end
+
+-- Portal graph search
 local FIND_PATH_ORIGIN = -1 -- Pseudo-node key of the route origin.
 local FIND_PATH_DESTINATION = -2 -- Pseudo-node key of the route destination.
+local PORTAL_SIDE_SLOTS = 4 -- Portal key stride: owner leaf key * PORTAL_SIDE_SLOTS + owner side.
 local FIND_PATH_YIELD_INTERVAL = 300 -- Expanded nodes between yields of a sliced search.
+
+-- Cluster graph search
 local CLUSTER_CELLS = 32 -- Fine cells per side of a search cluster; must match navmesh_compile.
-local CLUSTERS_PER_AXIS = TILE_CELLS_PER_AXIS / CLUSTER_CELLS
-local CLUSTERS_PER_TILE = CLUSTERS_PER_AXIS * CLUSTERS_PER_AXIS
-local CLUSTER_GRAPH_HEADER_BYTES = CLUSTERS_PER_TILE * 4
+local CLUSTERS_PER_AXIS = TILE_CELLS_PER_AXIS / CLUSTER_CELLS -- Search clusters per side of a tile.
+local CLUSTERS_PER_TILE = CLUSTERS_PER_AXIS * CLUSTERS_PER_AXIS -- Search clusters per tile.
+local CLUSTER_GRAPH_HEADER_BYTES = CLUSTERS_PER_TILE * 4 -- Bytes of a cluster graph's offset table, one uint32 per cluster.
 local CLUSTER_COST_SCALE = 1 / 8 -- Yards per unit of a stored intra-cluster cost.
 local CLUSTER_HUB_BITS = 16 -- Reachability hubs recorded per cluster entrance.
+
+-- Segment walkability and path smoothing
+local PATH_SMOOTH_PROBE_STEP = 0.0001 -- Yards past a leaf boundary used to identify the next leaf.
+local PATH_SMOOTH_TIE_TOLERANCE = 0.000001 -- Treat a segment this close to a triangle diagonal as lying on both triangles.
+local PATH_SMOOTH_CROSSING_TOLERANCE = 0.000001 -- Yards within which a segment ending on a diagonal or leaf boundary only touches it.
+local PATH_SMOOTH_EDGE_TOLERANCE = 0.01 -- Yards a segment may extend past loaded terrain and still count as walkable.
+local PATH_SMOOTH_SEAM_TOLERANCE = 0.01 -- Grid units a probe may overshoot a tile edge and still count as inside it.
+local PATH_BOUNDARY_TOLERANCE = 0.003 -- Yards within which a segment is treated as lying on a leaf boundary line; covers tile origins up to 0.0013 yd off the grid.
+local PATH_BOUNDARY_OFFSET = 0.005 -- Yards to each side at which a segment on a leaf boundary is also checked; must clear the widest seam gap.
+local PATH_SMOOTH_YIELD_INTERVAL = 500 -- Segment tests between yields of a sliced search.
+
+-- Asynchronous searches
+local ASYNC_FRAME_BUDGET_MS = 8 -- Milliseconds per frame spent advancing asynchronous searches.
+local ASYNC_PROGRESS_INTERVAL_MS = 1000 -- Milliseconds between progress callbacks of an asynchronous search.
+
+-- Route overlay
+-- Texture folder, whether the library loads as its own addon or embedded in another addon's Libs folder.
+local TEXTURE_DIR = "Interface\\AddOns\\" .. addonName .. (addonName == MAJOR and "\\textures\\" or "\\Libs\\LibNavMesh\\textures\\")
+local PATH_LINE_TEXTURE = TEXTURE_DIR .. "path-line.png" -- Texture of a route line segment.
+local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png" -- Texture of a route line end cap.
+local PATH_WIDTH = 3 -- Route line width in screen units.
+local PATH_QUAD_SCALE = 16 / 12 -- Line texture quad width per unit of visible line width, including the antialiasing fringe.
+local PATH_MIN_SEGMENT_LENGTH = 4 -- Yards below which a displayed route vertex is merged into a longer segment.
+-- Route overlay drawing settings.
+local PATH_OVERLAY = {
+    COLOR = { 1, 0.2, 0.1, 1 }, -- Route line color as red, green, blue, alpha.
+    COARSE_SIMPLIFY_RATIO = 0.175, -- Half-widths of deviation removed before rounding corners.
+    FINE_SIMPLIFY_RATIO = 0.125, -- Half-widths of deviation removed after rounding corners.
+    ROUND_MIN_DISTANCE_RATIO = 0.001, -- Half-widths below which a rounded point repeats the previous one.
+    ROUND_MIN_BEND = 0.001, -- Direction change below which a corner is not rounded.
+    ROUND_STEPS = 4, -- Segments of a rounded corner.
+    REVERSAL_COSINE = -0.95, -- Turn cosine below which a route line is split instead of joined.
+    MIN_CANVAS_DISTANCE_SQUARED = 0.00000001, -- Squared canvas distance below which a point repeats the previous one.
+    REDRAW_SCALE_CHANGE = 0.25, -- Relative zoom change that redraws the route before zooming settles.
+    SIMPLIFY_TOLERANCE = 2.5, -- Yards of deviation removed from a route before drawing it.
+    MIN_SEGMENT_LENGTH_SQUARED = 0.000001, -- Squared yards below which a segment counts as a point.
+    MAX_FRAME_LEVEL = 10000, -- Highest map frame level accepted as valid.
+}
 
 --- Route optimization criteria for FindPath.
 --- @enum LibNavMesh.PathCost
@@ -216,7 +270,7 @@ LibNavMesh.DEBUG = false
 --- @field heightMinimum number Minimum exported terrain height.
 --- @field heightScale number Height quantization scale.
 --- @field maxGridError number Maximum source-coordinate error when snapped to the grid.
---- @field heightSamples string Little-endian uint16 heights; 65535 denotes an absent sample.
+--- @field heightSamples string Little-endian uint16 heights; TILE_HEIGHT_ABSENT denotes an absent sample.
 --- @field trianglePresenceMask string? LSB-first bitset of present canonical triangles; omitted when all triangles are present.
 --- @field adaptiveLevelMap string? Two precomputed quadtree cell levels per byte, or nil for fine traversal.
 --- @field clusterGraph string? Packed cluster entrances and intra-cluster costs for hierarchical search.
@@ -232,12 +286,12 @@ local compiledTiles = {}
 --- Registered tiles indexed by map ID, then tile index (tileY * 64 + tileX).
 --- @type table<integer, table<integer, LibNavMesh.CompiledHeightfieldTile>>
 local compiledTilesByIndex = {}
-local adaptiveLevelMaps = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledHeightfieldTile, string>
-local mapTileCounts = {} --- @type table<integer, integer>
-local mapClusterGraphCounts = {} --- @type table<integer, integer>
+local adaptiveLevelMaps = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledHeightfieldTile, string> Adaptive level map of each tile.
+local mapTileCounts = {} --- @type table<integer, integer> Registered tiles per map ID.
+local mapClusterGraphCounts = {} --- @type table<integer, integer> Registered tiles with a cluster graph per map ID.
 local hierarchicalMaps = {} --- @type table<integer, boolean> Maps whose every registered tile has a cluster graph.
-local findPathCentroidCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
-local findPathGradientCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>>
+local findPathCentroidCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>> Leaf centroids by tile and triangle ID.
+local findPathGradientCache = {} --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, number[]>> Leaf gradients by tile and triangle ID.
 
 --- Check whether a value is a finite number.
 --- @param value any Number value to check.
@@ -255,11 +309,10 @@ local function GetHeightSampleIndex(gridX, gridZ)
         return nil
     end
 
-    -- Each pair of checkerboard rows contains 129 even-row samples and 128 odd-row samples.
-    if gridZ % 2 == 0 then
-        return floor(gridZ / 2) * 257 + floor(gridX / 2)
+        if gridZ % 2 == 0 then
+        return floor(gridZ / 2) * TILE_HEIGHT_ROW_PAIR_SAMPLES + floor(gridX / 2)
     end
-    return floor(gridZ / 2) * 257 + 129 + floor((gridX - 1) / 2)
+    return floor(gridZ / 2) * TILE_HEIGHT_ROW_PAIR_SAMPLES + TILE_HEIGHT_EVEN_ROW_SAMPLES + floor((gridX - 1) / 2)
 end
 
 --- Decode a height sample by its zero-based index.
@@ -274,7 +327,7 @@ local function GetHeightSampleByIndex(tile, sampleIndex)
     end
 
     local encodedHeight = lowByte + highByte * 256
-    if encodedHeight == 65535 then
+    if encodedHeight == TILE_HEIGHT_ABSENT then
         return nil
     end
     return tile.heightMinimum + encodedHeight * tile.heightScale
@@ -327,7 +380,7 @@ end
 --- @return number? weightC Third barycentric weight.
 local function GetTriangleWeights(x, z, a, b, c)
     local denominator = (b[2] - c[2]) * (a[1] - c[1]) + (c[1] - b[1]) * (a[2] - c[2])
-    if abs(denominator) < 0.000000000001 then
+    if abs(denominator) < PARALLEL_EPSILON then
         return nil
     end
 
@@ -355,11 +408,11 @@ function LibNavMesh.RegisterTile(tile)
         or tile.mapID ~= floor(tile.mapID)
         or not IsFiniteNumber(tile.tileY)
         or tile.tileY < 0
-        or tile.tileY >= 64
+        or tile.tileY >= WORLD_TILES_PER_AXIS
         or tile.tileY ~= floor(tile.tileY)
         or not IsFiniteNumber(tile.tileX)
         or tile.tileX < 0
-        or tile.tileX >= 64
+        or tile.tileX >= WORLD_TILES_PER_AXIS
         or tile.tileX ~= floor(tile.tileX)
         or tile.gridSide ~= TILE_GRID_SIDE
         or tile.triangleSlots ~= TILE_TRIANGLE_SLOTS
@@ -375,7 +428,7 @@ function LibNavMesh.RegisterTile(tile)
         or not IsFiniteNumber(tile.heightScale)
         or tile.heightScale < 0
         or not IsFiniteNumber(tile.maxGridError)
-        or tile.maxGridError > 0.01
+        or tile.maxGridError > TILE_MAX_GRID_ERROR
         or type(tile.heightSamples) ~= "string"
         or #tile.heightSamples ~= TILE_HEIGHT_BYTE_COUNT
         or (tile.triangleCount == TILE_TRIANGLE_SLOTS
@@ -430,7 +483,7 @@ function LibNavMesh.RegisterTile(tile)
         tilesByIndex = {}
         compiledTilesByIndex[tile.mapID] = tilesByIndex
     end
-    tilesByIndex[tile.tileY * 64 + tile.tileX] = tile
+    tilesByIndex[tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX] = tile
     if tile.adaptiveLevelMap then
         adaptiveLevelMaps[tile] = tile.adaptiveLevelMap
     end
@@ -538,10 +591,10 @@ end
 --- @field pathCapTextures Texture[] Reusable end caps.
 --- @field invalidPathWarning boolean? Whether invalid waypoints were already reported.
 
-local pathOverlays = {}       --- @type table<LibNavMesh.PathDisplayHandle, LibNavMesh.PathOverlay>
-local unusedPathOverlays = {} --- @type LibNavMesh.PathOverlay[]
-local legacyPathHandle        --- @type LibNavMesh.PathDisplayHandle?
-local pathOverlayProvider     --- @type LibNavMesh.PathOverlayProviderMixin?
+local pathOverlays = {}       --- @type table<LibNavMesh.PathDisplayHandle, LibNavMesh.PathOverlay> Displayed overlays by handle.
+local unusedPathOverlays = {} --- @type LibNavMesh.PathOverlay[] Hidden overlays kept for reuse.
+local legacyPathHandle        --- @type LibNavMesh.PathDisplayHandle? Route shown by SetPath and SetDestination.
+local pathOverlayProvider     --- @type LibNavMesh.PathOverlayProviderMixin? Data provider attached to the World Map.
 
 --- Validate the map ID and planar coordinates of a world-position-like value.
 --- @param worldPosition any World-position-like value to validate.
@@ -589,7 +642,7 @@ local function SnapshotPathForDisplay(path)
     return snapshot
 end
 
-local SimplifyPathForOverlay --- @type fun(path: LibNavMesh.Waypoints): LibNavMesh.Waypoints
+local SimplifyPathForOverlay --- @type fun(path: LibNavMesh.Waypoints): LibNavMesh.Waypoints Forward declaration; defined with the route helpers.
 
 --- Read the player's current map ID and planar world coordinates.
 --- @return LibNavMesh.WorldPosition? worldPosition Current player world position, or nil when unavailable.
@@ -660,11 +713,11 @@ local function GetOverlayFrameLevel(map, artTop)
     end
 
     local highlightLevel = manager:GetValidFrameLevel("PIN_FRAME_LEVEL_MAP_HIGHLIGHT")
-    if not IsFiniteNumber(highlightLevel) or highlightLevel < 0 or highlightLevel > 10000 then
+    if not IsFiniteNumber(highlightLevel) or highlightLevel < 0 or highlightLevel > PATH_OVERLAY.MAX_FRAME_LEVEL then
         return nil
     end
 
-    if artTop ~= nil and (not IsFiniteNumber(artTop) or artTop >= 10000) then
+    if artTop ~= nil and (not IsFiniteNumber(artTop) or artTop >= PATH_OVERLAY.MAX_FRAME_LEVEL) then
         return nil
     end
     return max(highlightLevel, artTop and artTop + 1 or highlightLevel)
@@ -766,7 +819,7 @@ local function RoundCanvasPath(points, halfWidth)
     end
 
     local rounded = { points[1] }
-    local minimumDistanceSquared = (halfWidth * 0.001) ^ 2
+    local minimumDistanceSquared = (halfWidth * PATH_OVERLAY.ROUND_MIN_DISTANCE_RATIO) ^ 2
 
     local function AddPoint(point)
         local previous = rounded[#rounded]
@@ -788,12 +841,12 @@ local function RoundCanvasPath(points, halfWidth)
         -- Limit the quadratic corner cut so the thick line does not fold over itself.
         local bend = sqrt((outX - inX) ^ 2 + (outY - inY) ^ 2)
         local dot = inX * outX + inY * outY
-        local cut = bend > 0.001 and min(2 * halfWidth / bend, inLength / 2, outLength / 2) or 0
+        local cut = bend > PATH_OVERLAY.ROUND_MIN_BEND and min(2 * halfWidth / bend, inLength / 2, outLength / 2) or 0
         if cut >= halfWidth / 2 and cut * (1 + dot) >= halfWidth * bend then
             local startX, startY = corner.x - inX * cut, corner.y - inY * cut
             local endX, endY = corner.x + outX * cut, corner.y + outY * cut
-            for step = 0, 4 do
-                local t = step / 4
+            for step = 0, PATH_OVERLAY.ROUND_STEPS do
+                local t = step / PATH_OVERLAY.ROUND_STEPS
                 local u = 1 - t
                 AddPoint({
                     x = u * u * startX + 2 * u * t * corner.x + t * t * endX,
@@ -852,7 +905,7 @@ local function GetPathTexture(view, textures, index, asset)
         texture:SetTexelSnappingBias(0)
         textures[index] = texture
     end
-    texture:SetVertexColor(1, 0.2, 0.1, 1)
+    texture:SetVertexColor(unpack(PATH_OVERLAY.COLOR))
     texture:Show()
     return texture
 end
@@ -870,7 +923,7 @@ local function DrawPathRun(provider, points, halfWidth, segmentCount, capCount)
         return segmentCount, capCount
     end
 
-    points = SimplifyCanvasPath(points, halfWidth * 0.175)
+    points = SimplifyCanvasPath(points, halfWidth * PATH_OVERLAY.COARSE_SIMPLIFY_RATIO)
     points = DistinctCanvasPoints(points)
 
     if #points < 2 then
@@ -878,7 +931,7 @@ local function DrawPathRun(provider, points, halfWidth, segmentCount, capCount)
     end
 
     points = RoundCanvasPath(points, halfWidth)
-    points = SimplifyCanvasPath(points, halfWidth * 0.125)
+    points = SimplifyCanvasPath(points, halfWidth * PATH_OVERLAY.FINE_SIMPLIFY_RATIO)
     points = DistinctCanvasPoints(points)
 
     if #points < 2 then
@@ -891,7 +944,7 @@ local function DrawPathRun(provider, points, halfWidth, segmentCount, capCount)
         local ax, ay = point.x - before.x, point.y - before.y
         local bx, by = after.x - point.x, after.y - point.y
         local lengths = sqrt((ax * ax + ay * ay) * (bx * bx + by * by))
-        if ax * bx + ay * by < -0.95 * lengths then
+        if ax * bx + ay * by < PATH_OVERLAY.REVERSAL_COSINE * lengths then
             local first, second = {}, {}
             for pointIndex = 1, index do first[#first + 1] = points[pointIndex] end
 
@@ -1058,13 +1111,13 @@ function PathOverlayProviderMixin:RefreshAllData()
                     local point = { x = canvasWidth * position.x, y = canvasHeight * position.y }
                     local previous = points[#points]
                     local dx, dy = previous and point.x - previous.x or 0, previous and point.y - previous.y or 0
-                    if not previous or dx * dx + dy * dy > 0.00000001 then
+                    if not previous or dx * dx + dy * dy > PATH_OVERLAY.MIN_CANVAS_DISTANCE_SQUARED then
                         if #points >= 2 then
                             local before = points[#points - 1]
                             local prevX, prevY = previous.x - before.x, previous.y - before.y
                             local dot = prevX * dx + prevY * dy
                             local lengths = sqrt((prevX * prevX + prevY * prevY) * (dx * dx + dy * dy))
-                            if dot < -0.95 * lengths then
+                            if dot < PATH_OVERLAY.REVERSAL_COSINE * lengths then
                                 segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
                                 points = { previous }
                             end
@@ -1147,7 +1200,7 @@ local function GetPathOverlayProvider()
             -- Redraw after zoom settles or its scale changes enough to noticeably affect line width.
             local settled = scale == provider.observedScale
             provider.observedScale = scale
-            local needsRedraw = not provider.drawnScale or (scale ~= provider.drawnScale and (settled or abs(scale / provider.drawnScale - 1) > 0.25))
+            local needsRedraw = not provider.drawnScale or (scale ~= provider.drawnScale and (settled or abs(scale / provider.drawnScale - 1) > PATH_OVERLAY.REDRAW_SCALE_CHANGE))
             if needsRedraw then
                 provider:RefreshAllData()
             end
@@ -1246,7 +1299,7 @@ local function GetFindPathTriangleGradient(tile, triangleID)
         return nil
     end
     local deltas = FIND_PATH_GRADIENT_DELTAS[triangleType + 1]
-    local sampleBase = cellZ * 257 + cellX
+    local sampleBase = cellZ * TILE_HEIGHT_ROW_PAIR_SAMPLES + cellX
     local offsets = FIND_PATH_HEIGHT_OFFSETS[level][triangleType + 1]
     local heightA = GetHeightSampleByIndex(tile, sampleBase + offsets[1])
     local heightB = GetHeightSampleByIndex(tile, sampleBase + offsets[2])
@@ -1323,7 +1376,8 @@ end
 local function FindContainingTerrainTriangle(tile, worldPosition)
     local gridX = (worldPosition.worldY - tile.originX) / tile.gridStep
     local gridZ = (worldPosition.worldX - tile.originZ) / tile.gridStep
-    if gridX < -0.0001 or gridX > 256.0001 or gridZ < -0.0001 or gridZ > 256.0001 then
+    local tolerance = TILE_ENDPOINT_GRID_TOLERANCE
+    if gridX < -tolerance or gridX > TILE_GRID_LAST + tolerance or gridZ < -tolerance or gridZ > TILE_GRID_LAST + tolerance then
         return nil
     end
 
@@ -1574,7 +1628,7 @@ end
 local function AddSearchPortal(context, leaf, leafKey, side, size, neighborKey, neighborSide, neighborSize,
                                tile, leafX, leafZ, neighborTile, neighborX, neighborZ, entry, neighborEntry)
     local ownerIsLeaf = size < neighborSize or (size == neighborSize and leafKey < neighborKey)
-    local portalKey = ownerIsLeaf and leafKey * 4 + side or neighborKey * 4 + neighborSide
+    local portalKey = ownerIsLeaf and leafKey * PORTAL_SIDE_SLOTS + side or neighborKey * PORTAL_SIDE_SLOTS + neighborSide
     if not context.portalX[portalKey] then
         if ownerIsLeaf then
             context.portalX[portalKey] = tile.originZ + (leafZ * 4 + entry[5] * size) * tile.gridStep / 2
@@ -1646,8 +1700,8 @@ local function CollectSearchPortals(context, leafKey, leaf)
                     else
                         tileX, fineZ = tileX + 1, TILE_LAST_CELL
                     end
-                    neighborTileIndex = tileY * 64 + tileX
-                    neighborTile = tileY >= 0 and tileY < 64 and tileX >= 0 and tileX < 64 and tiles[neighborTileIndex] or nil
+                    neighborTileIndex = tileY * WORLD_TILES_PER_AXIS + tileX
+                    neighborTile = tileY >= 0 and tileY < WORLD_TILES_PER_AXIS and tileX >= 0 and tileX < WORLD_TILES_PER_AXIS and tiles[neighborTileIndex] or nil
                 end
 
                 if neighborTile then
@@ -1682,8 +1736,8 @@ local function EnsureSearchPortal(context, portalKey)
     if context.portalX[portalKey] then
         return true
     end
-    local side = portalKey % 4
-    local ownerKey = (portalKey - side) / 4
+    local side = portalKey % PORTAL_SIDE_SLOTS
+    local ownerKey = (portalKey - side) / PORTAL_SIDE_SLOTS
     local triangleID = ownerKey % TILE_TRIANGLE_SLOTS
     if not context.tiles[(ownerKey - triangleID) / TILE_TRIANGLE_SLOTS] then
         return false
@@ -1709,8 +1763,8 @@ local function GetEntranceInfo(context, portalKey)
     end
 
     local tiles = context.tiles
-    local side = portalKey % 4
-    local ownerKey = (portalKey - side) / 4
+    local side = portalKey % PORTAL_SIDE_SLOTS
+    local ownerKey = (portalKey - side) / PORTAL_SIDE_SLOTS
     local triangleID = ownerKey % TILE_TRIANGLE_SLOTS
     local tileIndex = (ownerKey - triangleID) / TILE_TRIANGLE_SLOTS
     local tile = tiles[tileIndex]
@@ -1745,8 +1799,8 @@ local function GetEntranceInfo(context, portalKey)
             else
                 tileX, fineZ = tileX + 1, TILE_LAST_CELL
             end
-            neighborTileIndex = tileY * 64 + tileX
-            if tileY < 0 or tileY >= 64 or tileX < 0 or tileX >= 64 then
+            neighborTileIndex = tileY * WORLD_TILES_PER_AXIS + tileX
+            if tileY < 0 or tileY >= WORLD_TILES_PER_AXIS or tileX < 0 or tileX >= WORLD_TILES_PER_AXIS then
                 neighborTileIndex = nil
             end
         end
@@ -1884,6 +1938,7 @@ end
 --- @field reachedBy integer[] Mask of the hubs that can walk to each entrance.
 --- @field inHub boolean[] Whether each entrance belongs to a hub.
 
+-- Decoded cluster graph blocks by tile and local cluster index.
 local clusterBlockCache = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, LibNavMesh.ClusterBlock>>
 
 --- Return the decoded entrance list of a cluster, or nil if its tile has no cluster graph.
@@ -2070,33 +2125,78 @@ local function IsSegmentInteriorWalkable(mapTiles, startX, startY, endX, endY)
     end
 
     local probeStep = PATH_SMOOTH_PROBE_STEP / length
+    local crossingTolerance = PATH_SMOOTH_CROSSING_TOLERANCE / length
     local tile --- @type LibNavMesh.CompiledHeightfieldTile?
     local progress = 0
-    while progress < 1 do
+    -- A segment ending on a leaf boundary must not be checked against the leaf beyond it, which rounding can leave a vanishing piece of.
+    while progress < 1 - crossingTolerance do
         local probe = min(1, progress + probeStep)
         local worldX, worldY = startX + probe * deltaX, startY + probe * deltaY
         local gridX, gridZ
         if tile then
             gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
         end
-        if not tile or gridX < 0 or gridX >= TILE_GRID_SIDE - 1 or gridZ < 0 or gridZ >= TILE_GRID_SIDE - 1 then
-            tile = mapTiles[floor(32 - worldY / TILE_SIZE) .. "_" .. floor(32 - worldX / TILE_SIZE)]
+        if not tile or gridX < 0 or gridX >= TILE_GRID_LAST or gridZ < 0 or gridZ >= TILE_GRID_LAST then
+            tile = mapTiles[floor(WORLD_TILE_CENTER - worldY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - worldX / TILE_SIZE)]
             if not tile then
-                return (1 - progress) * length < 0.01
+                return (1 - progress) * length < PATH_SMOOTH_EDGE_TOLERANCE
             end
             gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
+            local last = TILE_GRID_LAST
+
+            -- A probe in the gap past a tile's edge belongs to the tile the segment is heading into, not the one behind it.
+            local neighborY, neighborX = tile.tileY, tile.tileX
+            if gridX >= last and deltaY > 0 then
+                neighborY = neighborY - 1
+            elseif gridX < 0 and deltaY < 0 then
+                neighborY = neighborY + 1
+            end
+            if gridZ >= last and deltaX > 0 then
+                neighborX = neighborX - 1
+            elseif gridZ < 0 and deltaX < 0 then
+                neighborX = neighborX + 1
+            end
+            local neighbor = (neighborY ~= tile.tileY or neighborX ~= tile.tileX) and mapTiles[neighborY .. "_" .. neighborX]
+            if neighbor then
+                tile = neighbor
+                gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
+            end
+
+            -- Neighboring tile grids leave a hair-wide gap at seams, which only touches the seam: resume where the segment enters this grid.
+            local gridDeltaX, gridDeltaZ = deltaY / tile.gridStep, deltaX / tile.gridStep
+            local enter = progress
+            if gridX < 0 and gridDeltaX > 0 then
+                enter = max(enter, probe - gridX / gridDeltaX)
+            elseif gridX >= last and gridDeltaX < 0 then
+                enter = max(enter, probe + (last - gridX) / gridDeltaX)
+            end
+            if gridZ < 0 and gridDeltaZ > 0 then
+                enter = max(enter, probe - gridZ / gridDeltaZ)
+            elseif gridZ >= last and gridDeltaZ < 0 then
+                enter = max(enter, probe + (last - gridZ) / gridDeltaZ)
+            end
+            if enter > progress and (min(enter, 1) - progress) * length <= PATH_SMOOTH_SEAM_TOLERANCE * tile.gridStep then
+                if enter >= 1 - crossingTolerance then
+                    return true
+                end
+                progress = enter
+                probe = min(1, progress + probeStep)
+                worldX, worldY = startX + probe * deltaX, startY + probe * deltaY
+                gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
+            end
+
             -- Seam points can fall a hair outside the tile that owns them, so clamp tiny overshoots.
             if gridX < 0 and gridX > -PATH_SMOOTH_SEAM_TOLERANCE then
                 gridX = 0
-            elseif gridX >= TILE_GRID_SIDE - 1 and gridX < TILE_GRID_SIDE - 1 + PATH_SMOOTH_SEAM_TOLERANCE then
-                gridX = TILE_GRID_SIDE - 1 - PATH_SMOOTH_TIE_TOLERANCE
+            elseif gridX >= TILE_GRID_LAST and gridX < TILE_GRID_LAST + PATH_SMOOTH_SEAM_TOLERANCE then
+                gridX = TILE_GRID_LAST - PATH_SMOOTH_TIE_TOLERANCE
             end
             if gridZ < 0 and gridZ > -PATH_SMOOTH_SEAM_TOLERANCE then
                 gridZ = 0
-            elseif gridZ >= TILE_GRID_SIDE - 1 and gridZ < TILE_GRID_SIDE - 1 + PATH_SMOOTH_SEAM_TOLERANCE then
-                gridZ = TILE_GRID_SIDE - 1 - PATH_SMOOTH_TIE_TOLERANCE
+            elseif gridZ >= TILE_GRID_LAST and gridZ < TILE_GRID_LAST + PATH_SMOOTH_SEAM_TOLERANCE then
+                gridZ = TILE_GRID_LAST - PATH_SMOOTH_TIE_TOLERANCE
             end
-            if gridX < 0 or gridX >= TILE_GRID_SIDE - 1 or gridZ < 0 or gridZ >= TILE_GRID_SIDE - 1 then
+            if gridX < 0 or gridX >= TILE_GRID_LAST or gridZ < 0 or gridZ >= TILE_GRID_LAST then
                 return false
             end
         end
@@ -2120,18 +2220,21 @@ local function IsSegmentInteriorWalkable(mapTiles, startX, startY, endX, endY)
         -- Leaf-local offsets from the center; both diagonals of the leaf split it into its four triangles.
         local offsetX, offsetZ = (gridX - leafGridX) / size - 1, (gridZ - leafGridZ) / size - 1
         local slopeX, slopeZ = gridDeltaX / size, gridDeltaZ / size
+        -- A crossing at either end of the piece only touches a diagonal, such as a segment ending on the portal between two triangles;
+        -- rounding would otherwise leave a vanishing piece on the diagonal that is checked against the triangle beyond it.
         local bounds = { progress, nil, nil, min(leafEnd, 1) }
+        local first, last = progress + crossingTolerance, bounds[4] - crossingTolerance
         local count = 1
-        if abs(slopeX - slopeZ) > 0.000000000001 then
+        if abs(slopeX - slopeZ) > PARALLEL_EPSILON then
             local crossing = probe + (offsetZ - offsetX) / (slopeX - slopeZ)
-            if crossing > progress and crossing < bounds[4] then
+            if crossing > first and crossing < last then
                 count = count + 1
                 bounds[count] = crossing
             end
         end
-        if abs(slopeX + slopeZ) > 0.000000000001 then
+        if abs(slopeX + slopeZ) > PARALLEL_EPSILON then
             local crossing = probe - (offsetX + offsetZ) / (slopeX + slopeZ)
-            if crossing > progress and crossing < bounds[4] then
+            if crossing > first and crossing < last then
                 count = count + 1
                 bounds[count] = crossing
                 if count == 3 and bounds[2] > bounds[3] then
@@ -2182,7 +2285,7 @@ local function IsSegmentWalkable(mapTiles, startX, startY, endX, endY)
         return false
     end
 
-    local tile = mapTiles[floor(32 - startY / TILE_SIZE) .. "_" .. floor(32 - startX / TILE_SIZE)]
+    local tile = mapTiles[floor(WORLD_TILE_CENTER - startY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - startX / TILE_SIZE)]
     if not tile then
         return true
     end
@@ -2300,16 +2403,16 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         return nil, "NO_COVERAGE", "cross-map pathfinding is not implemented"
     end
 
-    local tileY = floor(32 - origin.worldY / TILE_SIZE)
-    local tileX = floor(32 - origin.worldX / TILE_SIZE)
+    local tileY = floor(WORLD_TILE_CENTER - origin.worldY / TILE_SIZE)
+    local tileX = floor(WORLD_TILE_CENTER - origin.worldX / TILE_SIZE)
     local mapTiles = compiledTiles[origin.mapID]
     local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
     if not tile then
         return nil, "NO_COVERAGE", "compiled terrain for the origin tile is not loaded"
     end
 
-    local destinationTileY = floor(32 - destination.worldY / TILE_SIZE)
-    local destinationTileX = floor(32 - destination.worldX / TILE_SIZE)
+    local destinationTileY = floor(WORLD_TILE_CENTER - destination.worldY / TILE_SIZE)
+    local destinationTileX = floor(WORLD_TILE_CENTER - destination.worldX / TILE_SIZE)
     local destinationTile = mapTiles[destinationTileY .. "_" .. destinationTileX]
     if not destinationTile then
         return nil, "NO_COVERAGE", "compiled terrain for the destination tile is not loaded"
@@ -2322,8 +2425,8 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     end
 
     local tiles = compiledTilesByIndex[origin.mapID]
-    local originLeafKey = (tile.tileY * 64 + tile.tileX) * TILE_TRIANGLE_SLOTS + originTriangleID
-    local destinationLeafKey = (destinationTile.tileY * 64 + destinationTile.tileX) * TILE_TRIANGLE_SLOTS + destinationTriangleID
+    local originLeafKey = (tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX) * TILE_TRIANGLE_SLOTS + originTriangleID
+    local destinationLeafKey = (destinationTile.tileY * WORLD_TILES_PER_AXIS + destinationTile.tileX) * TILE_TRIANGLE_SLOTS + destinationTriangleID
     --- @type LibNavMesh.SearchContext
     local context = {
         tiles = tiles,
@@ -2505,8 +2608,8 @@ end
 --- @field callback fun(path: LibNavMesh.PathHandle?, errorCode: LibNavMesh.FindPathErrorCode?, message: string?) Completion callback.
 --- @field progressCallback? fun(expanded: integer, distanceToGoal: number) Progress callback.
 --- @field nextProgressAt number Earliest time for the next progress notification.
-local asyncSearches = {} --- @type LibNavMesh.AsyncSearch[]
-local asyncDriver --- @type Frame?
+local asyncSearches = {} --- @type LibNavMesh.AsyncSearch[] Pending asynchronous searches, advanced in order.
+local asyncDriver --- @type Frame? Frame whose OnUpdate advances asynchronous searches.
 
 --- Resume queued searches until the per-frame time budget is spent.
 local function RunAsyncSearches()
@@ -2562,7 +2665,7 @@ local function PointToSegmentDistance(point, startPoint, endPoint)
     local deltaX = endPoint.worldX - startPoint.worldX
     local deltaY = endPoint.worldY - startPoint.worldY
     local lengthSquared = deltaX * deltaX + deltaY * deltaY
-    if lengthSquared <= 0.000001 then
+    if lengthSquared <= PATH_OVERLAY.MIN_SEGMENT_LENGTH_SQUARED then
         deltaX = point.worldX - startPoint.worldX
         deltaY = point.worldY - startPoint.worldY
         return sqrt(deltaX * deltaX + deltaY * deltaY)
@@ -2600,7 +2703,7 @@ SimplifyPathForOverlay = function(path)
             end
         end
 
-        if furthestIndex and maximumDistance > 2.5 then
+        if furthestIndex and maximumDistance > PATH_OVERLAY.SIMPLIFY_TOLERANCE then
             keep[furthestIndex] = true
             SimplifyRange(startIndex, furthestIndex)
             SimplifyRange(furthestIndex, endIndex)
@@ -2732,7 +2835,7 @@ end
 -- Debugging and testing region
 ------------------------------------------------------------------------------------------------------------------------
 if LibNavMesh.DEBUG then
-    local debugPathHandle --- @type LibNavMesh.PathDisplayHandle?
+    local debugPathHandle --- @type LibNavMesh.PathDisplayHandle? Route shown by the debug route command.
 
     --- Clear the debug-only route.
     local function ClearDebugOverlay()
@@ -2780,8 +2883,8 @@ if LibNavMesh.DEBUG then
     --- @return LibNavMesh.CompiledTerrainSample? sample Interpolated terrain sample, or nil on failure.
     --- @return string? errorMessage Why the position could not be sampled.
     local function QueryCompiledTerrain(worldPosition)
-        local tileY = floor(32 - worldPosition.worldY / TILE_SIZE)
-        local tileX = floor(32 - worldPosition.worldX / TILE_SIZE)
+        local tileY = floor(WORLD_TILE_CENTER - worldPosition.worldY / TILE_SIZE)
+        local tileX = floor(WORLD_TILE_CENTER - worldPosition.worldX / TILE_SIZE)
         local mapTiles = compiledTiles[worldPosition.mapID]
         local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
         if not tile then
@@ -2790,14 +2893,14 @@ if LibNavMesh.DEBUG then
 
         local gridX = (worldPosition.worldY - tile.originX) / tile.gridStep
         local gridZ = (worldPosition.worldX - tile.originZ) / tile.gridStep
-        local gridTolerance = 0.0001
-        local outsideGrid = gridX < -gridTolerance or gridX > TILE_GRID_SIDE - 1 + gridTolerance
-            or gridZ < -gridTolerance or gridZ > TILE_GRID_SIDE - 1 + gridTolerance
+        local gridTolerance = TILE_ENDPOINT_GRID_TOLERANCE
+        local outsideGrid = gridX < -gridTolerance or gridX > TILE_GRID_LAST + gridTolerance
+            or gridZ < -gridTolerance or gridZ > TILE_GRID_LAST + gridTolerance
         if outsideGrid then
             return nil, "position falls outside the compiled tile grid"
         end
-        gridX = max(0, min(TILE_GRID_SIDE - 1, gridX))
-        gridZ = max(0, min(TILE_GRID_SIDE - 1, gridZ))
+        gridX = max(0, min(TILE_GRID_LAST, gridX))
+        gridZ = max(0, min(TILE_GRID_LAST, gridZ))
 
         local cellX = min(floor(gridX / 2), TILE_CELLS_PER_AXIS - 1)
         local cellZ = min(floor(gridZ / 2), TILE_CELLS_PER_AXIS - 1)
@@ -2865,8 +2968,8 @@ if LibNavMesh.DEBUG then
             return nil
         end
 
-        local viewerTileX = floor(32 - worldPosition.worldY / TILE_SIZE)
-        local viewerTileY = floor(32 - worldPosition.worldX / TILE_SIZE)
+        local viewerTileX = floor(WORLD_TILE_CENTER - worldPosition.worldY / TILE_SIZE)
+        local viewerTileY = floor(WORLD_TILE_CENTER - worldPosition.worldX / TILE_SIZE)
         print(format("LibNavMesh: UIMapID=%d mapID=%d local x=%.6f y=%.6f", uiMapID, worldPosition.mapID, uiMapPosition.x, uiMapPosition.y))
         print(format("LibNavMesh: worldX=%.3f worldY=%.3f candidate tile=adt_%d_%d.obj", worldPosition.worldX, worldPosition.worldY, viewerTileX, viewerTileY))
 
@@ -2898,9 +3001,9 @@ if LibNavMesh.DEBUG then
     --- @field route LibNavMesh.Waypoints? Last successfully displayed route.
     --- @field refreshToken integer? Identifies the latest routing request so stale results are dropped.
 
-    local debugPaths = {}       --- @type table<integer, LibNavMesh.DebugPath>
-    local nextDebugPathID = 1
-    local currentDebugPath      --- @type LibNavMesh.DebugPath?
+    local debugPaths = {}       --- @type table<integer, LibNavMesh.DebugPath> Debug paths by ID.
+    local nextDebugPathID = 1   -- ID of the next debug path created.
+    local currentDebugPath      --- @type LibNavMesh.DebugPath? Path that new waypoints are added to.
 
     --- Hide a debug path's overlay.
     --- @param debugPath LibNavMesh.DebugPath Path whose overlay is removed.
@@ -3096,7 +3199,7 @@ if LibNavMesh.DEBUG then
             debugPath.waypoints[#debugPath.waypoints + 1] = waypoint
             print(format("LibNavMesh path %d: waypoint %d = map %d worldX=%.3f worldY=%.3f tile=adt_%d_%d",
                 debugPath.id, #debugPath.waypoints, mapID, waypoint.worldX, waypoint.worldY,
-                floor(32 - waypoint.worldY / TILE_SIZE), floor(32 - waypoint.worldX / TILE_SIZE)))
+                floor(WORLD_TILE_CENTER - waypoint.worldY / TILE_SIZE), floor(WORLD_TILE_CENTER - waypoint.worldX / TILE_SIZE)))
         elseif action == "mode" then
             local mode = lower(arguments[2] or "")
             if (mode ~= "async" and mode ~= "sync" and mode ~= "sliced") or #arguments ~= 2 then

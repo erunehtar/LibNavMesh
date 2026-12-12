@@ -37,7 +37,7 @@ local destination = {
     worldY = tonumber(arg[coordinateStart + 3]) or -1139.558,
 }
 local FINE_VALIDATION_STEP = 0.25
-local SEAM_NUDGES = { { 0.001, 0.001 }, { 0.001, -0.001 }, { -0.001, 0.001 }, { -0.001, -0.001 } } -- Diagonal offsets that leave any tile seam or corner on every side.
+local SEAM_NUDGES = { { 0.005, 0.005 }, { 0.005, -0.005 }, { -0.005, 0.005 }, { -0.005, -0.005 } } -- Diagonal offsets that clear any seam gap or corner on every side.
 
 local library = {}
 LibStub = setmetatable({ NewLibrary = function() return library end }, {
@@ -168,8 +168,8 @@ do
             if atCorner then
                 checked = checked - 1
             elseif not triangleID then
-                -- Tile origins are not exactly on the 533⅓ yd grid, so a sample on a seam can fall a hair outside its tile;
-                -- such a sample counts only when every point a hair away diagonally is present and allowed.
+                -- Tile origins are up to 0.0013 yd off the 533⅓ yd grid, so a sample on a seam can fall a hair outside its tile;
+                -- such a sample counts only when every point 0.005 yd away diagonally is present and allowed.
                 local seamCovered = true
                 for _, nudge in ipairs(SEAM_NUDGES) do
                     local nudged = { worldX = position.worldX + nudge[1], worldY = position.worldY + nudge[2] }

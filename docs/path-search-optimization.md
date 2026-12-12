@@ -248,6 +248,34 @@ Routes are slightly longer because a straight hop pins the route to both entranc
 
 The benchmark's fine-mesh validation reported one uncovered sample on stormwind-blackrock. Compiled tile origins are up to 0.00065 yd off the 533⅓ yd grid, so a sample 0.0003 yd from a tile seam fell outside the tile the validator computed; points 0.001 yd away were present and allowed on both tiles. The validator now accepts a sample it cannot locate only when all four diagonal points 0.001 yd away are present and allowed.
 
+### Weighted Abstract Heuristic and Segment Check Fixes (2026-12-11)
+
+Multiplying the cluster search's straight-line heuristic by a weight was measured on 100 random routes per continent (at least 1,500 yd apart) plus both Azeroth benchmark routes, comparing smoothed lengths with the unweighted search:
+
+| Weight | Azeroth total time | Mean / worst length change | Kalimdor total time | Mean / worst length change |
+| --- | --- | --- | --- | --- |
+| 1.0 | 18.7 s | 0 / 0 | 51.0 s | 0 / 0 |
+| 1.1 | 17.5 s | -0.07% / +0.49% | 48.1 s | -0.01% / +0.66% |
+| 1.2 | 19.6 s | +0.02% / +2.6% | 65.1 s | +0.12% / +1.5% |
+| 1.3 | 18.7 s | +0.21% / +3.4% | 44.1 s | +0.39% / +4.0% |
+| 1.5 | 20.4 s | +0.78% / +6.4% | 36.7 s | +1.09% / +5.4% |
+
+The abstract search is only part of a query: higher weights pick hops that cost more to refine and smooth, and the total time barely moves until routes become noticeably longer. The weight was not adopted.
+
+The sweep found reachable routes reported as `NO_PATH` because the final verification rejected them. The search allowed every step, but the segment test that smoothing and verification share rejected some of them:
+
+- **A step ending on a diagonal or leaf boundary.** Rounding left a vanishing piece past the end, which was checked against the triangle beyond the portal; that triangle may be steep or missing. Crossings within 0.000001 yd of either end of a piece, and a final remainder of that length, are now ignored.
+- **A step starting or ending at a tile seam.** Tile origins are up to 0.0013 yd off the 533⅓ yd grid, leaving a gap of up to 0.0026 yd between neighboring grids. A probe in the gap was clamped into the tile behind the step, or onto the far grid edge, shifting the geometry. The walk now moves to the tile the step is heading into and resumes where the step enters its grid; a step that ends in the gap only touches the seam.
+
+The independent fine-mesh validation of 60 random routes then found one real safety gap, present before these changes: a 20.8 yd step running along a Kalimdor seam inside the gap, with a steep triangle on the far side that forbids its heading. Segments on a cell line are also checked to each side, but only when they lie within 0.0001 yd of a line of the starting tile's grid, so a seam line of the neighboring tile was missed. The tolerance is now 0.003 yd and the side offset 0.005 yd, both wider than the largest seam gap; this only makes the test stricter. The validator's seam nudges grew from 0.001 to 0.005 yd for the same reason.
+
+After the fixes, 300 random routes (150 per continent, at least 1,000 yd apart) had no raw step rejected by the segment test and no verification failure, and all 60 validated routes passed the fine-mesh check with no violations. New tests cover steps that start or end on a diagonal next to a missing triangle, steps that start or end at a seam with a gap, and steps along a seam with a steep triangle on either side; the old library fails three of them, including the unsafe seam case.
+
+| Query | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock, desktop | 5,414.746 yd, 27 points | 5,414.801 yd, 27 points, 0.16–0.17 s |
+| stratholme-thandol, desktop | 7,408.561 yd, 66 points | 7,408.503 yd, 67 points, 0.29 s |
+
 ## Idea Backlog
 
 - Flatten per-tile caches (gradients, centroids, steepness) into flat arrays or precomputed compiler output.
