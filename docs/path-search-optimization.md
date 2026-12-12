@@ -99,6 +99,7 @@ Each entry records the idea, the change, the measurements against the previous b
 | 2026-12-11 | Hierarchy prototype, portal graph, 32-cell clusters | 0.088 s | 13,036 | 5,408.720 yd | Promising; see below |
 | 2026-12-11 | Hierarchical search in the library, full Azeroth data | 0.144–0.175 s (313 ms in game) | 16,800 | 5,410.462 yd | Adopted; see below |
 | 2026-12-11 | Reachability hubs, unreachable plaguelands-stranglethorn | 226 s → 38 ms | 4.97 M → 5,785 | `NO_PATH` | Adopted; see below |
+| 2026-12-12 | Cheaper cluster search expansions | abstract 98–101 → 71–72 ms (243 ms in game) | 7,866 entrances, unchanged | 5,414.801 yd, unchanged | Adopted; see below |
 
 Weighted A* (multiplying the heuristic in the heap score; scratch copy, not committed) gives up to about four times fewer seconds with smoothed routes within about 1% of the optimum, but expansions plateau above 120,000 because the search still floods the dead end before turning. It remains a cheap fallback and may combine with a hierarchy; it is not adopted on its own yet.
 
@@ -275,6 +276,30 @@ After the fixes, 300 random routes (150 per continent, at least 1,000 yd apart) 
 | --- | --- | --- |
 | stormwind-blackrock, desktop | 5,414.746 yd, 27 points | 5,414.801 yd, 27 points, 0.16–0.17 s |
 | stratholme-thandol, desktop | 7,408.561 yd, 66 points | 7,408.503 yd, 67 points, 0.29 s |
+
+### Cheaper Cluster Search Expansions (2026-12-12)
+
+An in-game phase profile of stormwind-blackrock (with `scriptProfile` enabled, so about 2.2 times the desktop times in every phase) put 182.6 of 339.1 ms in the abstract search: 36 ms in `SearchClusterGraph` itself, 47 ms in 15,733 `GetClusterBlock` calls (about two per expanded entrance), 30 ms in 27,354 `GetEntranceInfo` calls, and most of the rest in the `Relax` closure and heap. The profiler is kept out of the library for now.
+
+Changes, all with byte-identical routes:
+
+- The intra-cluster edge loop relaxes its targets inline instead of calling the `Relax` closure, which remains for the origin and destination.
+- Each query caches cluster blocks by global cluster index, so an expansion no longer repeats the tile and per-tile cache lookups.
+- Entrance positions and clusters are cached in flat per-query arrays instead of one table per entrance.
+- Blocks decode with inline `byte` reads, and hub masks are read only when needed: the endpoint hub check reads them for the endpoint clusters, and hub membership is decoded per block only when the search avoids hubs.
+
+Desktop times of the abstract search, measured by wrapping `SearchClusterGraph`; the first query after loading also decodes the blocks it touches (636 on stormwind-blackrock), which stay cached:
+
+| Query | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock, first query | 98–101 ms | 71–72 ms |
+| stormwind-blackrock, warm | 67–85 ms | 59–63 ms |
+| stratholme-thandol, first query | 99–102 ms | 79–85 ms |
+| stratholme-thandol, warm | 74–91 ms | 69–70 ms |
+| stormwind-blackrock, in game (sync) | 291 ms | 243 ms first query, about 229 ms after |
+| plaguelands-stranglethorn (unreachable), desktop | 63 ms | 62 ms |
+
+The in-game reference of 291 ms predates commit f3e7ce43, so part of the in-game difference may come from that commit. The search still reads 166,572 edges to expand 7,866 entrances (about 21 each, at about 0.35 µs per edge) and pops about 10,000 stale heap entries, so further per-node work has little left to gain; the remaining levers are fewer expansions (a landmark heuristic) or fewer edges per entrance.
 
 ## Idea Backlog
 

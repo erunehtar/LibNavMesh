@@ -1411,55 +1411,6 @@ local function PopFindPathHeap(heap)
     return result
 end
 
---- Read a little-endian unsigned 16-bit integer.
---- @param data string Packed bytes.
---- @param offset integer Zero-based byte offset.
---- @return integer value Decoded value.
-local function ReadUInt16(data, offset)
-    local low, high = byte(data, offset + 1, offset + 2)
-    return low + high * 256
-end
-
---- Combine two hub masks.
---- @param left integer Mask of up to CLUSTER_HUB_BITS bits.
---- @param right integer Mask of up to CLUSTER_HUB_BITS bits.
---- @return integer union Bits set in either mask.
-local function UnionHubMasks(left, right)
-    local union, value = 0, 1
-    for _ = 1, CLUSTER_HUB_BITS do
-        local leftBit, rightBit = left % 2, right % 2
-        if leftBit == 1 or rightBit == 1 then
-            union = union + value
-        end
-        left, right, value = (left - leftBit) / 2, (right - rightBit) / 2, value * 2
-    end
-    return union
-end
-
---- Report whether two hub masks share a bit.
---- @param left integer Mask of up to CLUSTER_HUB_BITS bits.
---- @param right integer Mask of up to CLUSTER_HUB_BITS bits.
---- @return boolean shared Whether some bit is set in both masks.
-local function HubMasksIntersect(left, right)
-    while left > 0 and right > 0 do
-        local leftBit, rightBit = left % 2, right % 2
-        if leftBit == 1 and rightBit == 1 then
-            return true
-        end
-        left, right = (left - leftBit) / 2, (right - rightBit) / 2
-    end
-    return false
-end
-
---- Read a little-endian unsigned 32-bit integer.
---- @param data string Packed bytes.
---- @param offset integer Zero-based byte offset.
---- @return integer value Decoded value.
-local function ReadUInt32(data, offset)
-    local byte1, byte2, byte3, byte4 = byte(data, offset + 1, offset + 4)
-    return byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
-end
-
 --- A route endpoint inside a leaf, used as a pseudo-node by portal searches.
 --- @class LibNavMesh.SearchEndpoint
 --- @field worldX number Position on the vertical-on-map axis.
@@ -1486,7 +1437,10 @@ end
 --- @field portalSideA table<integer, integer> Owner side holding the portal.
 --- @field portalLeafB table<integer, integer> Leaf key of the other leaf.
 --- @field portalSideB table<integer, integer> Side of the other leaf holding the portal.
---- @field entrances table<integer, table> Cluster entrance midpoint and clusters by portal key, derived from the key alone.
+--- @field entranceX table<integer, number> Cluster entrance midpoint on the vertical-on-map axis, by portal key; derived from the key alone.
+--- @field entranceY table<integer, number> Cluster entrance midpoint on the horizontal-on-map axis, by portal key.
+--- @field entranceClusterA table<integer, integer> Cluster of the entrance portal's owner leaf, by portal key.
+--- @field entranceClusterB table<integer, integer|false> Cluster of the leaf across the entrance portal, or false off the map, by portal key.
 --- @field endpoints table<integer, LibNavMesh.SearchEndpoint> Route origin and destination by pseudo-node key.
 --- @field destination LibNavMesh.WorldPosition Route destination, for progress reports.
 --- @field expanded integer Nodes expanded so far by every search of the query.
@@ -1673,9 +1627,9 @@ end
 --- @return integer? clusterA Cluster of the owner leaf.
 --- @return integer? clusterB Cluster of the leaf across the owner's side, or nil if its tile is not loaded.
 local function GetEntranceInfo(context, portalKey)
-    local entrance = context.entrances[portalKey]
-    if entrance then
-        return entrance[1], entrance[2], entrance[3], entrance[4]
+    local cachedX = context.entranceX[portalKey]
+    if cachedX then
+        return cachedX, context.entranceY[portalKey], context.entranceClusterA[portalKey], context.entranceClusterB[portalKey] or nil
     end
 
     local tiles = context.tiles
@@ -1729,7 +1683,8 @@ local function GetEntranceInfo(context, portalKey)
             clusterB = nil
         end
     end
-    context.entrances[portalKey] = { worldX, worldY, clusterA, clusterB }
+    context.entranceX[portalKey], context.entranceY[portalKey] = worldX, worldY
+    context.entranceClusterA[portalKey], context.entranceClusterB[portalKey] = clusterA, clusterB or false
     return worldX, worldY, clusterA, clusterB
 end
 
@@ -1845,14 +1800,63 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
     return distance, parent
 end
 
+--- Read a little-endian unsigned 16-bit integer.
+--- @param data string Packed bytes.
+--- @param offset integer Zero-based byte offset.
+--- @return integer value Decoded value.
+local function ReadUInt16(data, offset)
+    local low, high = byte(data, offset + 1, offset + 2)
+    return low + high * 256
+end
+
+--- Read a little-endian unsigned 32-bit integer.
+--- @param data string Packed bytes.
+--- @param offset integer Zero-based byte offset.
+--- @return integer value Decoded value.
+local function ReadUInt32(data, offset)
+    local byte1, byte2, byte3, byte4 = byte(data, offset + 1, offset + 4)
+    return byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
+end
+
+--- Combine two hub masks.
+--- @param left integer Mask of up to CLUSTER_HUB_BITS bits.
+--- @param right integer Mask of up to CLUSTER_HUB_BITS bits.
+--- @return integer union Bits set in either mask.
+local function UnionHubMasks(left, right)
+    local union, value = 0, 1
+    for _ = 1, CLUSTER_HUB_BITS do
+        local leftBit, rightBit = left % 2, right % 2
+        if leftBit == 1 or rightBit == 1 then
+            union = union + value
+        end
+        left, right, value = (left - leftBit) / 2, (right - rightBit) / 2, value * 2
+    end
+    return union
+end
+
+--- Report whether two hub masks share a bit.
+--- @param left integer Mask of up to CLUSTER_HUB_BITS bits.
+--- @param right integer Mask of up to CLUSTER_HUB_BITS bits.
+--- @return boolean shared Whether some bit is set in both masks.
+local function HubMasksIntersect(left, right)
+    while left > 0 and right > 0 do
+        local leftBit, rightBit = left % 2, right % 2
+        if leftBit == 1 and rightBit == 1 then
+            return true
+        end
+        left, right = (left - leftBit) / 2, (right - rightBit) / 2
+    end
+    return false
+end
+
 --- Decoded entrances of one cluster of a compiled tile.
 --- @class LibNavMesh.ClusterBlock
+--- @field data string Packed cluster graph of the tile.
 --- @field keys integer[] Entrance portal keys.
 --- @field indexOf table<integer, integer> Entrance index by portal key.
 --- @field rows integer[] Zero-based byte offset of each entrance's edge list.
---- @field reaches integer[] Mask of the hubs each entrance can walk to.
---- @field reachedBy integer[] Mask of the hubs that can walk to each entrance.
---- @field inHub boolean[] Whether each entrance belongs to a hub.
+--- @field maskOffset integer Zero-based byte offset of the entrances' hub mask pairs.
+--- @field inHub boolean[]? Whether each entrance belongs to a hub, decoded on first use.
 
 -- Decoded cluster graph blocks by tile and local cluster index.
 local clusterBlockCache = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledHeightfieldTile, table<integer, LibNavMesh.ClusterBlock>>
@@ -1861,7 +1865,6 @@ local clusterBlockCache = setmetatable({}, { __mode = "k" }) --- @type table<Lib
 --- @param tiles table<integer, LibNavMesh.CompiledHeightfieldTile> Map tiles by tile index.
 --- @param cluster integer Global cluster index.
 --- @return LibNavMesh.ClusterBlock? block Decoded entrances.
---- @return string? data Packed cluster graph of the tile.
 local function GetClusterBlock(tiles, cluster)
     local localCluster = cluster % CLUSTERS_PER_TILE
     local tile = tiles[(cluster - localCluster) / CLUSTERS_PER_TILE]
@@ -1876,29 +1879,56 @@ local function GetClusterBlock(tiles, cluster)
     end
     local block = tileBlocks[localCluster]
     if not block then
-        local offset = ReadUInt32(data, localCluster * 4)
-        local count = ReadUInt16(data, offset)
+        -- Decoded inline: blocks are decoded on first use during the search, so call overhead per field adds up.
+        local byte1, byte2, byte3, byte4 = byte(data, localCluster * 4 + 1, localCluster * 4 + 4)
+        local offset = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
+        local low, high = byte(data, offset + 1, offset + 2)
+        local count = low + high * 256
         offset = offset + 2
-        block = { keys = {}, indexOf = {}, rows = {}, reaches = {}, reachedBy = {}, inHub = {} }
+        local keys, indexOf, rows = {}, {}, {}
         for index = 1, count do
-            local key = ReadUInt32(data, offset)
-            block.keys[index], block.indexOf[key] = key, index
+            byte1, byte2, byte3, byte4 = byte(data, offset + 1, offset + 4)
+            local key = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
+            keys[index], indexOf[key] = key, index
             offset = offset + 4
         end
+        local maskOffset = offset
+        offset = offset + count * 4
         for index = 1, count do
-            local reaches, reachedBy = ReadUInt16(data, offset), ReadUInt16(data, offset + 2)
-            -- An entrance that reaches a hub and is reached from it belongs to that hub.
-            block.reaches[index], block.reachedBy[index] = reaches, reachedBy
-            block.inHub[index] = HubMasksIntersect(reaches, reachedBy)
-            offset = offset + 4
+            rows[index] = offset
+            low, high = byte(data, offset + 1, offset + 2)
+            offset = offset + 2 + (low + high * 256) * 4
         end
-        for index = 1, count do
-            block.rows[index] = offset
-            offset = offset + 2 + ReadUInt16(data, offset) * 4
-        end
+        block = { data = data, keys = keys, indexOf = indexOf, rows = rows, maskOffset = maskOffset }
         tileBlocks[localCluster] = block
     end
-    return block, data
+    return block
+end
+
+--- Return the hub masks of one entrance of a cluster block.
+--- @param block LibNavMesh.ClusterBlock Decoded cluster block.
+--- @param index integer Entrance index in the block.
+--- @return integer reaches Mask of the hubs the entrance can walk to.
+--- @return integer reachedBy Mask of the hubs that can walk to the entrance.
+local function GetClusterBlockHubMasks(block, index)
+    local offset = block.maskOffset + (index - 1) * 4
+    return ReadUInt16(block.data, offset), ReadUInt16(block.data, offset + 2)
+end
+
+--- Return whether each entrance of a cluster block belongs to a hub, decoding the flags on first use.
+--- @param block LibNavMesh.ClusterBlock Decoded cluster block.
+--- @return boolean[] inHub Hub membership by entrance index.
+local function GetClusterBlockInHub(block)
+    local inHub = block.inHub
+    if not inHub then
+        inHub = {}
+        for index = 1, #block.keys do
+            -- An entrance that reaches a hub and is reached from it belongs to that hub.
+            inHub[index] = HubMasksIntersect(GetClusterBlockHubMasks(block, index))
+        end
+        block.inHub = inHub
+    end
+    return inHub
 end
 
 --- Find the sequence of cluster entrances from the origin to the destination over the precomputed cluster graph.
@@ -1912,11 +1942,16 @@ end
 --- @return integer[]? hopClusters Cluster in which each hop is walked, indexed by the hop's end.
 local function SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination, avoidHubs)
     local tiles, destination = context.tiles, context.destination
+    local destinationX, destinationY = destination.worldX, destination.worldY
+    local entranceX, entranceY = context.entranceX, context.entranceY
+    local entranceClusterA, entranceClusterB = context.entranceClusterA, context.entranceClusterB
     local distance, parent, parentCluster, closed = { [FIND_PATH_ORIGIN] = 0 }, {}, {}, {}
+    local blocks = {} --- @type table<integer, LibNavMesh.ClusterBlock|false> Blocks by cluster, or false without a cluster graph.
     local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
     PushFindPathHeap(heap, FIND_PATH_ORIGIN, 0)
 
     local current
+    -- Relax one node; the edge loop below inlines this for intra-cluster edges.
     local function Relax(node, cost, cluster)
         local known = distance[node]
         if closed[node] or (known and cost >= known) then
@@ -1964,9 +1999,10 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
             if current == FIND_PATH_ORIGIN then
                 local block = GetClusterBlock(tiles, originCluster)
                 if block then
+                    local inHub = avoidHubs and GetClusterBlockInHub(block)
                     for index = 1, #block.keys do
                         local cost = fromOrigin[block.keys[index]]
-                        if cost and not (avoidHubs and block.inHub[index]) then
+                        if cost and not (inHub and inHub[index]) then
                             Relax(block.keys[index], cost, originCluster)
                         end
                     end
@@ -1981,22 +2017,45 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                     end
                 end
             else
-                local _, _, clusterA, clusterB = GetEntranceInfo(context, current)
+                -- Every expanded entrance was relaxed first, which cached its clusters.
+                local clusterA, clusterB = entranceClusterA[current], entranceClusterB[current]
                 for which = 1, 2 do
                     local cluster = which == 1 and clusterA or clusterB
-                    local block, data = nil, nil
+                    local block = nil --- @type LibNavMesh.ClusterBlock|false|nil
                     if cluster and (which == 1 or cluster ~= clusterA) then
-                        block, data = GetClusterBlock(tiles, cluster)
+                        block = blocks[cluster]
+                        if block == nil then
+                            block = GetClusterBlock(tiles, cluster) or false
+                            blocks[cluster] = block
+                        end
                     end
-                    local index = block and data and block.indexOf[current]
-                    if block and data and index then
+                    local index = block and block.indexOf[current]
+                    if block and index then
+                        local data, keys = block.data, block.keys
+                        local inHub = avoidHubs and GetClusterBlockInHub(block)
                         local offset = block.rows[index]
-                        local keys, inHub = block.keys, block.inHub
-                        for edgeOffset = offset + 2, offset + ReadUInt16(data, offset) * 4 - 2, 4 do
+                        local countLow, countHigh = byte(data, offset + 1, offset + 2)
+                        for edgeOffset = offset + 2, offset + (countLow + countHigh * 256) * 4 - 2, 4 do
                             local targetLow, targetHigh, costLow, costHigh = byte(data, edgeOffset + 1, edgeOffset + 4)
                             local target = targetLow + targetHigh * 256 + 1
-                            if not (avoidHubs and inHub[target]) then
-                                Relax(keys[target], currentCost + (costLow + costHigh * 256) * CLUSTER_COST_SCALE, cluster)
+                            local node = keys[target]
+                            if not closed[node] and not (inHub and inHub[target]) then
+                                local cost = currentCost + (costLow + costHigh * 256) * CLUSTER_COST_SCALE
+                                local known = distance[node]
+                                if not known or cost < known then
+                                    local nodeX = entranceX[node] --- @type number?
+                                    local nodeY --- @type number?
+                                    if nodeX then
+                                        nodeY = entranceY[node]
+                                    else
+                                        nodeX, nodeY = GetEntranceInfo(context, node)
+                                    end
+                                    if nodeX then
+                                        distance[node], parent[node], parentCluster[node] = cost, current, cluster
+                                        local deltaX, deltaY = destinationX - nodeX, destinationY - nodeY
+                                        PushFindPathHeap(heap, node, cost + sqrt(deltaX * deltaX + deltaY * deltaY))
+                                    end
+                                end
                             end
                         end
                     end
@@ -2355,7 +2414,10 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         portalSideA = {},
         portalLeafB = {},
         portalSideB = {},
-        entrances = {},
+        entranceX = {},
+        entranceY = {},
+        entranceClusterA = {},
+        entranceClusterB = {},
         endpoints = {
             [FIND_PATH_ORIGIN] = { worldX = origin.worldX, worldY = origin.worldY, leafKey = originLeafKey },
             [FIND_PATH_DESTINATION] = { worldX = destination.worldX, worldY = destination.worldY, leafKey = destinationLeafKey },
@@ -2422,7 +2484,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             if originBlock then
                 for index = 1, #originBlock.keys do
                     if fromOrigin[originBlock.keys[index]] then
-                        originReaches = UnionHubMasks(originReaches, originBlock.reaches[index])
+                        originReaches = UnionHubMasks(originReaches, (GetClusterBlockHubMasks(originBlock, index)))
                     end
                 end
             end
@@ -2430,7 +2492,8 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             if destinationBlock then
                 for index = 1, #destinationBlock.keys do
                     if toDestination[destinationBlock.keys[index]] then
-                        destinationReachedBy = UnionHubMasks(destinationReachedBy, destinationBlock.reachedBy[index])
+                        local _, reachedBy = GetClusterBlockHubMasks(destinationBlock, index)
+                        destinationReachedBy = UnionHubMasks(destinationReachedBy, reachedBy)
                     end
                 end
             end
