@@ -195,11 +195,18 @@ installation, build, maps, and output directory:
 .\nw.exe --auto-export --source local --local-path "<WoW installation root>" --product "<product>" --version "<version>" --maps "<map IDs>" --export-collision --skip-existing --out "<add-on export directory>"
 ```
 
-## Navigation Heightfield Compiler
+## Navmesh Compiler
 
-The C++ terrain converter, batch task, output schema, and build instructions are documented in [heightfield-compiler.md](./heightfield-compiler.md). Compiled Lua chunks belong under `data/<product>/<version>/<map>/`, matching their export's product, version, and map.
+The C++ terrain converter, batch task, output schema, and build instructions are documented in [navmesh-compiler.md](./navmesh-compiler.md). Compiled Lua chunks belong under `data/<product>/<version>/<map>/`, matching their export's product, version, and map.
 
+## Path Search
+
+How `FindPath` searches the compiled data at runtime, from the portal graph and the cluster hierarchy to smoothing and verification, is documented in [path-search.md](./path-search.md).
 
 ## Path Search Optimization
 
 The running log of path-search performance work, with the benchmark routes, the baseline, and every experiment tried, is in [path-search-optimization.md](./path-search-optimization.md).
+
+## Navigation Glossary
+
+The terms used by the compiler, the generated data and the path search, such as leaf, cell map, portal, cluster, entrance, edge and hub, are defined in [glossary.md](./glossary.md).

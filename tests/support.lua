@@ -10,6 +10,17 @@ support.ROOT = (root == nil or root == "") and "." or root
 
 support.TILE_SIZE = 533 + 1 / 3 -- Yards per side of a map tile.
 support.GRID_STEP = support.TILE_SIZE / 256 -- Yards between neighboring grid samples.
+support.DATA_SOURCE = { schemaVersion = 1, sourceProduct = "test", sourceBuild = "test" } -- Data source of test tiles.
+
+local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square, as in navmesh_compile.
+local MAX_GRADIENT_SQUARED = math.tan(math.rad(50)) ^ 2 -- Squared gradient above which a triangle is steep.
+-- Runtime triangle vertex patterns, in units of half the leaf side.
+local PATTERNS = {
+    { { 1, 1 }, { 2, 0 }, { 2, 2 } },
+    { { 0, 2 }, { 1, 1 }, { 2, 2 } },
+    { { 0, 0 }, { 0, 2 }, { 1, 1 } },
+    { { 0, 0 }, { 1, 1 }, { 2, 0 } },
+}
 
 --- Return a named upvalue of a function and its index, failing if the function has none by that name.
 --- @param fn function Function whose upvalues are searched.
@@ -30,7 +41,8 @@ function support.upvalue(fn, wanted)
 end
 
 --- Load LibNavMesh with stubbed LibStub, C_Map and SlashCmdList; define any other WoW API stubs before calling this.
---- @param options { path: string?, debug: boolean? }? Library source path (default: the repository's LibNavMesh.lua) and whether to force LibNavMesh.DEBUG on.
+--- @param options { path: string?, debug: boolean?, noDataSource: boolean? }? Library source path (default: the repository's
+--- LibNavMesh.lua), whether to force LibNavMesh.DEBUG on, and whether to skip registering the test data source.
 --- @return table library The loaded library table.
 function support.loadLibrary(options)
     options = options or {}
@@ -50,35 +62,151 @@ function support.loadLibrary(options)
         assert(replacements == 1, "LibNavMesh.DEBUG assignment not found")
     end
     assert(loadstring(text, "@" .. path))("LibNavMesh")
+    if not options.noDataSource and library.RegisterDataSource then
+        assert(library.RegisterDataSource(support.DATA_SOURCE))
+    end
     return library
 end
 
---- Build a flat tile at height zero with every triangle present, then apply field overrides.
---- @param fields table? Fields that replace the defaults.
---- @return table tile Tile data accepted by LibNavMesh.RegisterTile.
-function support.flatTile(fields)
-    local tile = {
-        schemaVersion = 1,
-        sourceProduct = "test",
-        sourceBuild = "test",
-        mapID = 0,
-        tileY = 31,
-        tileX = 31,
-        gridSide = 257,
-        triangleSlots = 65536,
-        triangleCount = 65536,
-        originX = 0,
-        originZ = 0,
-        gridStep = support.GRID_STEP,
-        heightMinimum = 0,
-        heightScale = 0,
-        maxGridError = 0,
-        heightSamples = string.rep("\0\0", 33025),
-    }
-    for key, value in pairs(fields or {}) do
-        tile[key] = value
+--- Load one map's generated tiles, after the data source of its product and build (the map directory's parent).
+--- @param mapDirectory string Generated map directory holding tiles.xml.
+--- @return integer count Tiles loaded.
+function support.loadMapData(mapDirectory)
+    local sourcePath = mapDirectory:gsub("[/\\]+$", "") .. "\\..\\source.lua"
+    assert(loadfile(sourcePath), "missing data source next to the map: " .. sourcePath)()
+    local count = 0
+    for line in io.lines(mapDirectory .. "\\tiles.xml") do
+        local filename = line:match('file="(tile_%d+_%d+%.lua)"')
+        if filename then
+            assert(loadfile(mapDirectory .. "\\" .. filename))()
+            count = count + 1
+        end
     end
-    return tile
+    return count
+end
+
+--- Encode a steep triangle's uphill direction as navmesh_compile does.
+--- @param gradientX number Height change per exported X unit.
+--- @param gradientZ number Height change per exported Z unit.
+--- @return integer code Steep triangle code.
+function support.encodeSteepDirection(gradientX, gradientZ)
+    local absX, absZ = math.abs(gradientX), math.abs(gradientZ)
+    local scale = math.max(absX, absZ)
+    local x, z = gradientX / scale, gradientZ / scale
+    local side, u
+    if absX >= absZ then
+        side, u = gradientX > 0 and 0 or 2, gradientX > 0 and z or -z
+    else
+        side, u = gradientZ > 0 and 1 or 3, gradientZ > 0 and -x or x
+    end
+    local step = math.floor((u + 1) * STEEP_DIRECTION_HALF_SIDE + 0.5)
+    if step >= STEEP_DIRECTION_HALF_SIDE * 2 then
+        step, side = step - STEEP_DIRECTION_HALF_SIDE * 2, (side + 1) % 4
+    end
+    return 64 + side * STEEP_DIRECTION_HALF_SIDE * 2 + step
+end
+
+--- Build a tile from heights as navmesh_compile does, with every triangle present on flat ground by default.
+--- Heights are quantized to multiples of options.scale, as the compiler quantizes them before classifying slopes.
+--- @param options table? Tile fields (mapID, tileY, tileX, originX, originZ) and terrain: heightAt(gridX, gridZ), scale,
+--- present (list of present triangle IDs; default all), missingSamples (list of {gridX, gridZ} without a height), and
+--- levels (merged leaf level by cell index cellZ * 128 + cellX; such cells must be walkable).
+--- @return table tile Tile data accepted by LibNavMesh.RegisterTile.
+function support.buildTile(options)
+    options = options or {}
+    local scale = options.scale or 0.0001
+    local heightAt = options.heightAt
+    local levels = options.levels or {}
+    local missing = {}
+    for _, sample in ipairs(options.missingSamples or {}) do
+        missing[sample[2] * 257 + sample[1]] = true
+    end
+    local present
+    if options.present then
+        present = {}
+        for _, triangleID in ipairs(options.present) do
+            present[triangleID] = true
+        end
+    end
+    local heights = {}
+    local function height(gridX, gridZ)
+        local key = gridZ * 257 + gridX
+        if missing[key] then
+            return nil
+        end
+        local value = heights[key]
+        if not value then
+            value = math.floor((heightAt and heightAt(gridX, gridZ) or 0) / scale + 0.5) * scale
+            heights[key] = value
+        end
+        return value
+    end
+    local function code(cellX, cellZ, triangleType)
+        if present and not present[triangleType * 16384 + cellZ * 128 + cellX] then
+            return 0
+        end
+        local pattern = PATTERNS[triangleType + 1]
+        local a, b, c = pattern[1], pattern[2], pattern[3]
+        local heightA = height(cellX * 2 + a[1], cellZ * 2 + a[2])
+        local heightB = height(cellX * 2 + b[1], cellZ * 2 + b[2])
+        local heightC = height(cellX * 2 + c[1], cellZ * 2 + c[2])
+        if not heightA or not heightB or not heightC then
+            return 0
+        end
+        if not heightAt then
+            return 1
+        end
+        local step = support.GRID_STEP
+        local ax, az = (b[1] - a[1]) * step * 1, (b[2] - a[2]) * step * 1
+        local bx, bz = (c[1] - a[1]) * step * 1, (c[2] - a[2]) * step * 1
+        local determinant = ax * bz - bx * az
+        local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
+        local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
+        if gradientX * gradientX + gradientZ * gradientZ > MAX_GRADIENT_SQUARED then
+            return support.encodeSteepDirection(gradientX, gradientZ)
+        end
+        return 1
+    end
+
+    local cellMap, records, recordCount = {}, {}, 0
+    for groupZ = 0, 63 do
+        for groupX = 0, 63 do
+            local cellX, cellZ = groupX * 2, groupZ * 2
+            local value = levels[cellZ * 128 + cellX] or 0
+            if value == 0 then
+                local record, any = {}, false
+                for quadrant = 0, 3 do
+                    for triangleType = 0, 3 do
+                        local triangleCode = code(cellX + quadrant % 2, cellZ + math.floor(quadrant / 2), triangleType)
+                        any = any or triangleCode ~= 0
+                        record[#record + 1] = string.char(triangleCode % 256, math.floor(triangleCode / 256))
+                    end
+                end
+                if any then
+                    value = 8 + recordCount
+                    recordCount = recordCount + 1
+                    records[recordCount] = table.concat(record)
+                end
+            end
+            cellMap[#cellMap + 1] = string.char(value % 256, math.floor(value / 256))
+        end
+    end
+    return {
+        mapID = options.mapID or 0,
+        tileY = options.tileY or 31,
+        tileX = options.tileX or 31,
+        originX = options.originX or 0,
+        originZ = options.originZ or 0,
+        cellMap = table.concat(cellMap),
+        fineTriangles = table.concat(records),
+    }
+end
+
+--- Build a flat tile with every triangle present, then apply buildTile options.
+--- @param options table? Options for support.buildTile.
+--- @return table tile Tile data accepted by LibNavMesh.RegisterTile.
+function support.flatTile(options)
+    return support.buildTile(options)
 end
 
 return support

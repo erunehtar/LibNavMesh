@@ -33,14 +33,32 @@ constexpr int kTrianglesPerType = kCellsPerAxis * kCellsPerAxis;
 constexpr int kTriangleSlotCount = kTriangleTypeCount * kTrianglesPerType;
 constexpr int kHeightSampleCount = 33025;
 constexpr int kHeightByteCount = kHeightSampleCount * 2;
-constexpr int kPresenceByteCount = kTriangleSlotCount / 8;
 constexpr double kTileSize = 533.3333333333333;
 constexpr double kGridStep = kTileSize / 256.0;
 constexpr double kGridTolerance = 0.01;
 constexpr double kDuplicateHeightTolerance = 0.01;
 constexpr double kAdaptiveSlopeMargin = 1.0 - 1e-9;
 constexpr int kAdaptiveMaxLevel = 7;
-constexpr std::uint16_t kMissingHeight = 65535;
+constexpr std::uint16_t kMissingHeight = 65535; // Quantized height of an absent sample; heights are internal to the compiler.
+
+// Generated data schema; the runtime's TILE_SCHEMA_VERSION must match.
+constexpr int kSchemaVersion = 1;
+
+// Cell map: one uint16 per aligned 2-by-2 group of cells, row-major. Values 1 to 7 are the level of the merged leaf covering
+// the group; kCellMapEmpty marks a fine group whose sixteen triangles are all absent; a value from kCellMapFineBase up is
+// kCellMapFineBase plus the index of the group's record in the fine triangle data.
+constexpr int kGroupsPerAxis = kCellsPerAxis / 2;
+constexpr int kGroupCount = kGroupsPerAxis * kGroupsPerAxis;
+constexpr unsigned int kCellMapEmpty = 0;
+constexpr unsigned int kCellMapFineBase = 8;
+constexpr int kFineRecordTriangles = 16; // Four cells of four triangles; triangle (cellZ % 2 * 2 + cellX % 2) * 4 + type.
+
+// Fine triangle codes, uint16 each. Codes 2 to 63 are reserved for later terrain classes, such as liquids.
+constexpr std::uint16_t kTriangleAbsent = 0; // No source triangle, or a missing height.
+constexpr std::uint16_t kTriangleWalkable = 1; // Present and not steep.
+constexpr unsigned int kTriangleSteepBase = 64; // Steep; the code minus this is the uphill direction (see EncodeSteepDirection).
+constexpr int kSteepHalfSide = 8184; // Direction steps per half side of the unit square.
+constexpr int kSteepSide = kSteepHalfSide * 2; // Direction steps per side of the unit square.
 
 using Point2 = std::pair<int, int>;
 using FaceShape = std::array<Point2, 3>;
@@ -85,6 +103,7 @@ struct Options
     fs::path output;
     fs::path mapInput;
     fs::path mapOutput;
+    fs::path sourceOutput;
     int mapID = -1;
     std::string sourceProduct;
     std::string sourceBuild;
@@ -96,6 +115,21 @@ const std::array<Pattern, kTriangleTypeCount> kPatterns = {{
     {{Point2{0, 0}, Point2{0, 2}, Point2{1, 1}}, 1.0 / 3.0, 1.0},
     {{Point2{0, 0}, Point2{1, 1}, Point2{2, 0}}, 1.0, 1.0 / 3.0},
 }};
+
+// Runtime triangle vertex patterns (FIND_PATH_PATTERNS), in units of half the leaf side.
+constexpr int kRuntimePatterns[kTriangleTypeCount][3][2] = {
+    {{1, 1}, {2, 0}, {2, 2}},
+    {{0, 2}, {1, 1}, {2, 2}},
+    {{0, 0}, {0, 2}, {1, 1}},
+    {{0, 0}, {1, 1}, {2, 0}},
+};
+
+// Unit-square direction of each side of the steep direction encoding: x = base + scale * u, z = base + scale * u, for u in
+// [-1, 1). Side 0 runs up the x = 1 edge, then the square is walked counterclockwise. Mirrors the runtime's STEEP_DIRECTION_*.
+constexpr double kSteepXBase[4] = {1.0, 0.0, -1.0, 0.0};
+constexpr double kSteepXScale[4] = {0.0, -1.0, 0.0, 1.0};
+constexpr double kSteepZBase[4] = {0.0, 1.0, 0.0, -1.0};
+constexpr double kSteepZScale[4] = {1.0, 0.0, -1.0, 0.0};
 
 [[noreturn]] void Fail(const std::string& message)
 {
@@ -117,15 +151,15 @@ std::string Usage()
 {
     return
         "Usage:\n"
-        "  navmesh_compile --input <tile.obj> --output <tile.lua>\n"
-        "                  --map-id <id> --source-product <product>\n"
-        "                  --source-build <build>\n"
-        "  navmesh_compile --map-input <map-dir> --map-output <data-map-dir>\n"
-        "                  --map-id <id> --source-product <product>\n"
+        "  navmesh_compile --input <tile.obj> --output <tile.lua> --map-id <id>\n"
+        "  navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id>\n"
+        "  navmesh_compile --source-output <source.lua> --source-product <product>\n"
         "                  --source-build <build>\n"
         "\n"
         "The map form compiles every adt_<Y>_<X>.obj in the directory and adds the\n"
-        "hierarchical search graph, which needs all tiles of the map at once.\n";
+        "hierarchical search graph, which needs all tiles of the map at once.\n"
+        "The source form writes the data source registration loaded before every\n"
+        "tile of one product and build.\n";
 }
 
 Options ParseArguments(int argc, char** argv)
@@ -163,6 +197,10 @@ Options ParseArguments(int argc, char** argv)
             {
                 options.mapOutput = value;
             }
+            else if (argument == "--source-output")
+            {
+                options.sourceOutput = value;
+            }
             else if (argument == "--map-id")
             {
                 std::size_t consumed = 0;
@@ -197,11 +235,14 @@ Options ParseArguments(int argc, char** argv)
 
     const bool tileMode = !options.input.empty() || !options.output.empty();
     const bool mapMode = !options.mapInput.empty() || !options.mapOutput.empty();
-    if (tileMode == mapMode || options.mapID < 0 || options.sourceProduct.empty() || options.sourceBuild.empty()
-        || (tileMode && (options.input.empty() || options.output.empty()))
-        || (mapMode && (options.mapInput.empty() || options.mapOutput.empty())))
+    const bool sourceMode = !options.sourceOutput.empty() || !options.sourceProduct.empty() || !options.sourceBuild.empty();
+    if (tileMode + mapMode + sourceMode != 1
+        || (tileMode && (options.input.empty() || options.output.empty() || options.mapID < 0))
+        || (mapMode && (options.mapInput.empty() || options.mapOutput.empty() || options.mapID < 0))
+        || (sourceMode && (options.sourceOutput.empty() || options.sourceProduct.empty() || options.sourceBuild.empty()
+            || options.mapID >= 0)))
     {
-        Fail("use either the tile or the map form, with all of its arguments\n" + Usage());
+        Fail("use exactly one of the tile, map or source forms, with all of its arguments\n" + Usage());
     }
     if (tileMode && SameFilePath(options.input, options.output))
     {
@@ -408,6 +449,9 @@ std::string LuaQuote(const std::string& value)
     return output.str();
 }
 
+// Write packed bytes as short Lua string literals joined with table.concat, which keeps the WoW parser's syntax depth flat.
+// Printable bytes other than the backslash and the quote are written as themselves and the rest as decimal escapes, so the
+// file stays plain ASCII. An escape takes at most three digits, so it is padded to three only when a digit follows it.
 void WriteByteString(
     std::ofstream& output,
     const char* fieldName,
@@ -421,12 +465,67 @@ void WriteByteString(
         output << "        \"";
         for (std::size_t i = offset; i < end; ++i)
         {
-            output << '\\' << std::setw(3) << std::setfill('0')
-                << static_cast<unsigned int>(bytes[i]) << std::setfill(' ');
+            const unsigned int value = bytes[i];
+            if (value >= 32 && value <= 126 && value != '\\' && value != '"')
+            {
+                output << static_cast<char>(value);
+            }
+            else if (i + 1 < end && bytes[i + 1] >= '0' && bytes[i + 1] <= '9')
+            {
+                output << '\\' << std::setw(3) << std::setfill('0') << value << std::setfill(' ');
+            }
+            else
+            {
+                output << '\\' << value;
+            }
         }
         output << "\",\n";
     }
     output << "    }),\n";
+}
+
+// Encode the uphill direction of a steep triangle as a point on the unit square's boundary, walked counterclockwise from the
+// bottom of its x = 1 edge in kSteepSide steps per side. Only the direction is kept: the runtime uses the gradient for the
+// sign of a dot product, and the step is under 0.004 degrees.
+std::uint16_t EncodeSteepDirection(double gradientX, double gradientZ)
+{
+    const double scale = std::max(std::abs(gradientX), std::abs(gradientZ));
+    if (!(scale > 0.0) || !IsFinite(scale))
+    {
+        Fail("steep triangle has no finite uphill direction");
+    }
+    const double x = gradientX / scale;
+    const double z = gradientZ / scale;
+    int side = 0;
+    double u = 0.0;
+    if (std::abs(gradientX) >= std::abs(gradientZ))
+    {
+        side = gradientX > 0.0 ? 0 : 2;
+        u = gradientX > 0.0 ? z : -z;
+    }
+    else
+    {
+        side = gradientZ > 0.0 ? 1 : 3;
+        u = gradientZ > 0.0 ? -x : x;
+    }
+    long step = std::lround((u + 1.0) * kSteepHalfSide);
+    if (step >= kSteepSide)
+    {
+        step -= kSteepSide;
+        side = (side + 1) % 4;
+    }
+    return static_cast<std::uint16_t>(kTriangleSteepBase + side * kSteepSide + step);
+}
+
+// Decode a steep triangle's direction exactly as the runtime does.
+void DecodeSteepDirection(std::uint16_t code, double& gradientX, double& gradientZ)
+{
+    const int value = code - static_cast<int>(kTriangleSteepBase);
+    const int step = value % kSteepSide;
+    const int side = (value - step) / kSteepSide;
+    const double u = step / static_cast<double>(kSteepHalfSide) - 1.0;
+    gradientX = kSteepXBase[side] + kSteepXScale[side] * u;
+    gradientZ = kSteepZBase[side] + kSteepZScale[side] * u;
 }
 
 std::vector<std::uint8_t> EncodeHeights(
@@ -569,13 +668,7 @@ std::vector<std::uint8_t> BuildAdaptiveLevelMap(
         }
     };
     assign(assign, kAdaptiveMaxLevel, 0, 0);
-
-    std::vector<std::uint8_t> packed(kTrianglesPerType / 2);
-    for (std::size_t i = 0; i < packed.size(); ++i)
-    {
-        packed[i] = static_cast<std::uint8_t>(levels[i * 2] + levels[i * 2 + 1] * 16);
-    }
-    return packed;
+    return levels;
 }
 
 /// Terrain data of one compiled tile, before it is written as Lua.
@@ -586,18 +679,130 @@ struct CompiledTile
     int tileX = 0;
     double originX = 0.0;
     double originZ = 0.0;
-    double heightMinimum = 0.0;
-    double heightScale = 0.0;
     double maximumGridError = 0.0;
     double maximumHeightError = 0.0;
     std::size_t vertexCount = 0;
     std::size_t sampleCount = 0;
     std::size_t faceCount = 0;
-    std::vector<std::uint8_t> heightBytes;
-    std::vector<std::uint8_t> trianglePresenceMask;
-    std::vector<std::uint8_t> adaptiveLevelMap;
+    std::size_t steepCount = 0; // Fine triangles coded steep.
+    std::size_t walkableCount = 0; // Fine triangles coded walkable.
+    std::size_t incompleteCount = 0; // Present fine triangles coded absent for a missing height.
+    std::vector<std::uint8_t> levels; // Adaptive level of every cell, row-major.
+    std::vector<std::uint16_t> fineCodes; // Code of every canonical triangle slot of a fine cell; unused under merged leaves.
+    std::vector<std::uint8_t> cellMap;
+    std::vector<std::uint8_t> fineTriangles;
     std::vector<std::uint8_t> clusterGraph;
 };
+
+// Compute a triangle's gradient from quantized heights, with the expression and evaluation order the runtime used when it
+// read heights, so that steep classification is unchanged. Returns false when a vertex height is missing.
+bool TriangleGradient(const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale,
+    int cellX, int cellZ, int size, int type, double& gradientX, double& gradientZ)
+{
+    std::array<double, 3> heights{};
+    for (int vertex = 0; vertex < 3; ++vertex)
+    {
+        const int gridX = cellX * 2 + kRuntimePatterns[type][vertex][0] * size;
+        const int gridZ = cellZ * 2 + kRuntimePatterns[type][vertex][1] * size;
+        const std::size_t offset = HeightSampleIndex(gridX, gridZ) * 2;
+        const unsigned int encoded = heightBytes[offset] + static_cast<unsigned int>(heightBytes[offset + 1]) * 256;
+        if (encoded == kMissingHeight)
+        {
+            return false;
+        }
+        heights[vertex] = heightMinimum + encoded * heightScale;
+    }
+    const int* a = kRuntimePatterns[type][0];
+    const int* b = kRuntimePatterns[type][1];
+    const int* c = kRuntimePatterns[type][2];
+    const double ax = (b[0] - a[0]) * kGridStep * size;
+    const double az = (b[1] - a[1]) * kGridStep * size;
+    const double bx = (c[0] - a[0]) * kGridStep * size;
+    const double bz = (c[1] - a[1]) * kGridStep * size;
+    const double determinant = ax * bz - bx * az;
+    gradientX = ((heights[1] - heights[0]) * bz - (heights[2] - heights[0]) * az) / determinant;
+    gradientZ = (ax * (heights[2] - heights[0]) - bx * (heights[1] - heights[0])) / determinant;
+    return true;
+}
+
+// Code every fine triangle and pack the cell map and the fine triangle records.
+void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, const std::vector<std::uint8_t>& heightBytes,
+    double heightMinimum, double heightScale)
+{
+    // Same expression and evaluation order as the runtime's former tan(rad(50)) ^ 2.
+    const double maxGradientSquared = std::pow(std::tan(50.0 * (3.14159265358979323846 / 180.0)), 2.0);
+    tile.fineCodes.assign(kTriangleSlotCount, kTriangleAbsent);
+    tile.cellMap.assign(kGroupCount * 2, 0);
+    tile.fineTriangles.clear();
+    for (int groupZ = 0; groupZ < kGroupsPerAxis; ++groupZ)
+    {
+        for (int groupX = 0; groupX < kGroupsPerAxis; ++groupX)
+        {
+            const int cellX = groupX * 2;
+            const int cellZ = groupZ * 2;
+            const int level = tile.levels[cellZ * kCellsPerAxis + cellX];
+            for (int quadrant = 1; quadrant < 4; ++quadrant)
+            {
+                if (tile.levels[(cellZ + quadrant / 2) * kCellsPerAxis + cellX + quadrant % 2] != level)
+                {
+                    Fail("adaptive levels differ inside a 2-by-2 cell group");
+                }
+            }
+            unsigned int value = static_cast<unsigned int>(level);
+            if (level == 0)
+            {
+                std::array<std::uint16_t, kFineRecordTriangles> record{};
+                bool anyPresent = false;
+                for (int quadrant = 0; quadrant < 4; ++quadrant)
+                {
+                    const int x = cellX + quadrant % 2;
+                    const int z = cellZ + quadrant / 2;
+                    for (int type = 0; type < kTriangleTypeCount; ++type)
+                    {
+                        const int triangle = type * kTrianglesPerType + z * kCellsPerAxis + x;
+                        std::uint16_t code = kTriangleAbsent;
+                        double gradientX = 0.0;
+                        double gradientZ = 0.0;
+                        if (!occupiedSlots[triangle])
+                        {
+                            code = kTriangleAbsent;
+                        }
+                        else if (!TriangleGradient(heightBytes, heightMinimum, heightScale, x, z, 1, type, gradientX, gradientZ))
+                        {
+                            ++tile.incompleteCount;
+                        }
+                        else if (gradientX * gradientX + gradientZ * gradientZ > maxGradientSquared)
+                        {
+                            code = EncodeSteepDirection(gradientX, gradientZ);
+                            ++tile.steepCount;
+                        }
+                        else
+                        {
+                            code = kTriangleWalkable;
+                            ++tile.walkableCount;
+                        }
+                        tile.fineCodes[triangle] = code;
+                        record[quadrant * 4 + type] = code;
+                        anyPresent = anyPresent || code != kTriangleAbsent;
+                    }
+                }
+                value = kCellMapEmpty;
+                if (anyPresent)
+                {
+                    value = kCellMapFineBase + static_cast<unsigned int>(tile.fineTriangles.size() / (kFineRecordTriangles * 2));
+                    for (const std::uint16_t code : record)
+                    {
+                        tile.fineTriangles.push_back(static_cast<std::uint8_t>(code & 0xFF));
+                        tile.fineTriangles.push_back(static_cast<std::uint8_t>(code >> 8));
+                    }
+                }
+            }
+            const int offset = (groupZ * kGroupsPerAxis + groupX) * 2;
+            tile.cellMap[offset] = static_cast<std::uint8_t>(value & 0xFF);
+            tile.cellMap[offset + 1] = static_cast<std::uint8_t>(value >> 8);
+        }
+    }
+}
 
 void WriteLuaFile(const fs::path& outputPath, const Options& options, const CompiledTile& tile)
 {
@@ -621,27 +826,13 @@ void WriteLuaFile(const fs::path& outputPath, const Options& options, const Comp
     output << "-- Generated by navmesh_compile. Do not edit by hand.\n"
         << "local LibNavMesh = LibStub(\"LibNavMesh\")\n"
         << "local success, errorCode, errorMessage = LibNavMesh.RegisterTile({\n"
-        << "    schemaVersion = 1,\n"
-        << "    sourceProduct = " << LuaQuote(options.sourceProduct) << ",\n"
-        << "    sourceBuild = " << LuaQuote(options.sourceBuild) << ",\n"
         << "    mapID = " << options.mapID << ",\n"
         << "    tileY = " << tile.tileY << ",\n"
         << "    tileX = " << tile.tileX << ",\n"
-        << "    gridSide = " << kGridSide << ",\n"
-        << "    triangleSlots = " << kTriangleSlotCount << ",\n"
-        << "    triangleCount = " << tile.faceCount << ",\n"
         << "    originX = " << FormatNumber(tile.originX) << ",\n"
-        << "    originZ = " << FormatNumber(tile.originZ) << ",\n"
-        << "    gridStep = " << FormatNumber(kGridStep) << ",\n"
-        << "    heightMinimum = " << FormatNumber(tile.heightMinimum) << ",\n"
-        << "    heightScale = " << FormatNumber(tile.heightScale) << ",\n"
-        << "    maxGridError = " << FormatNumber(tile.maximumGridError) << ",\n";
-    WriteByteString(output, "heightSamples", tile.heightBytes);
-    if (tile.faceCount < kTriangleSlotCount)
-    {
-        WriteByteString(output, "trianglePresenceMask", tile.trianglePresenceMask);
-    }
-    WriteByteString(output, "adaptiveLevelMap", tile.adaptiveLevelMap);
+        << "    originZ = " << FormatNumber(tile.originZ) << ",\n";
+    WriteByteString(output, "cellMap", tile.cellMap);
+    WriteByteString(output, "fineTriangles", tile.fineTriangles);
     if (!tile.clusterGraph.empty())
     {
         WriteByteString(output, "clusterGraph", tile.clusterGraph);
@@ -656,6 +847,42 @@ void WriteLuaFile(const fs::path& outputPath, const Options& options, const Comp
     {
         Fail("error writing output Lua file: " + outputPath.string());
     }
+}
+
+// Write the data source registration that the generated manifest loads before every tile of one product and build.
+void WriteSourceFile(const Options& options)
+{
+    const fs::path outputDirectory = options.sourceOutput.parent_path();
+    if (!outputDirectory.empty())
+    {
+        std::error_code error;
+        fs::create_directories(outputDirectory, error);
+        if (error)
+        {
+            Fail("unable to create output directory: " + error.message());
+        }
+    }
+    std::ofstream output(options.sourceOutput, std::ios::binary);
+    if (!output)
+    {
+        Fail("unable to open output Lua file: " + options.sourceOutput.string());
+    }
+    output << "-- Generated by navmesh_compile. Do not edit by hand.\n"
+        << "local LibNavMesh = LibStub(\"LibNavMesh\")\n"
+        << "local success, errorCode, errorMessage = LibNavMesh.RegisterDataSource({\n"
+        << "    schemaVersion = " << kSchemaVersion << ",\n"
+        << "    sourceProduct = " << LuaQuote(options.sourceProduct) << ",\n"
+        << "    sourceBuild = " << LuaQuote(options.sourceBuild) << ",\n"
+        << "})\n"
+        << "if not success then\n"
+        << "    error(\"LibNavMesh data source registration failed: \" .. tostring(errorCode) .. \": \" .. tostring(errorMessage))\n"
+        << "end\n";
+    output.flush();
+    if (!output)
+    {
+        Fail("error writing output Lua file: " + options.sourceOutput.string());
+    }
+    std::cout << "Output: " << options.sourceOutput.string() << '\n';
 }
 
 CompiledTile CompileTile(const fs::path& inputPath)
@@ -743,7 +970,6 @@ CompiledTile CompileTile(const fs::path& inputPath)
     std::vector<std::uint8_t> heightBytes =
         EncodeHeights(samples, minimumHeight, heightScale, maximumHeightError);
 
-    std::vector<std::uint8_t> trianglePresenceMask(kPresenceByteCount, 0);
     std::vector<bool> occupiedSlots(kTriangleSlotCount, false);
     std::map<EdgeKey, std::vector<EdgeOwner>> edgeOwners;
     std::array<std::size_t, kTriangleTypeCount> typeCounts{};
@@ -780,8 +1006,6 @@ CompiledTile CompileTile(const fs::path& inputPath)
         }
         occupiedSlots[triangleID] = true;
         ++typeCounts[type];
-
-        trianglePresenceMask[triangleID / 8] |= static_cast<std::uint8_t>(1u << (triangleID % 8));
 
         const int anchorX = std::min({
             absolutePoints[0].first, absolutePoints[1].first, absolutePoints[2].first});
@@ -855,11 +1079,10 @@ CompiledTile CompileTile(const fs::path& inputPath)
         }
     }
 
-    tile.adaptiveLevelMap = BuildAdaptiveLevelMap(occupiedSlots, heightBytes, minimumHeight, heightScale);
+    tile.levels = BuildAdaptiveLevelMap(occupiedSlots, heightBytes, minimumHeight, heightScale);
+    BuildFineData(tile, occupiedSlots, heightBytes, minimumHeight, heightScale);
     tile.originX = minimumX;
     tile.originZ = minimumZ;
-    tile.heightMinimum = minimumHeight;
-    tile.heightScale = heightScale;
     tile.maximumGridError = maximumGridError;
     tile.maximumHeightError = maximumHeightError;
     tile.vertexCount = vertices.size();
@@ -868,8 +1091,6 @@ CompiledTile CompileTile(const fs::path& inputPath)
         return sample.count > 0;
     }));
     tile.faceCount = faces.size();
-    tile.heightBytes = std::move(heightBytes);
-    tile.trianglePresenceMask = std::move(trianglePresenceMask);
     return tile;
 }
 
@@ -878,14 +1099,15 @@ void PrintTileReport(const Options& options, const CompiledTile& tile, const fs:
     const std::uintmax_t outputBytes = fs::file_size(outputPath);
     std::cout << "Tile: adt_" << tile.tileY << "_" << tile.tileX << '\n'
         << "Map ID: " << options.mapID << '\n'
-        << "Source: " << options.sourceProduct << ' ' << options.sourceBuild << '\n'
         << "Vertices: " << tile.vertexCount << " (height samples: " << tile.sampleCount << '/' << kHeightSampleCount << ")\n"
         << "Triangles: " << tile.faceCount << " (missing slots: " << kTriangleSlotCount - tile.faceCount << ")\n"
+        << "Fine triangles: " << tile.walkableCount << " walkable, " << tile.steepCount << " steep, "
+            << tile.incompleteCount << " absent for a missing height\n"
         << "Maximum height quantization error: " << tile.maximumHeightError << '\n'
         << "Maximum horizontal grid reconstruction error: " << tile.maximumGridError << '\n'
-        << "Packed payload bytes: " << tile.heightBytes.size()
-            + (tile.faceCount < kTriangleSlotCount ? tile.trianglePresenceMask.size() : 0) + tile.adaptiveLevelMap.size()
-            + tile.clusterGraph.size() << '\n'
+        << "Packed payload bytes: " << tile.cellMap.size() + tile.fineTriangles.size() + tile.clusterGraph.size()
+            << " (cell map " << tile.cellMap.size() << ", fine triangles " << tile.fineTriangles.size()
+            << ", cluster graph " << tile.clusterGraph.size() << ")\n"
         << "Lua output bytes: " << outputBytes << '\n'
         << "Output: " << outputPath.string() << '\n';
 }
@@ -908,7 +1130,10 @@ constexpr double kEntranceDetourAllowance = 4.0; // Extra yards of walking allow
 constexpr double kEdgePruneAllowance = 2.0; // Yards by which a route through another entrance may exceed a dropped edge.
 constexpr double kEdgePruneFactor = 0.03; // Fraction of a dropped edge's cost that such a route may also exceed it by.
 constexpr double kGraphCostScale = 8.0; // Stored intra-cluster costs are in eighths of a yard.
-constexpr unsigned int kGraphMaxCost = 65534;
+// An edge packs its target entrance index in the low 9 bits and its cost in the high 15 bits of a 3-byte value.
+constexpr int kGraphTargetBits = 9;
+constexpr unsigned int kGraphMaxEntrances = 1u << kGraphTargetBits; // Entrances per cluster: target indices 0 to 511.
+constexpr unsigned int kGraphMaxCost = (1u << (24 - kGraphTargetBits)) - 1; // 32,767 eighths: 4,095.875 yd.
 constexpr int kReachabilityHubs = 16; // Largest strongly connected entrance groups whose reachability each entrance records.
 
 // Neighbor type, cell X/Z offset, and doubled edge midpoint per triangle type and side (runtime FIND_PATH_NEIGHBORS).
@@ -918,14 +1143,6 @@ constexpr int kNeighbors[kTriangleTypeCount][3][5] = {
     {{0, -1, 0, 0, 2}, {1, 0, 0, 1, 3}, {3, 0, 0, 1, 1}},
     {{1, 0, -1, 2, 0}, {0, 0, 0, 3, 1}, {2, 0, 0, 1, 1}},
 };
-// Runtime triangle vertex patterns (FIND_PATH_PATTERNS).
-constexpr int kRuntimePatterns[kTriangleTypeCount][3][2] = {
-    {{1, 1}, {2, 0}, {2, 2}},
-    {{0, 2}, {1, 1}, {2, 2}},
-    {{0, 0}, {0, 2}, {1, 1}},
-    {{0, 0}, {1, 1}, {2, 0}},
-};
-
 /// Side of a triangle of type neighborType that faces a triangle of type currentType.
 int FacingSide(int neighborType, int currentType, bool external)
 {
@@ -1080,12 +1297,7 @@ public:
             tileSlots_[tileIndex] = static_cast<int>(views_.size());
             GraphTileView view;
             view.tile = &tile;
-            view.levels.resize(kTrianglesPerType);
-            for (int cell = 0; cell < kTrianglesPerType; ++cell)
-            {
-                const std::uint8_t packed = tile.adaptiveLevelMap[cell / 2];
-                view.levels[cell] = cell % 2 == 0 ? packed % 16 : packed / 16;
-            }
+            view.levels = tile.levels;
             view.leafIndex.assign(kTriangleSlotCount, -1);
             views_.push_back(std::move(view));
         }
@@ -1136,33 +1348,8 @@ private:
         leafZ = cellZ - cellZ % size;
     }
 
-    static bool LeafIsPresent(const GraphTileView& view, int triangle, int level)
-    {
-        if (level > 0 || view.tile->faceCount == kTriangleSlotCount)
-        {
-            return true;
-        }
-        return (view.tile->trianglePresenceMask[triangle / 8] >> (triangle % 8)) & 1;
-    }
-
-    // Decode a height sample exactly as the runtime does.
-    static bool HeightAt(const GraphTileView& view, int sampleIndex, double& height)
-    {
-        const std::vector<std::uint8_t>& bytes = view.tile->heightBytes;
-        const unsigned int encoded = bytes[sampleIndex * 2] + static_cast<unsigned int>(bytes[sampleIndex * 2 + 1]) * 256;
-        if (encoded == kMissingHeight)
-        {
-            return false;
-        }
-        height = view.tile->heightMinimum + encoded * view.tile->heightScale;
-        return true;
-    }
-
     void CollectLeaves()
     {
-        // Same expression and evaluation order as the runtime's tan(rad(50)) ^ 2.
-        const double maxGradientSquared = std::pow(std::tan(50.0 * (3.14159265358979323846 / 180.0)), 2.0);
-        std::size_t missingHeights = 0;
         for (int slot = 0; slot < static_cast<int>(views_.size()); ++slot)
         {
             GraphTileView& view = views_[slot];
@@ -1181,36 +1368,20 @@ private:
                     }
                     for (int type = 0; type < kTriangleTypeCount; ++type)
                     {
+                        // As the runtime's GetSearchLeaf: a merged leaf is walkable; a fine one follows its code.
                         const int triangle = type * kTrianglesPerType + cellZ * kCellsPerAxis + cellX;
-                        if (!LeafIsPresent(view, triangle, level))
+                        const std::uint16_t code = level > 0 ? kTriangleWalkable : view.tile->fineCodes[triangle];
+                        const bool steep = code >= kTriangleSteepBase;
+                        if (code != kTriangleWalkable && !steep)
                         {
                             continue;
                         }
-
-                        std::array<double, 3> heights{};
-                        bool complete = true;
-                        for (int vertex = 0; vertex < 3; ++vertex)
+                        double gradientX = 0.0;
+                        double gradientZ = 0.0;
+                        if (steep)
                         {
-                            const int x = kRuntimePatterns[type][vertex][0] * size;
-                            const int z = kRuntimePatterns[type][vertex][1] * size;
-                            const int offset = (z / 2) * 257 + x / 2 + (z % 2 == 0 ? 0 : 129);
-                            complete = complete && HeightAt(view, cellZ * 257 + cellX + offset, heights[vertex]);
+                            DecodeSteepDirection(code, gradientX, gradientZ);
                         }
-                        if (!complete)
-                        {
-                            ++missingHeights;
-                            continue;
-                        }
-                        const int* a = kRuntimePatterns[type][0];
-                        const int* b = kRuntimePatterns[type][1];
-                        const int* c = kRuntimePatterns[type][2];
-                        const double ax = (b[0] - a[0]) * kGridStep * size;
-                        const double az = (b[1] - a[1]) * kGridStep * size;
-                        const double bx = (c[0] - a[0]) * kGridStep * size;
-                        const double bz = (c[1] - a[1]) * kGridStep * size;
-                        const double determinant = ax * bz - bx * az;
-                        const double gradientX = ((heights[1] - heights[0]) * bz - (heights[2] - heights[0]) * az) / determinant;
-                        const double gradientZ = (ax * (heights[2] - heights[0]) - bx * (heights[1] - heights[0])) / determinant;
 
                         GraphLeaf leaf{};
                         leaf.tile = slot;
@@ -1223,7 +1394,7 @@ private:
                             + (leafZ / kClusterCells) * kClustersPerAxis + leafX / kClusterCells;
                         leaf.gradientX = gradientX;
                         leaf.gradientZ = gradientZ;
-                        leaf.steep = gradientX * gradientX + gradientZ * gradientZ > maxGradientSquared;
+                        leaf.steep = steep;
                         view.leafIndex[triangle] = static_cast<int>(leaves_.size());
                         clusterLeaves_[leaf.cluster].push_back(static_cast<int>(leaves_.size()));
                         leaves_.push_back(leaf);
@@ -1231,10 +1402,14 @@ private:
                 }
             }
         }
-        if (missingHeights > 0)
-        {
-            std::cout << "Warning: " << missingHeights << " present leaves have missing heights and are excluded from the graph\n";
-        }
+    }
+
+    // Name a global cluster index for error messages.
+    static std::string DescribeCluster(int cluster)
+    {
+        const int tileIndex = cluster / kClustersPerTile;
+        return "tile " + std::to_string(tileIndex / 64) + "_" + std::to_string(tileIndex % 64) + " cluster "
+            + std::to_string(cluster % kClustersPerTile);
     }
 
     // Visit every present neighbor leaf across one side of a leaf, as the runtime's VisitAdaptiveNeighbors does.
@@ -1664,8 +1839,14 @@ private:
                             }
                             if (!redundant)
                             {
-                                const unsigned int encoded = static_cast<unsigned int>(
-                                    std::min<double>(kGraphMaxCost, std::max(1.0, std::round(direct * kGraphCostScale))));
+                                const double scaled = std::max(1.0, std::round(direct * kGraphCostScale));
+                                if (scaled > kGraphMaxCost)
+                                {
+                                    Fail(DescribeCluster(cluster) + " has an edge of " + FormatNumber(direct)
+                                        + " yd; the cluster graph format stores at most " + FormatNumber(kGraphMaxCost / kGraphCostScale)
+                                        + " yd per edge (kGraphMaxCost)");
+                                }
+                                const unsigned int encoded = static_cast<unsigned int>(scaled);
                                 edges[source].push_back({static_cast<int>(target), static_cast<std::uint16_t>(encoded)});
                             }
                         }
@@ -1885,8 +2066,8 @@ private:
         for (GraphTileView& view : views_)
         {
             // Layout: 16 uint32 cluster offsets, then per cluster: uint16 entrance count, uint32 portal keys, per entrance
-            // uint16 hubs it reaches and uint16 hubs reaching it, and per entrance a uint16 edge count followed by
-            // (uint16 target entrance index, uint16 cost in eighths of a yard).
+            // uint16 hubs it reaches and uint16 hubs reaching it, and per entrance a uint16 edge count followed by 3-byte
+            // edges: target entrance index + cost in eighths of a yard * 512, little-endian.
             std::vector<std::uint8_t>& bytes = view.tile->clusterGraph;
             bytes.assign(kClustersPerTile * 4, 0);
             const int tileIndex = view.tile->tileY * 64 + view.tile->tileX;
@@ -1904,9 +2085,11 @@ private:
                     PutU16(bytes, 0);
                     continue;
                 }
-                if (entrances->second.size() > 65535)
+                if (entrances->second.size() > kGraphMaxEntrances)
                 {
-                    Fail("cluster has too many entrances to encode");
+                    Fail(DescribeCluster(cluster) + " has " + std::to_string(entrances->second.size())
+                        + " entrances; the cluster graph format allows at most " + std::to_string(kGraphMaxEntrances)
+                        + " per cluster (kGraphMaxEntrances)");
                 }
                 PutU16(bytes, static_cast<unsigned int>(entrances->second.size()));
                 for (int portal : entrances->second)
@@ -1925,8 +2108,12 @@ private:
                     PutU16(bytes, static_cast<unsigned int>(row.size()));
                     for (const auto& edge : row)
                     {
-                        PutU16(bytes, static_cast<unsigned int>(edge.first));
-                        PutU16(bytes, edge.second);
+                        const std::uint32_t packed = static_cast<std::uint32_t>(edge.first)
+                            + (static_cast<std::uint32_t>(edge.second) << kGraphTargetBits);
+                        for (int shift = 0; shift < 24; shift += 8)
+                        {
+                            bytes.push_back(static_cast<std::uint8_t>((packed >> shift) & 0xFF));
+                        }
                     }
                     edgeCount += row.size();
                 }
@@ -2052,7 +2239,11 @@ int main(int argc, char** argv)
     try
     {
         const Options options = ParseArguments(argc, argv);
-        if (options.mapInput.empty())
+        if (!options.sourceOutput.empty())
+        {
+            WriteSourceFile(options);
+        }
+        else if (options.mapInput.empty())
         {
             CompileSingleTile(options);
         }

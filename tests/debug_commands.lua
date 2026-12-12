@@ -146,7 +146,7 @@ assert(messages[#messages]:find("forced sliced failure", 1, true))
 debug.setupvalue(refresh, coreIndex, originalCore)
 
 library.FindPath, library.GetPathWaypoints = realFindPath, realGetPathWaypoints
-assert(library.RegisterTile(support.flatTile({ heightScale = 1 })))
+assert(library.RegisterTile(support.flatTile()))
 local function routedPoints(mode, id)
     command("path new")
     command("path mode " .. mode)

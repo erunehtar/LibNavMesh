@@ -41,12 +41,11 @@ local FINE_VALIDATION_STEP = 0.25
 local SEAM_NUDGES = { { 0.005, 0.005 }, { 0.005, -0.005 }, { -0.005, 0.005 }, { -0.005, -0.005 } } -- Diagonal offsets that clear any seam gap or corner on every side.
 
 local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
-local library = support.loadLibrary()
+local library = support.loadLibrary({ noDataSource = true })
 local upvalue = support.upvalue
 
 local core = upvalue(library.FindPath, "FindPathCore")
 local compiledTiles = upvalue(library.RegisterTile, "compiledTiles")
-local adaptiveLayouts = upvalue(library.RegisterTile, "adaptiveLevelMaps")
 local registerTile = library.RegisterTile
 if mode == "flat" then
     library.RegisterTile = function(tile)
@@ -55,21 +54,9 @@ if mode == "flat" then
     end
 end
 local cost = library.PathCost.PLANAR_DISTANCE
-local loaded, layouts, loadStarted = 0, 0, clock()
-for line in lines(dataDirectory .. "\\tiles.xml") do
-    local filename = line:match('file="(tile_%d+_%d+%.lua)"')
-    if filename then
-        assert(loadfile(dataDirectory .. "\\" .. filename))()
-        loaded = loaded + 1
-    end
-end
+local loadStarted = clock()
+local loaded = support.loadMapData(dataDirectory)
 assert(loaded > 0 and compiledTiles[origin.mapID], "no map tiles loaded")
-for _, tile in pairs(compiledTiles[origin.mapID]) do
-    if adaptiveLayouts[tile] then
-        layouts = layouts + 1
-    end
-end
-assert(layouts == loaded, "the benchmark requires a compiled layout for every tile")
 local loadSeconds = clock() - loadStarted
 collectgarbage("collect")
 local registeredMemory = collectgarbage("count")
@@ -114,22 +101,42 @@ print(format("  tiles %.3f s / %.1f MiB; query retained +%.1f MiB; sampled peak 
     loadSeconds, registeredMemory / 1024, (retainedMemory - initialMemory) / 1024, (peakMemory - initialMemory) / 1024))
 
 do
-    local getContaining = upvalue(core, "FindContainingTerrainTriangle")
-    local getSearchLeaf = upvalue(core, "GetSearchLeaf")
-    local getGradient = upvalue(getSearchLeaf, "GetFindPathTriangleGradient")
-    local maxGradientSquared = upvalue(getSearchLeaf, "MAX_UPHILL_GRADIENT_SQUARED")
-    -- The engine's directional rule on one triangle; nil when the triangle has a missing height.
-    local function isDirectionAllowed(tile, triangleID, deltaWorldX, deltaWorldY)
-        local gradientX, gradientZ = getGradient(tile, triangleID)
-        if gradientX == nil then
+    local findContainingTerrainTriangle = upvalue(core, "FindContainingTerrainTriangle")
+    local getAdaptiveCell = upvalue(findContainingTerrainTriangle, "GetAdaptiveCell")
+    local getLeafCode = upvalue(findContainingTerrainTriangle, "GetLeafCode")
+    local decodeSteepDirection = upvalue(upvalue(core, "GetSearchLeaf"), "DecodeSteepDirection")
+    local gridStep = (533 + 1 / 3) / 256
+    -- The fine triangle under a point, and whether walking (deltaWorldX, deltaWorldY) across it is allowed: merged cells are
+    -- walkable by the compiler's merge rule, and fine triangles follow their codes. Nil when the point is off the tile, or on a
+    -- cell diagonal, where it touches two triangles and the choice is ambiguous.
+    local function fineTriangleAllows(tile, position, deltaWorldX, deltaWorldY)
+        local gridX = (position.worldY - tile.originX) / gridStep
+        local gridZ = (position.worldX - tile.originZ) / gridStep
+        if gridX < 0 or gridX >= 256 or gridZ < 0 or gridZ >= 256 then
             return nil
         end
-        return not (gradientX * gradientX + gradientZ * gradientZ > maxGradientSquared and gradientX * deltaWorldY + gradientZ * deltaWorldX > 0)
+        local cellX, cellZ = floor(gridX / 2), floor(gridZ / 2)
+        local x, z = gridX - cellX * 2 - 1, gridZ - cellZ * 2 - 1
+        if abs(abs(x) - abs(z)) < 0.000001 then
+            return nil
+        end
+        local triangleType = x > abs(z) and 0 or z > abs(x) and 1 or -x > abs(z) and 2 or 3
+        local triangleID = triangleType * 16384 + cellZ * 128 + cellX
+        local level = getAdaptiveCell(tile, cellX, cellZ)
+        if level > 0 then
+            return true, triangleID, level
+        end
+        local code = getLeafCode(tile, triangleID)
+        if code == 1 then
+            return true, triangleID, level
+        elseif not code or code < 64 then
+            return false, triangleID, level
+        end
+        local gradientX, gradientZ = decodeSteepDirection(code)
+        return gradientX * deltaWorldY + gradientZ * deltaWorldX <= 0, triangleID, level
     end
-    local savedLayouts = {}
-    for _, tile in pairs(compiledTiles[origin.mapID]) do
-        savedLayouts[tile] = adaptiveLayouts[tile]
-        adaptiveLayouts[tile] = nil
+    local function tileAt(position)
+        return compiledTiles[origin.mapID][floor(32 - position.worldY / (533 + 1 / 3)) .. "_" .. floor(32 - position.worldX / (533 + 1 / 3))]
     end
     local checked, violations, uncovered = 0, 0, 0
     for index = 2, #points do
@@ -140,53 +147,45 @@ do
         for sample = 0, sampleCount - 1 do
             local t = (sample + 0.5) / sampleCount
             local position = { worldX = from.worldX + dx * t, worldY = from.worldY + dy * t }
-            local tileY = floor(32 - position.worldY / (533 + 1 / 3))
-            local tileX = floor(32 - position.worldX / (533 + 1 / 3))
-            local tile = compiledTiles[origin.mapID][tileY .. "_" .. tileX]
-            local triangleID = tile and getContaining(tile, position)
-            -- A single point on a cell corner touches triangles the route only passes through, so its triangle choice is ambiguous.
-            local atCorner = false
+            local tile = tileAt(position)
+            local allowed, triangleID, level
             if tile then
-                local halfX = (position.worldY - tile.originX) / tile.gridStep / 2
-                local halfZ = (position.worldX - tile.originZ) / tile.gridStep / 2
-                atCorner = abs(halfX - floor(halfX + 0.5)) < 0.000001 and abs(halfZ - floor(halfZ + 0.5)) < 0.000001
+                allowed, triangleID, level = fineTriangleAllows(tile, position, dx, dy)
             end
             checked = checked + 1
-            if atCorner then
-                checked = checked - 1
-            elseif not triangleID then
+            if tile and allowed == nil and triangleID == nil then
+                -- Off this tile's grid, handled below; or on a diagonal, which is ambiguous.
+                local gridX = (position.worldY - tile.originX) / gridStep
+                local gridZ = (position.worldX - tile.originZ) / gridStep
+                if gridX >= 0 and gridX < 256 and gridZ >= 0 and gridZ < 256 then
+                    checked = checked - 1
+                    allowed = true
+                end
+            end
+            if allowed == nil then
                 -- Tile origins are up to 0.0013 yd off the 533⅓ yd grid, so a sample on a seam can fall a hair outside its tile;
                 -- such a sample counts only when every point 0.005 yd away diagonally is present and allowed.
                 local seamCovered = true
                 for _, nudge in ipairs(SEAM_NUDGES) do
                     local nudged = { worldX = position.worldX + nudge[1], worldY = position.worldY + nudge[2] }
-                    local nudgedTile = compiledTiles[origin.mapID][floor(32 - nudged.worldY / (533 + 1 / 3)) .. "_" .. floor(32 - nudged.worldX / (533 + 1 / 3))]
-                    local nudgedID = nudgedTile and getContaining(nudgedTile, nudged)
-                    if not nudgedID or isDirectionAllowed(nudgedTile, nudgedID, dx, dy) ~= true then
+                    local nudgedTile = tileAt(nudged)
+                    if not nudgedTile or fineTriangleAllows(nudgedTile, nudged, dx, dy) ~= true then
                         seamCovered = false
                     end
                 end
                 if not seamCovered then
                     uncovered = uncovered + 1
                 end
-            elseif isDirectionAllowed(tile, triangleID, dx, dy) ~= true then
+            elseif not allowed then
                 violations = violations + 1
                 if violations == 1 then
-                    local gradientX, gradientZ = getGradient(tile, triangleID)
-                    print(format("  first violation at worldX=%.3f worldY=%.3f, tile %s, triangle %d, gradient=(%.3f, %.3f), direction=(%.3f, %.3f), segment %d sample %d",
-                        position.worldX, position.worldY, tile.tileY .. "_" .. tile.tileX, triangleID, gradientX, gradientZ, dx, dy, index, sample))
+                    print(format("  first violation at worldX=%.3f worldY=%.3f, tile %s, triangle %d, level %d, direction=(%.3f, %.3f), segment %d sample %d",
+                        position.worldX, position.worldY, tile.tileY .. "_" .. tile.tileX, triangleID, level, dx, dy, index, sample))
                     print(format("    segment endpoints (%.3f, %.3f) -> (%.3f, %.3f)",
                         from.worldX, from.worldY, to.worldX, to.worldY))
                     for pointIndex = max(1, index - 2), min(#points, index + 1) do
                         print(format("      route[%d] = (%.3f, %.3f)", pointIndex, points[pointIndex].worldX, points[pointIndex].worldY))
                     end
-                    local gridX = (position.worldY - tile.originX) / tile.gridStep
-                    local gridZ = (position.worldX - tile.originZ) / tile.gridStep
-                    local cellX, cellZ = floor(gridX / 2), floor(gridZ / 2)
-                    local cellIndex = cellZ * 128 + cellX
-                    local packedLevel = byte(savedLayouts[tile], floor(cellIndex / 2) + 1)
-                    local level = cellIndex % 2 == 0 and packedLevel % 16 or floor(packedLevel / 16)
-                    print(format("    fine grid=(%.3f, %.3f), adaptive level %d", gridX, gridZ, level))
                 end
             end
         end

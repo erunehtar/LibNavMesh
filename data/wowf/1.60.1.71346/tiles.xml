@@ -1,4 +1,5 @@
 <Ui xmlns="http://www.blizzard.com/wow/ui/">
+	<Script file="source.lua" />
 	<Include file="2991\tiles.xml" />
 	<Include file="azeroth\tiles.xml" />
 	<Include file="kalimdor\tiles.xml" />

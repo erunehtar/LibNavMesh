@@ -43,7 +43,7 @@ local path, err = LibNavMesh.FindPath(origin, destination)
 
 - `origin` and `destination` are tables with an integer `mapID` and numeric planar world coordinates: `{ mapID = 0, worldX = number, worldY = number }`. Each endpoint carries its own `mapID` because a route may begin and end on different world maps. `worldX` is the vertical-on-map axis and `worldY` is the horizontal-on-map axis; neither is elevation. Their units, origin, and orientation must match the coordinate frame for that world map.
 
-The prototype resolves each endpoint to a containing terrain triangle and searches a graph of shared-edge midpoints, hierarchically when the map has cluster graphs; see [heightfield-compiler.md](./heightfield-compiler.md#path-search). Boundary selection and midpoint routing can exclude otherwise viable routes.
+The prototype resolves each endpoint to a containing terrain triangle and searches a graph of shared-edge midpoints, hierarchically when the map has cluster graphs; see [path-search.md](./path-search.md). Boundary selection and midpoint routing can exclude otherwise viable routes.
 
 The optional cost criterion defaults to `LibNavMesh.PathCost.PLANAR_DISTANCE`, the only criterion currently supported. A least-ascent criterion (planar distance plus uphill elevation gain) existed before the hierarchical search and was removed because the library had not shipped; the measurements below that mention ascent routes predate that removal.
 
@@ -59,11 +59,11 @@ These are goals for future work, not additional guarantees of the current protot
 
 ### Reproducing pathfinding measurements
 
-`tools\benchmarks\compare.lua` loads the registered tiles and runs the production pathfinder without frame scheduling. It prints query timing and memory to stderr, and every waypoint with 17 significant digits to stdout. Compare stdout from the original and modified library using the same Lua runtime, tiles, and unrounded endpoint coordinates; the optional four coordinates follow the profiling argument. `sync` performs one unsliced search, while `sliced` resumes immediately after each yield and does not simulate frame delays.
+`tools\benchmarks\compare_libraries.lua` loads the registered tiles and runs the production pathfinder without frame scheduling. It prints query timing and memory to stderr, and every waypoint with 17 significant digits to stdout. Compare stdout from the original and modified library using the same Lua runtime, tiles, and unrounded endpoint coordinates; the optional four coordinates follow the profiling argument. `sync` performs one unsliced search, while `sliced` resumes immediately after each yield and does not simulate frame delays.
 
 ```powershell
-lua tools\benchmarks\compare.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync none > before.txt
-lua tools\benchmarks\compare.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync none > after.txt
+lua tools\benchmarks\compare_libraries.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync none > before.txt
+lua tools\benchmarks\compare_libraries.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync none > after.txt
 Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 ```
 
@@ -72,8 +72,8 @@ Use `sample` instead of `none` for Lua-instruction sampling. Sampling adds overh
 For a stronger differential check, use `trace` followed by a distinct output file for each run. Each trace records every heap insertion and removal, including node ID and the score at full precision; compare these files as well as stdout. Tracing adds substantial I/O overhead, so do not compare its query timings.
 
 ```powershell
-lua tools\benchmarks\compare.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync trace before.trace > before.txt
-lua tools\benchmarks\compare.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync trace after.trace > after.txt
+lua tools\benchmarks\compare_libraries.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync trace before.trace > before.txt
+lua tools\benchmarks\compare_libraries.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync trace after.trace > after.txt
 (Get-FileHash before.trace).Hash -eq (Get-FileHash after.trace).Hash
 ```
 
@@ -107,7 +107,7 @@ On success, `FindPath` returns an opaque handle. `GetPathWaypoints(path)` expose
 }
 ```
 
-Every returned point includes its numeric `mapID`. The current query uses the compiler's triangle-presence mask and quantized heights to reject uphill movement on surfaces steeper than 50 degrees; it does not return elevation. Cross-tile routes on one map work through shared tile-boundary edges when both tiles are loaded; cross-map routes are not implemented. Exported terrain uses `X, height, Z`; the in-game `worldX` axis corresponds to exported horizontal `Z`, and `worldY` corresponds to exported horizontal `X`. Neither public coordinate is elevation.
+Every returned point includes its numeric `mapID`. The current query uses the compiler's triangle codes, which mark each triangle absent, walkable or steep with its uphill direction, to reject uphill movement on surfaces steeper than 50 degrees; it does not return elevation. Cross-tile routes on one map work through shared tile-boundary edges when both tiles are loaded; cross-map routes are not implemented. Exported terrain uses `X, height, Z`; the in-game `worldX` axis corresponds to exported horizontal `Z`, and `worldY` corresponds to exported horizontal `X`. Neither public coordinate is elevation.
 
 Do not assign a different `mapID` to each vertical layer at the same planar location; `mapID` remains the actual exported `Map.db2` coordinate-space ID. Handling ambiguous overlapping surfaces is a future requirement, not a feature of the current terrain-only implementation.
 
@@ -143,9 +143,9 @@ On failure, return `nil`, a stable error code, and optionally a diagnostic messa
 
 `FindPath` is synchronous: it returns a route or failure immediately and does not wait for or trigger a data load. Most callers only need to check whether `path` is present. Callers that need to react differently can branch on the three stable error codes; the optional diagnostic message may explain endpoint matching failures, but is not a stable value to parse. The library reports failures as return values rather than throwing errors for ordinary query outcomes. It does not own UI or decide how a consumer should display failures.
 
-## Compiled Heightfield Data
+## Compiled Navigation Data
 
-The C++ converter prototype is documented in [heightfield-compiler.md](./heightfield-compiler.md). It emits one Lua data chunk per terrain tile, registered through `LibNavMesh.RegisterTile`. Each tile stores 33,025 quantized terrain heights, a 65,536-slot triangle presence mask when needed, and an adaptive level map computed from slope and triangle presence. Neighbor relationships are inferred rather than serialized.
+The C++ converter prototype is documented in [navmesh-compiler.md](./navmesh-compiler.md). It emits one Lua data chunk per terrain tile, registered through `LibNavMesh.RegisterTile`. Each tile stores a cell map of its adaptive leaves and 2-byte codes for the triangles of its fine cells, computed from slope and triangle presence; heights are not shipped. Neighbor relationships are inferred rather than serialized.
 
 The runtime implements A* over triangle centroids and bounded nearest-centroid endpoint matching. It traverses tile boundaries on the same map, but does not implement step-height filtering or clearance.
 

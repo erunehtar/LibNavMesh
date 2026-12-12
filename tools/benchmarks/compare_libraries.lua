@@ -1,4 +1,4 @@
--- usage: lua tools\benchmarks\compare.lua <library.lua> <data-dir> <planar> <sync|sliced> <sample|none|trace> [trace-file] [originX originY goalX goalY]
+-- usage: lua tools\benchmarks\compare_libraries.lua <library.lua> <data-dir> <planar> <sync|sliced> <sample|none|trace> [trace-file] [originX originY goalX goalY]
 local assert = assert
 local clock = os.clock
 local collectgarbage = collectgarbage
@@ -49,7 +49,7 @@ local origin = { mapID = 0, worldX = coordinate(0, -9143.166), worldY = coordina
 local destination = { mapID = 0, worldX = coordinate(2, -7952.633), worldY = coordinate(3, -1139.558) }
 
 local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
-local library = support.loadLibrary({ path = source })
+local library = support.loadLibrary({ path = source, noDataSource = true })
 local core = support.upvalue(library.FindPath, "FindPathCore")
 local traceFile
 if tracePath then
@@ -78,15 +78,8 @@ if tracePath then
     end
     assert(hooked == 2, "missing heap operations")
 end
-local count = 0
 local loadStarted = clock()
-for line in lines(dataDirectory .. "\\tiles.xml") do
-    local filename = match(line, 'file="(tile_%d+_%d+%.lua)"')
-    if filename then
-        assert(loadfile(dataDirectory .. "\\" .. filename))()
-        count = count + 1
-    end
-end
+local count = support.loadMapData(dataDirectory)
 assert(count > 0, "no tiles loaded")
 local loadTime = clock() - loadStarted
 local cost = library.PathCost.PLANAR_DISTANCE

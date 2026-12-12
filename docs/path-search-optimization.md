@@ -1,6 +1,6 @@
 # Path Search Optimization Log
 
-Running log of the path-search performance work: goals, how to measure, results, and what has been tried. Add a dated entry for every experiment, including rejected ones, so the same idea is not retried blindly.
+Running log of the path-search performance work: goals, how to measure, results, and what has been tried. Add a dated entry for every experiment, including rejected ones, so the same idea is not retried blindly. Terms such as leaf, cell map, portal, entrance, edge and hub are defined in the [glossary](glossary.md).
 
 ## Goals and Constraints
 
@@ -11,7 +11,7 @@ Running log of the path-search performance work: goals, how to measure, results,
 
 ## Measuring
 
-Benchmarks run with the stock Lua 5.1.5 interpreter described in [heightfield-compiler.md](./heightfield-compiler.md#testing-compiled-tiles). Desktop timings are not in-game timings, but the ratio has been stable enough to compare changes.
+Benchmarks run with the stock Lua 5.1.5 interpreter described in [navmesh-compiler.md](./navmesh-compiler.md#testing-compiled-tiles). Desktop timings are not in-game timings, but the ratio has been stable enough to compare changes.
 
 ```powershell
 tools\lua51\bin\lua51.exe tools\benchmarks\route.lua data\wowf\1.60.1.71346\azeroth adaptive
@@ -67,7 +67,7 @@ In-game CPU profile, with profiling overhead (self and inclusive ms; inclusive t
 
 ### Initial Observations
 
-- Smoothing and straightening are negligible; nearly all time is the A* search.
+- Smoothing and straightening are negligible; nearly all time is the A\* search.
 - Cost is dominated by the number of expansions (385,500 leaves for a 5,430 yd route, about three neighbors each), so reducing expansions likely matters more than per-node micro-optimization.
 - Per-node work repeatedly decodes triangle IDs, looks up adaptive cells, and reads gradients and centroids through per-tile caches of two-element tables. Those values could be precomputed offline or stored in flat arrays.
 - The adaptive search uses only straight-line distance as its heuristic.
@@ -77,7 +77,7 @@ In-game CPU profile, with profiling overhead (self and inclusive ms; inclusive t
 Instrumenting the neighbor visitor on the baseline route showed where the expansions go:
 
 - The search touched 58 tiles; expanded leaves span about 3,400 by 5,100 yd, reaching south into Duskwood even though the destination is northeast of the origin.
-- The straight-line distance is about 1,930 yd, but the route is 5,430 yd (2.8 times longer) because mountains force a detour through Redridge. A* with a straight-line heuristic must expand every leaf whose straight-line estimate is below the true cost, which floods most of the region. This is the dominant cost, not per-node overhead.
+- The straight-line distance is about 1,930 yd, but the route is 5,430 yd (2.8 times longer) because mountains force a detour through Redridge. A\* with a straight-line heuristic must expand every leaf whose straight-line estimate is below the true cost, which floods most of the region. This is the dominant cost, not per-node overhead.
 - Of 385,676 expanded leaves, 317,335 are fine (level 0) and 137,281 are steep. Across the whole map, 3,511,364 of 3,821,941 leaves are fine; merged leaves cover most of the area, but fine leaves dominate the node count because steep and borderline terrain, and the cells around it, never merge.
 - Each expansion costs about 7.7 µs on the desktop with about three neighbor callbacks.
 
@@ -90,11 +90,11 @@ Each entry records the idea, the change, the measurements against the previous b
 | Date | Experiment | Desktop time | Expansions | Route | Result |
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-11 | Baseline | 3.03–3.09 s | 385,500 | 5,429.963 yd | Reference |
-| 2026-12-11 | Weighted A*, heuristic × 1.2 | 1.99 s | 314,696 | 5,453.9 yd | Not adopted yet; see below |
-| 2026-12-11 | Weighted A*, heuristic × 1.5 | 1.64 s | 261,542 | 5,436.2 yd | Not adopted yet |
-| 2026-12-11 | Weighted A*, heuristic × 2 | 1.17 s | 193,597 | 5,431.1 yd | Not adopted yet |
-| 2026-12-11 | Weighted A*, heuristic × 3 | 0.86 s | 142,987 | 5,469.6 yd | Not adopted yet |
-| 2026-12-11 | Weighted A*, heuristic × 5 | 0.78 s | 122,585 | 5,492.3 yd | Not adopted yet |
+| 2026-12-11 | Weighted A\*, heuristic × 1.2 | 1.99 s | 314,696 | 5,453.9 yd | Not adopted yet; see below |
+| 2026-12-11 | Weighted A\*, heuristic × 1.5 | 1.64 s | 261,542 | 5,436.2 yd | Not adopted yet |
+| 2026-12-11 | Weighted A\*, heuristic × 2 | 1.17 s | 193,597 | 5,431.1 yd | Not adopted yet |
+| 2026-12-11 | Weighted A\*, heuristic × 3 | 0.86 s | 142,987 | 5,469.6 yd | Not adopted yet |
+| 2026-12-11 | Weighted A\*, heuristic × 5 | 0.78 s | 122,585 | 5,492.3 yd | Not adopted yet |
 | 2026-12-11 | Hierarchy prototype, centroid costs | — | — | 7,014.4 yd | Rejected: wrong corridor |
 | 2026-12-11 | Hierarchy prototype, portal graph, 32-cell clusters | 0.088 s | 13,036 | 5,408.720 yd | Promising; see below |
 | 2026-12-11 | Hierarchical search in the library, full Azeroth data | 0.144–0.175 s (313 ms in game) | 16,800 | 5,410.462 yd | Adopted; see below |
@@ -102,7 +102,7 @@ Each entry records the idea, the change, the measurements against the previous b
 | 2026-12-12 | Cheaper cluster search expansions | abstract 98–101 → 71–72 ms (243 ms in game) | 7,866 entrances, unchanged | 5,414.801 yd, unchanged | Adopted; see below |
 | 2026-12-12 | Fewer C calls and decodes on the hot path | 140–154 → 125–135 ms (203 ms in game); long route 274–278 → 227–230 ms | unchanged | unchanged | Adopted; see below |
 
-Weighted A* (multiplying the heuristic in the heap score; scratch copy, not committed) gives up to about four times fewer seconds with smoothed routes within about 1% of the optimum, but expansions plateau above 120,000 because the search still floods the dead end before turning. It remains a cheap fallback and may combine with a hierarchy; it is not adopted on its own yet.
+Weighted A\* (multiplying the heuristic in the heap score; scratch copy, not committed) gives up to about four times fewer seconds with smoothed routes within about 1% of the optimum, but expansions plateau above 120,000 because the search still floods the dead end before turning. It remains a cheap fallback and may combine with a hierarchy; it is not adopted on its own yet.
 
 ### Hierarchical Search Prototype (2026-12-11)
 
@@ -112,7 +112,7 @@ A desktop-only prototype (not in the library) tested an HPA*-style hierarchy bui
 2. **Clusters.** Leaves are grouped by the square block of fine cells containing their origin cell, 32 by 32 cells (about 133 yd).
 3. **Entrances.** Border portals between two clusters are grouped into contiguous runs on the same border line, and each run keeps its middle portal, split into runs of at most 60 yd. Portals touching a steep leaf are not grouped, because neighboring portals along a border are not necessarily mutually reachable; each becomes its own entrance.
 4. **Offline intra-cluster costs.** Dijkstra from every entrance inside its cluster gives directed costs to the other entrances of that cluster.
-5. **Query.** A forward search inside the origin's cluster connects the origin to its entrances, and a reverse search inside the destination's cluster connects entrances to the destination. A* over the abstract graph with a straight-line heuristic follows, then each abstract hop is refined by A* inside its cluster, and the library's `SmoothPath` runs on the result.
+5. **Query.** A forward search inside the origin's cluster connects the origin to its entrances, and a reverse search inside the destination's cluster connects entrances to the destination. A\* over the abstract graph with a straight-line heuristic follows, then each abstract hop is refined by A\* inside its cluster, and the library's `SmoothPath` runs on the result.
 
 A first version priced steps through triangle centroids, as the fine search does for steep leaves. Centroids of large merged leaves distorted costs so much that it chose a different corridor (7,014 yd smoothed). A version that picked one representative per run even next to steep leaves lost connectivity and found no route.
 
@@ -142,7 +142,7 @@ The flat Dijkstra over the static portal graph processed about 3.6 million porta
 
 ### Hierarchical Search in the Library (2026-12-11)
 
-The prototype was moved into the compiler and the library, replacing the leaf A* entirely; the design is documented in [heightfield-compiler.md](./heightfield-compiler.md#path-search). Decisions made along the way:
+The prototype was moved into the compiler and the library, replacing the leaf A\* entirely; the design is documented in [path-search.md](./path-search.md). Decisions made along the way:
 
 - **Least-ascent cost removed.** The library has not shipped, so the feature was dropped rather than carried into the new search; it can return later if there is demand. Only planar distance is supported.
 - **Heights remain for debugging only.** No ground-height API is planned, so heights can later be replaced by per-leaf steepness data (see the backlog).
@@ -339,6 +339,27 @@ Runtime-only changes, with byte-identical routes on both benchmark routes and 61
 
 Fine-mesh validation still passes with no violations. In game, both the first and a repeated query are about 17% faster.
 
+### Compact Tile Format (2026-12-12)
+
+The tile format was reworked so that the runtime reads what the search needs instead of deriving it from heights; see [Current Tile Schema](navmesh-compiler.md#current-tile-schema) and [Field Budget](navmesh-compiler.md#field-budget):
+
+- Heights, the presence mask and the level map were replaced by a cell map of 2-byte entries per 2-by-2 cell group and 32-byte records of 2-byte triangle codes for fine groups only. A code marks a triangle absent, walkable or steep, and a steep code stores its uphill direction to within 0.004 degrees. The compiler classifies slopes with the runtime's former formula on the same quantized heights.
+- Cluster graph edges shrank from 4 to 3 bytes (9-bit target, 15-bit cost); the compiler stops with an error naming the tile and cluster if a cluster exceeds 512 entrances or an edge 4,095.875 yd.
+- Product and build moved to one `source.lua` per data version, and packed strings use short decimal escapes, so the files are plain ASCII.
+
+Every one of the 48.2 million Azeroth triangle slots decodes to the same class and direction code as the old data read by the old runtime. Of 63 Azeroth queries (the benchmark routes and 60 random ones), 51 return identical routes and every query keeps its result; the other 12 differ by at most 10.9 yd (0.2%). They come from the grid step alone: the old tiles stored 2.083333333333333 and the runtime now uses the exact constant, one ulp away, and the old runtime given that constant returns the new routes byte for byte.
+
+| Measure (desktop) | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock | 125–135 ms | 113–116 ms |
+| stratholme-thandol | 227–230 ms | 192–202 ms |
+| stormwind-blackrock, in game (sync), first query | 203 ms | 194 ms |
+| Same, in game, repeated queries | about 190 ms | 178–202 ms |
+| Azeroth memory | 73 MiB | 48.2 MiB |
+| Disk, all three maps | 715 MiB | 297 MiB |
+
+Fine-mesh validation passes with no violations or uncovered samples. In game the gain is smaller than on the desktop, about 4% on the first query; repeated queries ranged from 178 to 202 ms, as frame work and garbage collection steps vary between runs.
+
 ## Idea Backlog
 
 - Flatten per-tile caches (gradients, centroids, steepness) into flat arrays or precomputed compiler output.
@@ -348,6 +369,6 @@ Fine-mesh validation still passes with no violations. In game, both the first an
 - A second hierarchy level or landmark (ALT) heuristic for long routes; the abstract search is now the largest phase.
 - Faster refinement: precompute intra-cluster routes offline for hops whose straight line is blocked (disk cost), and reuse the endpoint floods for the first and last hops.
 - Cheaper exhaustive smoothing, for example a bounded look-ahead, measured against walking time.
-- Replace heights with per-leaf steepness and uphill-direction data, and use a denser string encoding than `\ddd` escapes.
+- Allocate less per query: a stormwind-blackrock query creates about 17.5 MiB of temporary tables (2.9 MiB stays as the cluster block cache), which the game collects incrementally, so addon memory climbs from 117 to over 160 MB across repeated searches until a collection, and collection steps add variance to in-game timings. Reuse scratch tables within a query, or store per-leaf and per-portal data in fewer, flatter tables.
 - Better heuristics, such as landmark (ALT) lower bounds, or bounded-suboptimal search with smoothing to recover quality.
 - Micro-optimizations: inline hot helpers, avoid closures and callbacks in the inner loop, and cheaper heap and closed-set storage.

@@ -14,37 +14,18 @@ local upvalue = support.upvalue
 local gridStep = support.GRID_STEP
 local heightScale = 0.0001
 
+-- Build a tile through the compiler's height rules: present triangles (or "all"), a slope rising along grid X over the first
+-- cell, an optional missing height at the grid origin, or a custom height function.
 local function makeTile(mapID, slopeDegrees, triangleIDs, missingSample, heightAt, scale)
     local gradient = math.tan(math.rad(slopeDegrees))
-    local tileHeightScale = scale or heightScale
-    local heights = {}
-    for gridZ = 0, 256 do
-        for gridX = gridZ % 2, 256, 2 do
-            local height = heightAt and heightAt(gridX, gridZ) or gradient * math.min(gridX, 2) * gridStep
-            local encoded = math.floor(height / tileHeightScale + 0.5)
-            if missingSample and gridX == 0 and gridZ == 0 then
-                encoded = 65535
-            end
-            heights[#heights + 1] = string.char(encoded % 256, math.floor(encoded / 256))
-        end
-    end
-    local mask = {}
-    for index = 1, 8192 do
-        mask[index] = 0
-    end
-    for _, triangleID in ipairs(triangleIDs) do
-        local index = math.floor(triangleID / 8) + 1
-        mask[index] = mask[index] + 2 ^ (triangleID % 8)
-    end
-    for index = 1, #mask do
-        mask[index] = string.char(mask[index])
-    end
-    return support.flatTile({
+    return support.buildTile({
         mapID = mapID,
-        triangleCount = #triangleIDs,
-        heightScale = tileHeightScale,
-        heightSamples = table.concat(heights),
-        trianglePresenceMask = table.concat(mask),
+        scale = scale or heightScale,
+        present = triangleIDs ~= "all" and triangleIDs or nil,
+        missingSamples = missingSample and { { 0, 0 } } or nil,
+        heightAt = heightAt or (slopeDegrees ~= 0 and function(gridX)
+            return gradient * math.min(gridX, 2) * gridStep
+        end or nil),
     })
 end
 
@@ -153,9 +134,10 @@ for index, fixture in ipairs({
     end
 end
 
+-- A triangle with a missing height is absent.
 assert(library.RegisterTile(makeTile(4, 0, { 32768 }, true)))
 local path, code, message = library.FindPath(point(4, 0.3, 0.9), point(4, 0.4, 1))
-assert(path == nil and code == "NO_PATH" and message:find("missing height", 1, true))
+assert(path == nil and code == "NO_PATH" and message:find("present terrain", 1, true))
 
 local function peak(gridX, gridZ)
     if gridX == 1 and gridZ == 1 then
@@ -167,36 +149,28 @@ assert(library.RegisterTile(makeTile(6, 0, { 0, 16384 }, false, peak)))
 expectPath(point(6, 1, 5 / 3), point(6, 5 / 3, 1), false)
 expectPath(point(6, 5 / 3, 1), point(6, 1, 5 / 3), false)
 
+-- Tiles of the former height-based schema and malformed packed data are rejected.
 local legacy = makeTile(5, 0, allTriangles)
-legacy.trianglePresenceMask = nil
-legacy.walkableMask = string.rep("\255", 8192)
-assert(not library.RegisterTile(legacy))
+legacy.cellMap, legacy.heightSamples = nil, string.rep("\0\0", 33025)
+local legacyResult, legacyCode = library.RegisterTile(legacy)
+assert(legacyResult == nil and legacyCode == "INVALID_ARGUMENT")
+local shortCellMap = makeTile(11, 0, allTriangles)
+shortCellMap.cellMap = "\0"
+assert(not library.RegisterTile(shortCellMap))
+local raggedRecords = makeTile(12, 0, allTriangles)
+raggedRecords.fineTriangles = raggedRecords.fineTriangles .. "\0"
+assert(not library.RegisterTile(raggedRecords))
 
-local full = makeTile(9, 0, allTriangles)
-full.triangleCount = 65536
-full.trianglePresenceMask = nil
+-- The data source may be registered again with the same values only.
+assert(library.RegisterDataSource(support.DATA_SOURCE))
+local conflict, conflictCode = library.RegisterDataSource({ schemaVersion = 1, sourceProduct = "test", sourceBuild = "other" })
+assert(conflict == nil and conflictCode == "DATA_SOURCE_CONFLICT")
+local oldSchema, oldSchemaCode, oldSchemaMessage = library.RegisterDataSource({ schemaVersion = 0, sourceProduct = "test", sourceBuild = "test" })
+assert(oldSchema == nil and oldSchemaCode == "INVALID_ARGUMENT" and oldSchemaMessage:find("schema version 0", 1, true))
+
+local full = makeTile(9, 0, "all")
 assert(library.RegisterTile(full))
 expectPath(point(9, 1 / 3, 1), point(9, 5 / 3, 1), true)
-local fullWithMask = makeTile(9, 0, allTriangles)
-fullWithMask.triangleCount = 65536
-fullWithMask.trianglePresenceMask = string.rep("\255", 8192)
-assert(library.RegisterTile(fullWithMask))
-
-local maskedFirst = makeTile(10, 0, allTriangles)
-maskedFirst.triangleCount = 65536
-maskedFirst.trianglePresenceMask = string.rep("\255", 8192)
-assert(library.RegisterTile(maskedFirst))
-local omittedSecond = makeTile(10, 0, allTriangles)
-omittedSecond.triangleCount = 65536
-omittedSecond.trianglePresenceMask = nil
-assert(library.RegisterTile(omittedSecond))
-
-local invalidFull = makeTile(11, 0, allTriangles)
-invalidFull.triangleCount = 65536
-assert(not library.RegisterTile(invalidFull))
-local partialWithoutMask = makeTile(12, 0, allTriangles)
-partialWithoutMask.trianglePresenceMask = nil
-assert(not library.RegisterTile(partialWithoutMask))
 
 local routeOrigin, routeDestination = point(40, 3, 3), point(40, 17, 3)
 local defaultRoute = assert(library.GetPathWaypoints(assert(library.FindPath(routeOrigin, routeDestination))))
@@ -209,12 +183,10 @@ assert(invalidTypePath == nil and invalidTypeCode == "INVALID_ARGUMENT")
 local removedCostPath, removedCostCode = library.FindPath(routeOrigin, routeDestination, "LEAST_ASCENT")
 assert(removedCostPath == nil and removedCostCode == "INVALID_ARGUMENT")
 local function makeFullTile(mapID, tileY, tileX)
-    local tile = makeTile(mapID, 0, allTriangles)
+    local tile = makeTile(mapID, 0, "all")
     tile.tileY, tile.tileX = tileY, tileX
     tile.originX = (31 - tileY) * 533 + (31 - tileY) / 3
     tile.originZ = (31 - tileX) * 533 + (31 - tileX) / 3
-    tile.triangleCount = 65536
-    tile.trianglePresenceMask = nil
     return tile
 end
 
@@ -266,7 +238,6 @@ for index, waypoint in ipairs(asyncWaypoints) do
 end
 
 local adaptiveTile = makeFullTile(70, 31, 31)
-adaptiveTile.adaptiveLevelMap = string.rep("\0", 8192)
 assert(library.RegisterTile(adaptiveTile))
 local progressThread = coroutine.create(function()
     return core(point(70, 20, 20), point(70, 200, 180), library.PathCost.PLANAR_DISTANCE, true, true)
@@ -329,14 +300,12 @@ while update do
 end
 assert(corridorFinished)
 
-local isolated = makeTile(21, 0, allTriangles, false, function(gridX, gridZ)
+local isolated = makeTile(21, 0, "all", false, function(gridX, gridZ)
     if gridX == 11 and gridZ == 11 then
         return 4
     end
     return 0
 end)
-isolated.triangleCount = 65536
-isolated.trianglePresenceMask = nil
 assert(library.RegisterTile(isolated))
 local isolatedCode, isolatedMessage
 library.FindPathAsync(point(21, 1, 1), point(21, 11, 11), nil, function(result, errorCode, message)
@@ -355,7 +324,7 @@ expectPath(point(22, 1.2, 1), point(22, 1.6, 1.8), true)
 
 assert(library.RegisterTile(makeTile(23, 0, allTriangles, true)))
 local missingPath, missingCode, missingMessage = library.FindPath(point(23, 1.6, 1), point(23, 0.3, 0.9))
-assert(missingPath == nil and missingCode == "NO_PATH" and missingMessage:find("missing height", 1, true))
+assert(missingPath == nil and missingCode == "NO_PATH" and missingMessage:find("present terrain", 1, true))
 
 local failureCode, failureMessage
 local brokenOrigin = setmetatable({}, { __index = function() error("forced async failure") end })
@@ -385,11 +354,9 @@ assert(not walkable(3, 2, 1, 1.4, 1.6))
 -- Neighboring tile grids can leave a hair-wide gap at a seam; a segment crossing it is checked in the tile it enters.
 local seamGap = 0.00065
 local function makeSeamTile(mapID, tileY, originShift, heightAt)
-    local tile = makeTile(mapID, 0, allTriangles, false, heightAt)
+    local tile = makeTile(mapID, 0, "all", false, heightAt)
     tile.tileY, tile.tileX = tileY, 31
     tile.originX = (31 - tileY) * (533 + 1 / 3) + originShift
-    tile.triangleCount = 65536
-    tile.trianglePresenceMask = nil
     return tile
 end
 local function risingFrom(firstGridX, lastGridX)
@@ -434,14 +401,13 @@ assert(library.FindPath(gapPoint, point(83, 260, 100.6)))
 assert(library.FindPath(point(83, 250, 100.6), gapPoint))
 
 -- So does an endpoint just outside a tile whose origin is off the nominal tile grid.
-local offsetTile = makeTile(80, 0, allTriangles)
-offsetTile.originX, offsetTile.triangleCount, offsetTile.trianglePresenceMask = 0.001, 65536, nil
+local offsetTile = makeTile(80, 0, "all")
+offsetTile.originX = 0.001
 assert(library.RegisterTile(offsetTile))
 assert(library.FindPath({ mapID = 80, worldX = 10, worldY = 0.0009 }, { mapID = 80, worldX = 10, worldY = 20 }))
 
--- On a shared edge, an endpoint takes the containing triangle with complete heights, even if another's centroid is nearer.
-local incomplete = makeTile(81, 0, allTriangles, true)
-incomplete.triangleCount, incomplete.trianglePresenceMask = 65536, nil
+-- On a shared edge, an endpoint takes the present containing triangle, even if an absent one's centroid is nearer.
+local incomplete = makeTile(81, 0, "all", true)
 assert(library.RegisterTile(incomplete))
 assert(library.FindPath(point(81, 1.5 - 0.00000001, 0.5 - 0.00000001), point(81, 20, 20)))
 
@@ -453,8 +419,7 @@ local function plateauHeight(gridX, gridZ)
     end
     return math.max(0, 5 - math.max(0, gridZ - 60) * gridStep * 0.25)
 end
-local plateau = makeTile(82, 0, allTriangles, false, plateauHeight)
-plateau.triangleCount, plateau.trianglePresenceMask = 65536, nil
+local plateau = makeTile(82, 0, "all", false, plateauHeight)
 assert(library.RegisterTile(plateau))
 local cliffOrigin, cliffDestination = point(82, 21.6, 21), point(82, 21.9, 21)
 local detour = assert(library.FindPath(cliffOrigin, cliffDestination))

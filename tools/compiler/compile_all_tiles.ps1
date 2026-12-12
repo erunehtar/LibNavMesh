@@ -21,8 +21,12 @@ $mapIDs = @{
 $build = Join-Path $env:LOCALAPPDATA 'LibNavMeshCompilerBuild'
 $compiler = Join-Path $build 'Release\navmesh_compile.exe'
 
-function Write-Manifest([string] $Path, [string] $Element, [string[]] $Entries) {
+function Write-Manifest([string] $Path, [string] $Element, [string[]] $Entries, [string[]] $Scripts = @()) {
     $lines = @('<Ui xmlns="http://www.blizzard.com/wow/ui/">')
+    foreach ($script in $Scripts) {
+        $escaped = [System.Security.SecurityElement]::Escape($script)
+        $lines += "`t<Script file=`"$escaped`" />"
+    }
     foreach ($entry in $Entries) {
         $escaped = [System.Security.SecurityElement]::Escape($entry)
         $lines += "`t<$Element file=`"$escaped`" />"
@@ -103,8 +107,7 @@ foreach ($map in $maps) {
     # progress shows while it runs; Output lines name the generated scripts and are collected for the manifest.
     $scripts = [System.Collections.Generic.List[string]]::new()
     $ErrorActionPreference = 'Continue'
-    & $compiler --map-input (Split-Path -Parent $map.Tiles[0].FullName) --map-output $mapPath --map-id $map.MapID `
-        --source-product $map.Product --source-build $map.Version 2>&1 | ForEach-Object {
+    & $compiler --map-input (Split-Path -Parent $map.Tiles[0].FullName) --map-output $mapPath --map-id $map.MapID 2>&1 | ForEach-Object {
         $text = [string] $_
         if ($text -match '^Output: (.+)$') {
             $scripts.Add([System.IO.Path]::GetFileName($Matches[1]))
@@ -138,8 +141,13 @@ foreach ($manifest in $manifests) {
 foreach ($group in $manifests | Group-Object Product, Version) {
     $first = $group.Group[0]
     $versionPath = Join-Path (Join-Path $DataRoot $first.Product) $first.Version
+    # The data source registration names the product, build and schema once, and must load before any tile.
+    & $compiler --source-output (Join-Path $versionPath 'source.lua') --source-product $first.Product --source-build $first.Version | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to write the data source for $($first.Product) $($first.Version) (exit $LASTEXITCODE)."
+    }
     $entries = @($group.Group | ForEach-Object { "$($_.Map)\tiles.xml" })
-    Write-Manifest (Join-Path $versionPath 'tiles.xml') 'Include' $entries
+    Write-Manifest (Join-Path $versionPath 'tiles.xml') 'Include' $entries @('source.lua')
 }
 Write-Manifest (Join-Path $DataRoot 'tiles.xml') 'Include' @("$ActiveProduct\$ActiveVersion\tiles.xml")
 Write-Host "Compiled $total tiles; skipped $empty empty tiles. Loading $ActiveProduct $ActiveVersion."

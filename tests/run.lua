@@ -1,6 +1,6 @@
 -- Run every desktop test suite, each in its own Lua 5.1 process, and fail if any of them fails.
--- usage: lua tests\run.lua [generated-tile.lua [expected-triangle-count]]
--- With a generated tile, also check it with tile_output.lua.
+-- usage: lua tests\run.lua [generated-tile.lua]
+-- With a generated tile, also check it with validate_tile.lua.
 local directory = arg[0]:match("^(.-)[^/\\]*$")
 local interpreter = arg[-1]
 local windows = package.config:sub(1, 1) == "\\"
@@ -11,7 +11,7 @@ local suites = {
     { "debug_commands.lua" },
 }
 if arg[1] then
-    suites[#suites + 1] = { "tile_output.lua", arg[1], arg[2] }
+    suites[#suites + 1] = { "validate_tile.lua", arg[1] }
 end
 
 --- Quote one command-line argument for the platform shell.

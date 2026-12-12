@@ -2,42 +2,29 @@ local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "support.lua")
 local library = support.loadLibrary()
 
 local gridStep = support.GRID_STEP
-local tile = support.flatTile({ mapID = 30 })
-assert(library.RegisterTile(tile))
+assert(library.RegisterTile(support.flatTile({ mapID = 30 })))
 
 local function point(gridX, gridZ)
     return { mapID = 30, worldX = gridZ * gridStep, worldY = gridX * gridStep }
 end
 
-local function packLevels(levels)
-    local bytes = {}
-    for cellIndex = 0, 16383, 2 do
-        bytes[#bytes + 1] = string.char(levels[cellIndex] + levels[cellIndex + 1] * 16)
+-- Merged leaf levels for whole 2-by-2 groups, by cell index, as support.buildTile takes them.
+local function mergedLevels(firstCellX, lastCellX, firstCellZ, lastCellZ, level)
+    local levels = {}
+    for cellZ = firstCellZ, lastCellZ do
+        for cellX = firstCellX, lastCellX do
+            levels[cellZ * 128 + cellX] = level
+        end
     end
-    return table.concat(bytes)
+    return levels
 end
 
 local fineOrigin, fineDestination = point(20.5, 21.5), point(27.5, 21.5)
 local finePath = assert(library.FindPath(fineOrigin, fineDestination))
 local fineWaypoints = assert(library.GetPathWaypoints(finePath))
 
-local levels = {}
-for index = 0, 16383 do
-    levels[index] = 0
-end
-for cellZ = 10, 11 do
-    for cellX = 10, 11 do
-        levels[cellZ * 128 + cellX] = 1
-    end
-end
-local levelMap = packLevels(levels)
-assert(#levelMap == 8192)
-local adaptiveTile = {}
-for key, value in pairs(tile) do
-    adaptiveTile[key] = value
-end
-adaptiveTile.mapID = 32
-adaptiveTile.adaptiveLevelMap = levelMap
+local adaptiveTile = support.flatTile({ mapID = 32, levels = mergedLevels(10, 11, 10, 11, 1) })
+assert(#adaptiveTile.cellMap == 8192)
 assert(library.RegisterTile(adaptiveTile))
 assert(library.RegisterTile(adaptiveTile))
 local adaptivePath = assert(library.FindPath(
@@ -52,150 +39,64 @@ local malformed = {}
 for key, value in pairs(adaptiveTile) do
     malformed[key] = value
 end
-malformed.adaptiveLevelMap = "\0"
+malformed.cellMap = "\0"
 local invalid, errorCode = library.RegisterTile(malformed)
 assert(invalid == nil and errorCode == "INVALID_ARGUMENT")
-malformed.adaptiveLevelMap = string.rep("\0", 8192)
+malformed.cellMap = string.rep("\0", 8192)
 local duplicate, duplicateCode = library.RegisterTile(malformed)
 assert(duplicate == nil and duplicateCode == "DUPLICATE_TILE")
 
-local function tileCopy(source, mapID, tileY, tileX, originX, originZ)
-    local copy = {}
-    for key, value in pairs(source) do
-        copy[key] = value
-    end
-    copy.mapID, copy.tileY, copy.tileX = mapID, tileY, tileX
-    copy.originX, copy.originZ = originX, originZ
-    return copy
+local function seamPair(mapID, originLevels, destinationLevels)
+    assert(library.RegisterTile(support.flatTile({ mapID = mapID, levels = originLevels })))
+    assert(library.RegisterTile(support.flatTile({ mapID = mapID, tileY = 30, originX = 533 + 1 / 3, levels = destinationLevels })))
 end
 
-local seamOrigin = tileCopy(tile, 31, 31, 31, 0, 0)
-local seamDestination = tileCopy(tile, 31, 30, 31, 533 + 1 / 3, 0)
-local seamLevels = {}
-for index = 0, 16383 do
-    seamLevels[index] = 0
-end
-for cellZ = 20, 21 do
-    for cellX = 126, 127 do
-        seamLevels[cellZ * 128 + cellX] = 1
-    end
-end
-seamOrigin.adaptiveLevelMap = packLevels(seamLevels)
-assert(library.RegisterTile(seamOrigin))
-assert(library.RegisterTile(seamDestination))
+seamPair(31, mergedLevels(126, 127, 20, 21, 1), nil)
 local seamPath = assert(library.FindPath(
     { mapID = 31, worldX = 40.5 * gridStep, worldY = 254.5 * gridStep },
     { mapID = 31, worldX = 40.5 * gridStep, worldY = 257.5 * gridStep }))
-local seamWaypoints = assert(library.GetPathWaypoints(seamPath))
-assert(#seamWaypoints >= 2)
+assert(#assert(library.GetPathWaypoints(seamPath)) >= 2)
 
-local largeSeamOrigin = tileCopy(tile, 33, 31, 31, 0, 0)
-local largeSeamDestination = tileCopy(tile, 33, 30, 31, 533 + 1 / 3, 0)
-largeSeamOrigin.adaptiveLevelMap = string.rep(string.char(0x77), 8192)
-largeSeamDestination.adaptiveLevelMap = string.rep("\0", 8192)
-assert(library.RegisterTile(largeSeamOrigin))
-assert(library.RegisterTile(largeSeamDestination))
+local wholeTile = mergedLevels(0, 127, 0, 127, 7)
+seamPair(33, wholeTile, nil)
 local largeSeamPath = assert(library.FindPath(
     { mapID = 33, worldX = 120.5 * gridStep, worldY = 254.5 * gridStep },
     { mapID = 33, worldX = 120.5 * gridStep, worldY = 257.5 * gridStep }))
-local largeSeamWaypoints = assert(library.GetPathWaypoints(largeSeamPath))
-assert(#largeSeamWaypoints >= 2)
+assert(#assert(library.GetPathWaypoints(largeSeamPath)) >= 2)
 
 -- The fine side of a seam must reach cells that lie inside a larger leaf of the neighboring tile.
-local reverseSeamOrigin = tileCopy(tile, 34, 31, 31, 0, 0)
-local reverseSeamDestination = tileCopy(tile, 34, 30, 31, 533 + 1 / 3, 0)
-reverseSeamOrigin.adaptiveLevelMap = string.rep("\0", 8192)
-reverseSeamDestination.adaptiveLevelMap = string.rep(string.char(0x77), 8192)
-assert(library.RegisterTile(reverseSeamOrigin))
-assert(library.RegisterTile(reverseSeamDestination))
+seamPair(34, nil, wholeTile)
 local reverseSeamPath = assert(library.FindPath(
     { mapID = 34, worldX = 120.5 * gridStep, worldY = 254.5 * gridStep },
     { mapID = 34, worldX = 120.5 * gridStep, worldY = 257.5 * gridStep }))
-local reverseSeamWaypoints = assert(library.GetPathWaypoints(reverseSeamPath))
-assert(#reverseSeamWaypoints >= 2)
+assert(#assert(library.GetPathWaypoints(reverseSeamPath)) >= 2)
 
 local upvalue = support.upvalue
-
 local core = upvalue(library.FindPath, "FindPathCore")
 local getSearchLeaf = upvalue(core, "GetSearchLeaf")
-local gradient = upvalue(getSearchLeaf, "GetFindPathTriangleGradient")
-local patterns = {
-    { { 1, 1 }, { 2, 0 }, { 2, 2 } },
-    { { 0, 2 }, { 1, 1 }, { 2, 2 } },
-    { { 0, 0 }, { 0, 2 }, { 1, 1 } },
-    { { 0, 0 }, { 1, 1 }, { 2, 0 } },
-}
-local encodedSamples = {}
-for index = 0, 33024 do
-    local encoded = index % 997 == 0 and 65535 or (index * 37 + 19) % 60000
-    encodedSamples[index + 1] = string.char(encoded % 256, math.floor(encoded / 256))
+local decodeSteepDirection = upvalue(getSearchLeaf, "DecodeSteepDirection")
+
+-- Steep directions survive encoding to within the step of the encoding, and every code stays in the steep range.
+local maxError = 0
+for index = 0, 7199 do
+    local angle = index / 7200 * 2 * math.pi + 0.0001 * (index % 7)
+    local gradientX, gradientZ = math.cos(angle) * 3, math.sin(angle) * 3
+    local code = support.encodeSteepDirection(gradientX, gradientZ)
+    assert(code >= 64 and code <= 65535)
+    local decodedX, decodedZ = decodeSteepDirection(code)
+    local angleError = math.abs(math.atan2(decodedZ, decodedX) - angle)
+    angleError = math.min(angleError, 2 * math.pi - angleError)
+    maxError = math.max(maxError, angleError)
 end
-local sampleData = table.concat(encodedSamples)
-local function referenceIndex(x, z)
-    return math.floor(z / 2) * 257 + (z % 2 == 0 and math.floor(x / 2) or 129 + math.floor((x - 1) / 2))
-end
-local function referenceHeight(testTile, x, z)
-    local index = referenceIndex(x, z)
-    local low, high = string.byte(testTile.heightSamples, index * 2 + 1, index * 2 + 2)
-    local encoded = low + high * 256
-    if encoded ~= 65535 then
-        return testTile.heightMinimum + encoded * testTile.heightScale
-    end
+assert(math.deg(maxError) < 0.004, "steep direction error " .. math.deg(maxError))
+for _, direction in ipairs({ { 1, 0 }, { 1, 1 }, { 0, 1 }, { -1, 1 }, { -1, 0 }, { -1, -1 }, { 0, -1 }, { 1, -1 } }) do
+    local decodedX, decodedZ = decodeSteepDirection(support.encodeSteepDirection(direction[1] * 2, direction[2] * 2))
+    assert(decodedX == direction[1] and decodedZ == direction[2])
 end
 
-local heightOffsets = upvalue(gradient, "FIND_PATH_HEIGHT_OFFSETS")
-for level = 0, 7 do
-    local size = 2 ^ level
-    for cellZ = 0, 127, size do
-        for cellX = 0, 127, size do
-            for triangleType = 1, 4 do
-                for index, vertex in ipairs(patterns[triangleType]) do
-                    local expected = referenceIndex(cellX * 2 + vertex[1] * size, cellZ * 2 + vertex[2] * size)
-                    assert(cellZ * 257 + cellX + heightOffsets[level][triangleType][index] == expected)
-                end
-            end
-        end
-    end
-end
-
-local missing = 0
-for level = 0, 7 do
-    local size = 2 ^ level
-    local testTile = tileCopy(tile, 50 + level, 31, 31, 0, 0)
-    testTile.heightSamples, testTile.heightMinimum, testTile.heightScale = sampleData, -123.5, 0.003
-    testTile.adaptiveLevelMap = string.rep(string.char(level * 17), 8192)
-    assert(library.RegisterTile(testTile))
-    for _, cellZ in ipairs({ 0, math.floor(64 / size) * size, 128 - size }) do
-        for _, cellX in ipairs({ 0, math.floor(64 / size) * size, 128 - size }) do
-            for triangleType = 0, 3 do
-                local a, b, c = (unpack or table.unpack)(patterns[triangleType + 1])
-                local heightA = referenceHeight(testTile, cellX * 2 + a[1] * size, cellZ * 2 + a[2] * size)
-                local heightB = referenceHeight(testTile, cellX * 2 + b[1] * size, cellZ * 2 + b[2] * size)
-                local heightC = referenceHeight(testTile, cellX * 2 + c[1] * size, cellZ * 2 + c[2] * size)
-                local actualX, actualZ = gradient(testTile, triangleType * 16384 + cellZ * 128 + cellX)
-                if heightA == nil or heightB == nil or heightC == nil then
-                    assert(actualX == nil and actualZ == nil)
-                    missing = missing + 1
-                else
-                    local ax, az = (b[1] - a[1]) * gridStep * size, (b[2] - a[2]) * gridStep * size
-                    local bx, bz = (c[1] - a[1]) * gridStep * size, (c[2] - a[2]) * gridStep * size
-                    local determinant = ax * bz - bx * az
-                    assert(actualX == ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant)
-                    assert(actualZ == (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant)
-                end
-            end
-        end
-    end
-end
-assert(missing > 0)
-
--- A level map may be inconsistent: presence must be checked at the aligned leaf, not the queried fine cell.
-local inconsistentTile = tileCopy(tile, 60, 31, 31, 0, 0)
-inconsistentTile.triangleCount = 1
-inconsistentTile.trianglePresenceMask = string.rep("\0", 8192)
-inconsistentTile.adaptiveLevelMap = string.char(16) .. string.rep("\0", 8191)
-assert(library.RegisterTile(inconsistentTile))
-local collectPortals = upvalue(core, "CollectSearchPortals")
+-- Only a merged group's origin cell names its leaf, and an empty group holds no leaves.
+local groupTile = support.flatTile({ mapID = 60, present = { 0, 16384, 32768, 49152 }, levels = mergedLevels(0, 1, 0, 1, 1) })
+assert(library.RegisterTile(groupTile))
 local tilesByIndex = upvalue(library.RegisterTile, "compiledTilesByIndex")[60]
 local function newContext()
     return {
@@ -204,17 +105,14 @@ local function newContext()
     }
 end
 local tileBase = (31 * 64 + 31) * 65536
--- Cell 1 lies inside the level-1 leaf at cell 0, so it is not a leaf of its own.
 assert(getSearchLeaf(newContext(), tileBase + 1) == false)
-local context = newContext()
-local leafKey = tileBase + 32768 + 2
-local leaf = assert(getSearchLeaf(context, leafKey))
-collectPortals(context, leafKey, leaf)
-for _, portalKey in ipairs(leaf.portalKeys) do
-    for _, other in ipairs({ context.portalLeafA[portalKey], context.portalLeafB[portalKey] }) do
-        local neighborID = other - tileBase
-        assert(neighborID ~= 0 and neighborID ~= 16384 and neighborID ~= 32768 and neighborID ~= 49152)
-    end
-end
+assert(getSearchLeaf(newContext(), tileBase + 128) == false)
+assert(getSearchLeaf(newContext(), tileBase + 0))
+assert(getSearchLeaf(newContext(), tileBase + 2) == false)
+
+-- Tiles need a registered data source.
+local bare = support.loadLibrary({ noDataSource = true })
+local unsourced, unsourcedCode = bare.RegisterTile(support.flatTile())
+assert(unsourced == nil and unsourcedCode == "NO_DATA_SOURCE")
 
 print("adaptive mesh tests passed")

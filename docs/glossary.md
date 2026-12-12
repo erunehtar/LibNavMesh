@@ -1,0 +1,62 @@
+# Navigation Glossary
+
+Terms used by the navmesh compiler, the generated tile data and the path search. Exported asset terms (ADT, WMO, doodad, …) are in the [docs README](README.md#glossary). Sizes are for one tile unless stated otherwise.
+
+## Terrain and Tiles
+
+- **Map**: one world coordinate space with its own map ID, such as Azeroth or Kalimdor. Routes never cross maps.
+- **Tile**: a 533⅓ by 533⅓ yd square of a map, compiled from one exported ADT terrain file and named by its `tileY_tileX` position. The tile index is `tileY * 64 + tileX`.
+- **Seam**: the shared border between two neighboring tiles. Tile origins can be up to 0.0013 yd off the ideal grid, so the search tolerates a tiny gap or overlap there.
+- **Grid**: the 257 by 257 terrain sample positions of a tile, 533⅓/256 yd (about 2.08 yd, the grid step) apart. Heights exist at these points in the export, but are used only by the compiler.
+- **Cell**: a square of 2 by 2 grid steps (about 4.17 yd); a tile has 128 by 128 cells. Its two diagonals split it into four triangles that meet at its center.
+- **Triangle type**: which of a cell's four triangles is meant, 0 to 3, one per cell side.
+- **Canonical triangle ID**: a triangle's number within its tile, `type * 16,384 + cellZ * 128 + cellX`, from 0 to 65,535. Each ID is a triangle slot, whether or not terrain is there.
+- **Absent triangle**: a slot with no usable terrain, such as a terrain hole or a triangle missing a height. It cannot be entered.
+- **Steep triangle**: a triangle sloped more than 50 degrees. It may be crossed or walked down, but any move with an uphill component is blocked; the stored uphill direction decides which moves those are.
+- **Walkable triangle**: a present triangle that is not steep; every direction is allowed.
+
+## Adaptive Layout
+
+- **Fine cell**: a cell kept at full resolution, so each of its four triangles has its own code. Fine cells are where steep, borderline or incomplete terrain is.
+- **Merged leaf** or **merged cell**: an aligned square of 2, 4, … 128 cells per side collapsed into one big cell with the same four-triangle layout. The compiler merges only where every triangle inside is present and not steep, so a merged leaf is always walkable.
+- **Level**: the size of a merged cell, 1 to 7, for 2 to 128 cells per side.
+- **Leaf**: one triangle of the adaptive layout, either a fine triangle or one of the four triangles of a merged cell. Leaves are the areas the search moves through; each has three sides.
+- **Leaf key**: a number naming one leaf on a map, `tile index * 65,536 + canonical triangle ID` of the leaf's origin (lowest) cell.
+- **Group**: an aligned 2 by 2 block of cells, the unit of the cell map. A group is either inside one merged leaf or made of four fine cells.
+- **Cell map**: the tile field `cellMap`, one 2-byte entry per group (4,096 entries). It tells, for any cell, either the level of the merged leaf covering it, or where its fine group's triangle codes are stored, or that the whole group is absent.
+- **Fine record**: 32 bytes in the tile field `fineTriangles` holding the sixteen triangle codes of one fine group; only groups with at least one present triangle get one.
+- **Triangle code**: the 2-byte value of a fine triangle: 0 absent, 1 walkable, 64 or more steep with its uphill direction. Values 2 to 63 are reserved for later terrain classes such as water.
+
+## Search Graph
+
+- **Portal**: the shared edge between two adjacent leaves, used as a waypoint at its midpoint. When the leaves differ in size, the portal is the smaller leaf's whole side. The search moves from portal to portal, crossing one leaf at a time in a straight line.
+- **Portal key**: a number naming a portal, `owner leaf key * 4 + side`, where the owner is the leaf whose whole side the portal is and the side is 1 to 3.
+- **Portal graph**: all portals of a map, connected through the leaves they border. It is not stored; the search discovers it from the cell map as it goes.
+- **Uphill rule**: a straight move across a steep leaf is allowed only if it has no uphill component. Because a slope can be walked down but not up, reachability is directional: A may reach B while B cannot reach A.
+
+## Hierarchy
+
+- **Cluster**: a square of 32 by 32 fine cells (about 133 yd), 16 per tile. Every leaf belongs to the cluster containing its origin cell.
+- **Entrance**: a group of neighboring portals on one cluster border, up to 60 yd long, represented by its first portal (the representative); a portal joins only if it and the representative can reach each other by a short path on both sides of the border. Entrances are the nodes of the abstract graph, and each one links the two clusters on either side of its border.
+- **Edge**: a precomputed directed path cost from one entrance of a cluster to another entrance of the same cluster, in eighths of a yard. An edge is omitted when going through a third entrance is barely longer.
+- **Cluster graph** or **abstract graph**: all entrances and edges of a map. Stored per tile in the `clusterGraph` field; it lets a long route be planned over a few thousand entrances instead of millions of portals.
+- **Hub**: one of the 16 largest groups of entrances on a map that can all reach each other (a strongly connected group), typically a big open region.
+- **Hub mask**: two 16-bit masks per entrance, listing the hubs it can reach and the hubs that can reach it. If the origin reaches a hub that reaches the destination, a route is certain before any search.
+
+## Query Phases
+
+- **Endpoint location**: finding the leaf under the origin and the destination.
+- **Endpoint flood**: a portal search inside the origin's cluster (forward) and the destination's cluster (backward) that connects each endpoint to the entrances it can use.
+- **Abstract search**: A\* over the cluster graph from the origin's entrances to the destination's entrances.
+- **Refinement**: turning each abstract hop into real portals, by a portal search limited to that hop's cluster.
+- **Straight-line hop**: an abstract hop whose straight segment already passes the segment walk, so it needs no refinement.
+- **Flat search**: A\* over the whole portal graph, used when a map has no cluster graph or a hop cannot be refined.
+- **Segment walk**: the exact test of whether a straight segment is walkable: it follows the segment leaf by leaf and triangle by triangle and checks each one against the uphill rule.
+- **Smoothing**: removing waypoints by replacing runs of them with longer straight segments that pass the segment walk.
+- **Verification**: a final segment walk over every segment of the returned route; a failure makes the query return `NO_PATH`.
+
+## Generated Data
+
+- **Data source**: the product and build the data was compiled from, registered once per data version by `source.lua` together with the schema version.
+- **Schema version**: the version of the generated data format. The runtime rejects data of another version.
+- **Tile mode** and **map mode**: the compiler compiles either one tile, without a cluster graph, or a whole map at once, which is needed to build the cluster graph across seams.
