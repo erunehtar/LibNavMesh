@@ -109,6 +109,10 @@ local TILE_HEIGHT_BYTE_COUNT = TILE_HEIGHT_SAMPLE_COUNT * 2 -- Bytes of packed u
 local TILE_HEIGHT_ABSENT = 65535 -- Encoded height of an absent sample.
 local TILE_PRESENCE_BYTE_COUNT = TILE_TRIANGLE_SLOTS / 8 -- Bytes of a triangle presence bitmask.
 local FULL_TILE_PRESENCE_MASK = rep("\255", TILE_PRESENCE_BYTE_COUNT) -- Presence bitmask of a tile whose every triangle is present.
+-- Value of each presence mask bit and the modulus that isolates it and the bits below, indexed by bit position + 1.
+-- A bit is set when byte % PRESENCE_BIT_MODULI[bit + 1] >= PRESENCE_BIT_VALUES[bit + 1], without a C call.
+local PRESENCE_BIT_VALUES = { 1, 2, 4, 8, 16, 32, 64, 128 }
+local PRESENCE_BIT_MODULI = { 2, 4, 8, 16, 32, 64, 128, 256 }
 
 -- Tile registration validation
 local TILE_GRID_STEP_TOLERANCE = 0.000001 -- Yards a registered tile's grid step may differ from TILE_GRID_STEP.
@@ -298,24 +302,6 @@ local function IsFiniteNumber(value)
     return type(value) == "number" and value == value and value ~= huge and value ~= -huge
 end
 
---- Decode a height sample by its zero-based index.
---- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile containing the sample.
---- @param sampleIndex integer Zero-based sample index.
---- @return number? height Decoded exported height, or nil if the sample is absent.
-local function GetHeightSampleByIndex(tile, sampleIndex)
-    local byteIndex = sampleIndex * 2 + 1
-    local lowByte, highByte = byte(tile.heightSamples, byteIndex, byteIndex + 1)
-    if lowByte == nil or highByte == nil then
-        return nil
-    end
-
-    local encodedHeight = lowByte + highByte * 256
-    if encodedHeight == TILE_HEIGHT_ABSENT then
-        return nil
-    end
-    return tile.heightMinimum + encodedHeight * tile.heightScale
-end
-
 --- Return the adaptive level and aligned leaf origin for a fine cell.
 --- @param tile LibNavMesh.CompiledHeightfieldTile Compiled tile.
 --- @param cellX integer Fine cell X.
@@ -331,8 +317,9 @@ local function GetAdaptiveCell(tile, cellX, cellZ)
     end
 
     local cellIndex = cellZ * TILE_CELLS_PER_AXIS + cellX
-    local packed = byte(levelMap, floor(cellIndex / 2) + 1)
-    local level = cellX % 2 == 0 and ADAPTIVE_LEVEL_LOW[packed] or ADAPTIVE_LEVEL_HIGH[packed]
+    local odd = cellIndex % 2 -- Equals cellX % 2, since a row holds an even number of cells.
+    local packed = byte(levelMap, (cellIndex - odd) / 2 + 1)
+    local level = odd == 0 and ADAPTIVE_LEVEL_LOW[packed] or ADAPTIVE_LEVEL_HIGH[packed]
     local size = ADAPTIVE_LEVEL_SIZES[level]
     local aligned = ADAPTIVE_LEVEL_ALIGNED[level]
     return level, aligned[cellX], aligned[cellZ], size
@@ -1224,11 +1211,12 @@ end
 --- @param level integer Adaptive leaf level.
 --- @return boolean present Whether the triangle exists.
 local function FindPathLeafIsPresent(tile, triangleID, level)
-    if level > 0 or tile.trianglePresenceMask == nil then
+    local mask = tile.trianglePresenceMask
+    if level > 0 or mask == nil then
         return true
     end
-    local maskByte = byte(tile.trianglePresenceMask, floor(triangleID / 8) + 1)
-    return maskByte ~= nil and floor(maskByte / (2 ^ (triangleID % 8))) % 2 == 1
+    local bit = triangleID % 8
+    return byte(mask, (triangleID - bit) / 8 + 1) % PRESENCE_BIT_MODULI[bit + 1] >= PRESENCE_BIT_VALUES[bit + 1]
 end
 
 --- Test whether a triangle slot contains source terrain.
@@ -1236,10 +1224,9 @@ end
 --- @param triangleID integer Canonical triangle ID.
 --- @return boolean present Whether the triangle exists.
 local function FindPathTriangleIsPresent(tile, triangleID)
-    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
+    local cellX = localTriangleID % TILE_CELLS_PER_AXIS
+    local cellZ = (localTriangleID - cellX) / TILE_CELLS_PER_AXIS
     local level, leafX, leafZ, size = GetAdaptiveCell(tile, cellX, cellZ)
     if cellX ~= leafX or cellZ ~= leafZ then
         return false
@@ -1253,28 +1240,40 @@ end
 --- @return number? gradientX Height change per exported X unit, or nil if a height is missing.
 --- @return number? gradientZ Height change per exported Z unit.
 local function GetFindPathTriangleGradient(tile, triangleID)
-    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local cellZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local cellX = localTriangleID - cellZ * TILE_CELLS_PER_AXIS
+    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
+    local triangleType = (triangleID - localTriangleID) / TILE_TRIANGLES_PER_TYPE
+    local cellX = localTriangleID % TILE_CELLS_PER_AXIS
+    local cellZ = (localTriangleID - cellX) / TILE_CELLS_PER_AXIS
     local level, leafX, leafZ, size = GetAdaptiveCell(tile, cellX, cellZ)
     if cellX ~= leafX or cellZ ~= leafZ then
         return nil
     end
+
+    -- Heights are decoded inline: this runs for every leaf a query touches, and each helper call costs about as much as a C call.
     local deltas = FIND_PATH_GRADIENT_DELTAS[triangleType + 1]
     local sampleBase = cellZ * TILE_HEIGHT_ROW_PAIR_SAMPLES + cellX
     local offsets = FIND_PATH_HEIGHT_OFFSETS[level][triangleType + 1]
-    local heightA = GetHeightSampleByIndex(tile, sampleBase + offsets[1])
-    local heightB = GetHeightSampleByIndex(tile, sampleBase + offsets[2])
-    local heightC = GetHeightSampleByIndex(tile, sampleBase + offsets[3])
-    if heightA == nil or heightB == nil or heightC == nil then
+    local samples = tile.heightSamples
+    local byteIndex = (sampleBase + offsets[1]) * 2 + 1
+    local lowA, highA = byte(samples, byteIndex, byteIndex + 1)
+    byteIndex = (sampleBase + offsets[2]) * 2 + 1
+    local lowB, highB = byte(samples, byteIndex, byteIndex + 1)
+    byteIndex = (sampleBase + offsets[3]) * 2 + 1
+    local lowC, highC = byte(samples, byteIndex, byteIndex + 1)
+    local encodedA, encodedB, encodedC = lowA + highA * 256, lowB + highB * 256, lowC + highC * 256
+    if encodedA == TILE_HEIGHT_ABSENT or encodedB == TILE_HEIGHT_ABSENT or encodedC == TILE_HEIGHT_ABSENT then
         return nil
     end
+    local heightMinimum, heightScale = tile.heightMinimum, tile.heightScale
+    local heightA = heightMinimum + encodedA * heightScale
+    local heightB = heightMinimum + encodedB * heightScale
+    local heightC = heightMinimum + encodedC * heightScale
 
-    local ax = deltas[1] * tile.gridStep * size
-    local az = deltas[2] * tile.gridStep * size
-    local bx = deltas[3] * tile.gridStep * size
-    local bz = deltas[4] * tile.gridStep * size
+    local step = tile.gridStep
+    local ax = deltas[1] * step * size
+    local az = deltas[2] * step * size
+    local bx = deltas[3] * step * size
+    local bz = deltas[4] * step * size
     local determinant = ax * bz - bx * az
     local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
     local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
@@ -1352,7 +1351,7 @@ local function PushFindPathHeap(heap, node, score)
     local index = #heap + 1
 
     while index > 1 do
-        local parent = floor(index / 2)
+        local parent = (index - index % 2) / 2
         if scores[parent] <= score then
             break
         end
@@ -1421,8 +1420,8 @@ end
 --- @class LibNavMesh.SearchLeaf
 --- @field cluster integer Global cluster index of the leaf.
 --- @field steep boolean Whether uphill movement across the leaf is blocked.
---- @field gradientX number Height change per exported X unit.
---- @field gradientZ number Height change per exported Z unit.
+--- @field gradientX number Height change per exported X unit; zero for a merged leaf, whose gradient is only read when steep.
+--- @field gradientZ number Height change per exported Z unit; zero for a merged leaf.
 --- @field portalKeys integer[]? Portals on the leaf's sides.
 --- @field portalSides integer[]? Leaf side (1 to 3) holding each portal.
 
@@ -1459,17 +1458,29 @@ local function GetSearchLeaf(context, leafKey)
 
     local triangleID = leafKey % TILE_TRIANGLE_SLOTS
     local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
-    local gradientX, gradientZ = GetFindPathTriangleGradient(context.tiles[tileIndex], triangleID)
-    if gradientX == nil or gradientZ == nil then
+    local tile = context.tiles[tileIndex]
+    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
+    local leafX = localTriangleID % TILE_CELLS_PER_AXIS
+    local leafZ = (localTriangleID - leafX) / TILE_CELLS_PER_AXIS
+    local steep = false
+    local gradientX, gradientZ = 0, 0 --- @type number?, number?
+    -- The compiler merges only complete, walkable cells, so a merged leaf has heights and is never steep; its gradient is never read.
+    local level, originX, originZ = GetAdaptiveCell(tile, leafX, leafZ)
+    if level > 0 and (originX ~= leafX or originZ ~= leafZ) then
         context.leaves[leafKey] = false
         return false
+    elseif level == 0 then
+        gradientX, gradientZ = GetFindPathTriangleGradient(tile, triangleID)
+        if gradientX == nil or gradientZ == nil then
+            context.leaves[leafKey] = false
+            return false
+        end
+        steep = gradientX * gradientX + gradientZ * gradientZ > MAX_UPHILL_GRADIENT_SQUARED
     end
-    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
-    local leafZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local leafX = localTriangleID - leafZ * TILE_CELLS_PER_AXIS
+    local clusterX, clusterZ = leafX % CLUSTER_CELLS, leafZ % CLUSTER_CELLS
     leaf = {
-        cluster = tileIndex * CLUSTERS_PER_TILE + floor(leafZ / CLUSTER_CELLS) * CLUSTERS_PER_AXIS + floor(leafX / CLUSTER_CELLS),
-        steep = gradientX * gradientX + gradientZ * gradientZ > MAX_UPHILL_GRADIENT_SQUARED,
+        cluster = tileIndex * CLUSTERS_PER_TILE + (leafZ - clusterZ) / CLUSTER_CELLS * CLUSTERS_PER_AXIS + (leafX - clusterX) / CLUSTER_CELLS,
+        steep = steep,
         gradientX = gradientX,
         gradientZ = gradientZ,
     }
@@ -1528,10 +1539,10 @@ local function CollectSearchPortals(context, leafKey, leaf)
     local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
     local tile = tiles[tileIndex]
     local tileBase = leafKey - triangleID
-    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local leafZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local leafX = localTriangleID - leafZ * TILE_CELLS_PER_AXIS
+    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
+    local triangleType = (triangleID - localTriangleID) / TILE_TRIANGLES_PER_TYPE
+    local leafX = localTriangleID % TILE_CELLS_PER_AXIS
+    local leafZ = (localTriangleID - leafX) / TILE_CELLS_PER_AXIS
     local level, _, _, size = GetAdaptiveCell(tile, leafX, leafZ)
     local entries = FIND_PATH_NEIGHBORS[triangleType + 1]
 
@@ -1578,7 +1589,10 @@ local function CollectSearchPortals(context, leafKey, leaf)
                     local neighborLevel, neighborX, neighborZ, neighborSize = GetAdaptiveCell(neighborTile, fineX, fineZ)
                     local neighborID = neighborType * TILE_TRIANGLES_PER_TYPE + neighborZ * TILE_CELLS_PER_AXIS + neighborX
                     local neighborKey = neighborTileIndex * TILE_TRIANGLE_SLOTS + neighborID
-                    nextSegment = min(last, (horizontal and neighborZ or neighborX) + neighborSize)
+                    nextSegment = (horizontal and neighborZ or neighborX) + neighborSize
+                    if nextSegment > last then
+                        nextSegment = last
+                    end
                     -- A fine cell inside a merged leaf resolves to the leaf, whose own level-map entry decides its presence.
                     local present
                     if fineX == neighborX and fineZ == neighborZ then
@@ -1641,15 +1655,16 @@ local function GetEntranceInfo(context, portalKey)
     if not tile then
         return nil
     end
-    local triangleType = floor(triangleID / TILE_TRIANGLES_PER_TYPE)
-    local localTriangleID = triangleID - triangleType * TILE_TRIANGLES_PER_TYPE
-    local leafZ = floor(localTriangleID / TILE_CELLS_PER_AXIS)
-    local leafX = localTriangleID - leafZ * TILE_CELLS_PER_AXIS
+    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
+    local triangleType = (triangleID - localTriangleID) / TILE_TRIANGLES_PER_TYPE
+    local leafX = localTriangleID % TILE_CELLS_PER_AXIS
+    local leafZ = (localTriangleID - leafX) / TILE_CELLS_PER_AXIS
     local _, _, _, size = GetAdaptiveCell(tile, leafX, leafZ)
     local entry = FIND_PATH_NEIGHBORS[triangleType + 1][side]
     local worldX = tile.originZ + (leafZ * 4 + entry[5] * size) * tile.gridStep / 2
     local worldY = tile.originX + (leafX * 4 + entry[4] * size) * tile.gridStep / 2
-    local clusterA = tileIndex * CLUSTERS_PER_TILE + floor(leafZ / CLUSTER_CELLS) * CLUSTERS_PER_AXIS + floor(leafX / CLUSTER_CELLS)
+    local clusterA = tileIndex * CLUSTERS_PER_TILE + (leafZ - leafZ % CLUSTER_CELLS) / CLUSTER_CELLS * CLUSTERS_PER_AXIS
+        + (leafX - leafX % CLUSTER_CELLS) / CLUSTER_CELLS
 
     -- The owner's side is wholly covered by one neighbor leaf, so any fine cell across it identifies that leaf.
     local clusterB = clusterA --- @type integer?
@@ -1677,8 +1692,8 @@ local function GetEntranceInfo(context, portalKey)
         local neighborTile = neighborTileIndex and tiles[neighborTileIndex]
         if neighborTile then
             local _, neighborX, neighborZ = GetAdaptiveCell(neighborTile, fineX, fineZ)
-            clusterB = neighborTileIndex * CLUSTERS_PER_TILE + floor(neighborZ / CLUSTER_CELLS) * CLUSTERS_PER_AXIS
-                + floor(neighborX / CLUSTER_CELLS)
+            clusterB = neighborTileIndex * CLUSTERS_PER_TILE + (neighborZ - neighborZ % CLUSTER_CELLS) / CLUSTER_CELLS * CLUSTERS_PER_AXIS
+                + (neighborX - neighborX % CLUSTER_CELLS) / CLUSTER_CELLS
         else
             clusterB = nil
         end
@@ -1717,6 +1732,7 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
 
     -- Reused per expanded node: the current node, its position and cost.
     local current, currentX, currentY, currentCost
+    -- Relax one node; the portal loop below inlines this.
     local function Relax(node, nodeX, nodeY, stepCost)
         local cost = currentCost + stepCost
         local known = distance[node]
@@ -1750,7 +1766,17 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
                 local deltaX, deltaY = nodeX - currentX, nodeY - currentY
                 local uphill = gradientX * deltaY + gradientZ * deltaX
                 if not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0) then
-                    Relax(node, nodeX, nodeY, sqrt(deltaX * deltaX + deltaY * deltaY))
+                    local cost = currentCost + sqrt(deltaX * deltaX + deltaY * deltaY)
+                    local known = distance[node]
+                    if not known or cost < known then
+                        distance[node], parent[node] = cost, current
+                        local score = cost
+                        if targetX then
+                            local remainingX, remainingY = targetX - nodeX, targetY - nodeY
+                            score = cost + sqrt(remainingX * remainingX + remainingY * remainingY)
+                        end
+                        PushFindPathHeap(heap, node, score)
+                    end
                 end
             end
         end
@@ -2084,6 +2110,20 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     return hops, parentCluster
 end
 
+--- Return the registered tile containing a world position, looked up by tile index without building a string key.
+--- @param tiles table<integer, LibNavMesh.CompiledHeightfieldTile> Map tiles by tile index (tileY * 64 + tileX).
+--- @param worldX number Position on the vertical-on-map axis.
+--- @param worldY number Position on the horizontal-on-map axis.
+--- @return LibNavMesh.CompiledHeightfieldTile? tile Tile containing the position, or nil if none is registered.
+local function GetTileAtWorldPosition(tiles, worldX, worldY)
+    local tileY, tileX = WORLD_TILE_CENTER - worldY / TILE_SIZE, WORLD_TILE_CENTER - worldX / TILE_SIZE
+    tileY, tileX = tileY - tileY % 1, tileX - tileX % 1 -- floor without a C call
+    if tileY < 0 or tileY >= WORLD_TILES_PER_AXIS or tileX < 0 or tileX >= WORLD_TILES_PER_AXIS then
+        return nil
+    end
+    return tiles[tileY * WORLD_TILES_PER_AXIS + tileX]
+end
+
 --- Test whether walking a straight segment stays on present terrain and never climbs a steep triangle.
 --- The walk visits each leaf the segment crosses and splits it at the leaf's diagonals, so the cost follows the mesh resolution.
 --- @param context LibNavMesh.SearchContext Query state, whose leaves cache the triangles checked.
@@ -2093,7 +2133,7 @@ end
 --- @param endY number Segment end on the horizontal-on-map axis.
 --- @return boolean walkable Whether the whole segment is allowed.
 local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
-    local mapTiles = context.mapTiles
+    local tiles, leaves = context.tiles, context.leaves
     local deltaX, deltaY = endX - startX, endY - startY
     local length = sqrt(deltaX * deltaX + deltaY * deltaY)
     if length < PATH_SMOOTH_PROBE_STEP then
@@ -2103,17 +2143,22 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
     local probeStep = PATH_SMOOTH_PROBE_STEP / length
     local crossingTolerance = PATH_SMOOTH_CROSSING_TOLERANCE / length
     local tile --- @type LibNavMesh.CompiledHeightfieldTile?
+    local tileBase, levelMap, presenceMask -- Leaf key base, adaptive level map and presence mask of the current tile.
     local progress = 0
+    -- Hot loop: math functions are replaced by comparisons and VM arithmetic, since each C call costs several table reads.
     -- A segment ending on a leaf boundary must not be checked against the leaf beyond it, which rounding can leave a vanishing piece of.
     while progress < 1 - crossingTolerance do
-        local probe = min(1, progress + probeStep)
+        local probe = progress + probeStep
+        if probe > 1 then
+            probe = 1
+        end
         local worldX, worldY = startX + probe * deltaX, startY + probe * deltaY
         local gridX, gridZ
         if tile then
             gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
         end
         if not tile or gridX < 0 or gridX >= TILE_GRID_LAST or gridZ < 0 or gridZ >= TILE_GRID_LAST then
-            tile = mapTiles[floor(WORLD_TILE_CENTER - worldY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - worldX / TILE_SIZE)]
+            tile = GetTileAtWorldPosition(tiles, worldX, worldY)
             if not tile then
                 return (1 - progress) * length < PATH_SMOOTH_EDGE_TOLERANCE
             end
@@ -2132,7 +2177,9 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             elseif gridZ < 0 and deltaX < 0 then
                 neighborX = neighborX + 1
             end
-            local neighbor = (neighborY ~= tile.tileY or neighborX ~= tile.tileX) and mapTiles[neighborY .. "_" .. neighborX]
+            local neighbor = (neighborY ~= tile.tileY or neighborX ~= tile.tileX)
+                and neighborY >= 0 and neighborY < WORLD_TILES_PER_AXIS and neighborX >= 0 and neighborX < WORLD_TILES_PER_AXIS
+                and tiles[neighborY * WORLD_TILES_PER_AXIS + neighborX]
             if neighbor then
                 tile = neighbor
                 gridX, gridZ = (worldY - tile.originX) / tile.gridStep, (worldX - tile.originZ) / tile.gridStep
@@ -2140,6 +2187,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
 
             -- Neighboring tile grids leave a hair-wide gap at seams, which only touches the seam: resume where the segment enters this grid.
             local gridDeltaX, gridDeltaZ = deltaY / tile.gridStep, deltaX / tile.gridStep
+            -- Seam handling runs once per tile entered, so it keeps the clearer math functions.
             local enter = progress
             if gridX < 0 and gridDeltaX > 0 then
                 enter = max(enter, probe - gridX / gridDeltaX)
@@ -2175,55 +2223,88 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             if gridX < 0 or gridX >= TILE_GRID_LAST or gridZ < 0 or gridZ >= TILE_GRID_LAST then
                 return false
             end
+            tileBase = (tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX) * TILE_TRIANGLE_SLOTS
+            levelMap, presenceMask = adaptiveLevelMaps[tile], tile.trianglePresenceMask
         end
 
-        local _, leafX, leafZ, size = GetAdaptiveCell(tile, min(floor(gridX / 2), TILE_LAST_CELL), min(floor(gridZ / 2), TILE_LAST_CELL))
+        -- The leaf containing the probe, as GetAdaptiveCell finds it; gridX and gridZ are below TILE_GRID_LAST here.
+        local leafX, leafZ = (gridX - gridX % 2) / 2, (gridZ - gridZ % 2) / 2
+        local level, size = 0, 1
+        if levelMap then
+            local cellIndex = leafZ * TILE_CELLS_PER_AXIS + leafX
+            local odd = cellIndex % 2
+            local packed = byte(levelMap, (cellIndex - odd) / 2 + 1)
+            level = odd == 0 and ADAPTIVE_LEVEL_LOW[packed] or ADAPTIVE_LEVEL_HIGH[packed]
+            size = ADAPTIVE_LEVEL_SIZES[level]
+            local aligned = ADAPTIVE_LEVEL_ALIGNED[level]
+            leafX, leafZ = aligned[leafX], aligned[leafZ]
+        end
         local gridDeltaX, gridDeltaZ = deltaY / tile.gridStep, deltaX / tile.gridStep
         local leafGridX, leafGridZ = leafX * 2, leafZ * 2
         local exit = 1 - probe
         if gridDeltaX > 0 then
-            exit = min(exit, (leafGridX + size * 2 - gridX) / gridDeltaX)
+            local leafExit = (leafGridX + size * 2 - gridX) / gridDeltaX
+            if leafExit < exit then
+                exit = leafExit
+            end
         elseif gridDeltaX < 0 then
-            exit = min(exit, (leafGridX - gridX) / gridDeltaX)
+            local leafExit = (leafGridX - gridX) / gridDeltaX
+            if leafExit < exit then
+                exit = leafExit
+            end
         end
         if gridDeltaZ > 0 then
-            exit = min(exit, (leafGridZ + size * 2 - gridZ) / gridDeltaZ)
+            local leafExit = (leafGridZ + size * 2 - gridZ) / gridDeltaZ
+            if leafExit < exit then
+                exit = leafExit
+            end
         elseif gridDeltaZ < 0 then
-            exit = min(exit, (leafGridZ - gridZ) / gridDeltaZ)
+            local leafExit = (leafGridZ - gridZ) / gridDeltaZ
+            if leafExit < exit then
+                exit = leafExit
+            end
         end
-        local leafEnd = probe + max(exit, probeStep)
+        local pieceEnd = probe + (exit > probeStep and exit or probeStep)
+        if pieceEnd > 1 then
+            pieceEnd = 1
+        end
 
         -- Leaf-local offsets from the center; both diagonals of the leaf split it into its four triangles.
         local offsetX, offsetZ = (gridX - leafGridX) / size - 1, (gridZ - leafGridZ) / size - 1
         local slopeX, slopeZ = gridDeltaX / size, gridDeltaZ / size
         -- A crossing at either end of the piece only touches a diagonal, such as a segment ending on the portal between two triangles;
         -- rounding would otherwise leave a vanishing piece on the diagonal that is checked against the triangle beyond it.
-        local bounds = { progress, nil, nil, min(leafEnd, 1) }
-        local first, last = progress + crossingTolerance, bounds[4] - crossingTolerance
-        local count = 1
-        if abs(slopeX - slopeZ) > PARALLEL_EPSILON then
-            local crossing = probe + (offsetZ - offsetX) / (slopeX - slopeZ)
+        local first, last = progress + crossingTolerance, pieceEnd - crossingTolerance
+        local count, crossingA, crossingB = 1, nil, nil -- Pieces in the leaf, and the diagonal crossings between them in order.
+        local slopeDifference, slopeSum = slopeX - slopeZ, slopeX + slopeZ
+        if slopeDifference > PARALLEL_EPSILON or slopeDifference < -PARALLEL_EPSILON then
+            local crossing = probe + (offsetZ - offsetX) / slopeDifference
             if crossing > first and crossing < last then
-                count = count + 1
-                bounds[count] = crossing
+                count, crossingA = 2, crossing
             end
         end
-        if abs(slopeX + slopeZ) > PARALLEL_EPSILON then
-            local crossing = probe - (offsetX + offsetZ) / (slopeX + slopeZ)
+        if slopeSum > PARALLEL_EPSILON or slopeSum < -PARALLEL_EPSILON then
+            local crossing = probe - (offsetX + offsetZ) / slopeSum
             if crossing > first and crossing < last then
                 count = count + 1
-                bounds[count] = crossing
-                if count == 3 and bounds[2] > bounds[3] then
-                    bounds[2], bounds[3] = bounds[3], bounds[2]
+                if count == 2 then
+                    crossingA = crossing
+                elseif crossing < crossingA then
+                    crossingA, crossingB = crossing, crossingA
+                else
+                    crossingB = crossing
                 end
             end
         end
-        bounds[count + 1] = bounds[4]
 
+        local leafBase = tileBase + leafZ * TILE_CELLS_PER_AXIS + leafX
+        local pieceStart = progress
         for index = 1, count do
-            local middle = (bounds[index] + bounds[index + 1]) / 2 - probe
+            local pieceStop = index == count and pieceEnd or index == 1 and crossingA or crossingB
+            local middle = (pieceStart + pieceStop) / 2 - probe
+            pieceStart = pieceStop
             local x, z = offsetX + middle * slopeX, offsetZ + middle * slopeZ
-            local absX, absZ = abs(x), abs(z)
+            local absX, absZ = x < 0 and -x or x, z < 0 and -z or z
             for triangleType = 0, 3 do
                 local inside
                 if triangleType == 0 then
@@ -2236,16 +2317,28 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                     inside = -z >= absX - PATH_SMOOTH_TIE_TOLERANCE
                 end
                 if inside then
-                    local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
-                    local leafKey = (tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX) * TILE_TRIANGLE_SLOTS + triangleID
-                    local leaf = FindPathTriangleIsPresent(tile, triangleID) and GetSearchLeaf(context, leafKey)
+                    -- Presence as FindPathLeafIsPresent decides it: merged leaves are always present.
+                    local leafKey = leafBase + triangleType * TILE_TRIANGLES_PER_TYPE
+                    local present = true
+                    if level == 0 and presenceMask then
+                        local triangleID = leafKey - tileBase
+                        local bit = triangleID % 8
+                        present = byte(presenceMask, (triangleID - bit) / 8 + 1) % PRESENCE_BIT_MODULI[bit + 1] >= PRESENCE_BIT_VALUES[bit + 1]
+                    end
+                    local leaf = false --- @type LibNavMesh.SearchLeaf|false
+                    if present then
+                        leaf = leaves[leafKey]
+                        if leaf == nil then
+                            leaf = GetSearchLeaf(context, leafKey)
+                        end
+                    end
                     if not leaf or (leaf.steep and leaf.gradientX * deltaY + leaf.gradientZ * deltaX > 0) then
                         return false
                     end
                 end
             end
         end
-        progress = bounds[count + 1]
+        progress = pieceEnd
     end
     return true
 end
@@ -2263,7 +2356,7 @@ local function IsSegmentWalkable(context, startX, startY, endX, endY)
         return false
     end
 
-    local tile = context.mapTiles[floor(WORLD_TILE_CENTER - startY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - startX / TILE_SIZE)]
+    local tile = GetTileAtWorldPosition(context.tiles, startX, startY)
     if not tile then
         return true
     end

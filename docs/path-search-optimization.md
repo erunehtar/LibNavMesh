@@ -100,6 +100,7 @@ Each entry records the idea, the change, the measurements against the previous b
 | 2026-12-11 | Hierarchical search in the library, full Azeroth data | 0.144–0.175 s (313 ms in game) | 16,800 | 5,410.462 yd | Adopted; see below |
 | 2026-12-11 | Reachability hubs, unreachable plaguelands-stranglethorn | 226 s → 38 ms | 4.97 M → 5,785 | `NO_PATH` | Adopted; see below |
 | 2026-12-12 | Cheaper cluster search expansions | abstract 98–101 → 71–72 ms (243 ms in game) | 7,866 entrances, unchanged | 5,414.801 yd, unchanged | Adopted; see below |
+| 2026-12-12 | Fewer C calls and decodes on the hot path | 140–154 → 125–135 ms (203 ms in game); long route 274–278 → 227–230 ms | unchanged | unchanged | Adopted; see below |
 
 Weighted A* (multiplying the heuristic in the heap score; scratch copy, not committed) gives up to about four times fewer seconds with smoothed routes within about 1% of the optimum, but expansions plateau above 120,000 because the search still floods the dead end before turning. It remains a cheap fallback and may combine with a hierarchy; it is not adopted on its own yet.
 
@@ -300,6 +301,43 @@ Desktop times of the abstract search, measured by wrapping `SearchClusterGraph`;
 | plaguelands-stranglethorn (unreachable), desktop | 63 ms | 62 ms |
 
 The in-game reference of 291 ms predates commit f3e7ce43, so part of the in-game difference may come from that commit. The search still reads 166,572 edges to expand 7,866 entrances (about 21 each, at about 0.35 µs per edge) and pops about 10,000 stale heap entries, so further per-node work has little left to gain; the remaining levers are fewer expansions (a landmark heuristic) or fewer edges per entrance.
+
+### In-Game Operation Costs (2026-12-12)
+
+A temporary debug command (since removed) timed single operations in game, about one million of each, and reported nanoseconds per operation over an empty loop. Results, net of the loop:
+
+| Operation | In game | Desktop Lua 5.1 |
+| --- | --- | --- |
+| `j % 7`, `array[j]`, `record.field`, `weak[record]` | 4–12 ns | 4–8 ns |
+| `(j - j % 7) / 7`, `j < 100 and j or 100` | 13–15 ns | 5–10 ns |
+| `hash[key]`, key about 1e9 (hash part) | 24 ns | 16 ns |
+| `2 ^ (j % 8)` | 26 ns | 16 ns |
+| Lua function call | 44 ns | 15 ns |
+| `sqrt`, `floor`, `min`, `bit.band` | 45–53 ns | 17–23 ns |
+| `byte(s, j)` | 62 ns | 33 ns |
+| `byte(s, j, j + 3)` and decode | 116 ns | 56 ns |
+| New three-element table | 189 ns | 172 ns |
+| Number-to-string key `(j % 64) .. "_31"` and lookup | 291 ns | 227 ns |
+
+Every C function call, and every Lua function call, costs about four to five table reads in game; the gap is larger than on the desktop. Hot code should avoid `floor`, `min`, `max`, `abs` and small helper calls, decode each packed value once, and never build string keys. Packed strings use 1 byte per byte, against 16 bytes per array value and about 40 per hash entry, so tables are only worth it for small or query-scoped data.
+
+### Fewer C Calls and Decodes on the Hot Path (2026-12-12)
+
+Runtime-only changes, with byte-identical routes on both benchmark routes and 61 more random Azeroth queries (28 routes and 33 `NO_PATH`):
+
+- Integer division and floors on the hot path use `%` arithmetic instead of `floor`, and `min`/`max`/`abs` in the segment walk became comparisons. Presence bits are tested with `%` against two small tables instead of `floor` and `2 ^ n`.
+- The segment walk looks tiles up by integer index instead of building `"tileY_tileX"` strings, decodes each leaf's level once per leaf step instead of up to three times per triangle, reads the presence bit and the query's leaf cache inline, and no longer allocates a table per leaf step.
+- A merged leaf skips its height reads: the compiler merges only complete cells below the steep limit, so its gradient is never read. A scan of every merged triangle on all three maps (2,949,252) found none missing heights or steep at runtime.
+- Gradients decode their three heights inline, and the portal search relaxes neighbors inline instead of through a closure call.
+
+| Query (desktop) | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock | 140–154 ms | 125–135 ms |
+| stratholme-thandol | 274–278 ms | 227–230 ms |
+| stormwind-blackrock, in game (sync), first query | 243 ms | 203 ms |
+| Same, in game, second query | about 229 ms | 190 ms |
+
+Fine-mesh validation still passes with no violations. In game, both the first and a repeated query are about 17% faster.
 
 ## Idea Backlog
 
