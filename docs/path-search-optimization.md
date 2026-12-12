@@ -345,7 +345,7 @@ The tile format was reworked so that the runtime reads what the search needs ins
 
 - Heights, the presence mask and the level map were replaced by a cell map of 2-byte entries per 2-by-2 cell group and 32-byte records of 2-byte triangle codes for fine groups only. A code marks a triangle absent, walkable or steep, and a steep code stores its uphill direction to within 0.004 degrees. The compiler classifies slopes with the runtime's former formula on the same quantized heights.
 - Cluster graph edges shrank from 4 to 3 bytes (9-bit target, 15-bit cost); the compiler stops with an error naming the tile and cluster if a cluster exceeds 512 entrances or an edge 4,095.875 yd.
-- Product and build moved to one `source.lua` per data version, and packed strings use short decimal escapes, so the files are plain ASCII.
+- Packed strings use short decimal escapes, so the files are plain ASCII. Every tile still names its schema version, product and build; a first version moved them into one `source.lua` per data version, but nothing then tied a tile to that registration, so tiles from two embedded data versions could mix.
 
 Every one of the 48.2 million Azeroth triangle slots decodes to the same class and direction code as the old data read by the old runtime. Of 63 Azeroth queries (the benchmark routes and 60 random ones), 51 return identical routes and every query keeps its result; the other 12 differ by at most 10.9 yd (0.2%). They come from the grid step alone: the old tiles stored 2.083333333333333 and the runtime now uses the exact constant, one ulp away, and the old runtime given that constant returns the new routes byte for byte.
 
@@ -355,6 +355,7 @@ Every one of the 48.2 million Azeroth triangle slots decodes to the same class a
 | stratholme-thandol | 227–230 ms | 192–202 ms |
 | stormwind-blackrock, in game (sync), first query | 203 ms | 194 ms |
 | Same, in game, repeated queries | about 190 ms | 178–202 ms |
+| stratholme-thandol, in game (sync) | not measured | 316–357 ms |
 | Azeroth memory | 73 MiB | 48.2 MiB |
 | Disk, all three maps | 715 MiB | 297 MiB |
 

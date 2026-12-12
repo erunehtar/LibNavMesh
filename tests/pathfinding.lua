@@ -161,12 +161,19 @@ local raggedRecords = makeTile(12, 0, allTriangles)
 raggedRecords.fineTriangles = raggedRecords.fineTriangles .. "\0"
 assert(not library.RegisterTile(raggedRecords))
 
--- The data source may be registered again with the same values only.
-assert(library.RegisterDataSource(support.DATA_SOURCE))
-local conflict, conflictCode = library.RegisterDataSource({ schemaVersion = 1, sourceProduct = "test", sourceBuild = "other" })
+-- Every tile must carry the current schema version and the source of the tiles already registered.
+local otherBuild = makeTile(13, 0, allTriangles)
+otherBuild.sourceBuild = "other"
+local conflict, conflictCode = library.RegisterTile(otherBuild)
 assert(conflict == nil and conflictCode == "DATA_SOURCE_CONFLICT")
-local oldSchema, oldSchemaCode, oldSchemaMessage = library.RegisterDataSource({ schemaVersion = 0, sourceProduct = "test", sourceBuild = "test" })
-assert(oldSchema == nil and oldSchemaCode == "INVALID_ARGUMENT" and oldSchemaMessage:find("schema version 0", 1, true))
+local oldSchema = makeTile(14, 0, allTriangles)
+oldSchema.schemaVersion = 0
+local oldSchemaResult, oldSchemaCode, oldSchemaMessage = library.RegisterTile(oldSchema)
+assert(oldSchemaResult == nil and oldSchemaCode == "INVALID_ARGUMENT" and oldSchemaMessage:find("schema version 0", 1, true))
+local unnamed = makeTile(15, 0, allTriangles)
+unnamed.sourceProduct = nil
+local unnamedResult, unnamedCode = library.RegisterTile(unnamed)
+assert(unnamedResult == nil and unnamedCode == "INVALID_ARGUMENT")
 
 local full = makeTile(9, 0, "all")
 assert(library.RegisterTile(full))

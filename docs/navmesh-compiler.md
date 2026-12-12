@@ -12,26 +12,24 @@ cmake -S .\tools\compiler -B $build -G "Visual Studio 17 2022" -A x64
 cmake --build $build --config Release
 ```
 
-In VS Code, run **Tasks: Run Task**, then **Compile all exported terrain tiles** to build the compiler and compile every `export/<product>/<version>/maps/<map>/adt_*.obj`. Enter the product and version to load when prompted; all discovered builds are compiled, but only the selected build is included by `data/tiles.xml` because overlapping tiles from different builds cannot be registered together. Each map is compiled in one compiler run (map mode) so its cluster graph can follow portals across tile seams. Output goes to `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`, preserving the source filename's coordinate order, with generated manifests at map and version level. The version manifest first loads `data/<product>/<version>/source.lua`, which registers the product, build and schema version once for all of that build's tiles. The root addon XML loads the selected manifest, including when the library is embedded. The task requires PowerShell 7 (`pwsh`), CMake, and Visual Studio 2022 C++ build tools; it shows the compiler's progress, with estimated time remaining for the long phases, as it runs.
+In VS Code, run **Tasks: Run Task**, then **Compile all exported terrain tiles** to build the compiler and compile every `export/<product>/<version>/maps/<map>/adt_*.obj`. Enter the product and version to load when prompted; all discovered builds are compiled, but only the selected build is included by `data/tiles.xml` because overlapping tiles from different builds cannot be registered together. Each map is compiled in one compiler run (map mode) so its cluster graph can follow portals across tile seams. Output goes to `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`, preserving the source filename's coordinate order, with generated manifests at map and version level. The root addon XML loads the selected manifest, including when the library is embedded. The task requires PowerShell 7 (`pwsh`), CMake, and Visual Studio 2022 C++ build tools; it shows the compiler's progress, with estimated time remaining for the long phases, as it runs.
 
 The task compiles every map directory under each exported version's `maps` folder. It uses map IDs 0 for the `azeroth` folder and 1 for `kalimdor`, and treats any folder named by a number (wow.export uses the map ID when the client gives a map no directory name) as that map ID. Any other folder name fails rather than guessing an ID; add its verified map ID to `$mapIDs` in `tools/compiler/compile_all_tiles.ps1`. Exports with neither vertices nor faces are reported and omitted; malformed or unsupported geometry stops the task. Existing Lua files not represented by the current exports are not deleted or included in the newly generated manifests.
 
-Compile a whole map, and write the data source registration of its build:
+Compile a whole map with its source product and build:
 
 ```powershell
 & "$build\Release\navmesh_compile.exe" `
   --map-input ".\export\wowf\1.60.1.71346\maps\azeroth" `
   --map-output ".\data\wowf\1.60.1.71346\azeroth" `
-  --map-id 0
-& "$build\Release\navmesh_compile.exe" `
-  --source-output ".\data\wowf\1.60.1.71346\source.lua" `
+  --map-id 0 `
   --source-product wowf `
   --source-build 1.60.1.71346
 ```
 
 Map mode compiles every `adt_<Y>_<X>.obj` in the input directory on all CPU cores, builds the map's cluster graph, and writes one Lua file per tile, printing an `Output:` line for each. Tiles without geometry are reported and skipped. Regenerating every map takes about 30 minutes on a 24-thread desktop and needs about 5 GB of memory for Kalimdor.
 
-A single tile can still be compiled with `--input <adt.obj> --output <tile.lua> --map-id <id>`. Such a tile has no cluster graph, and a map with any tile lacking one is searched without the hierarchy (see below).
+A single tile can still be compiled with `--input <adt.obj> --output <tile.lua>` and the same `--map-id`, `--source-product` and `--source-build` options. Such a tile has no cluster graph, and a map with any tile lacking one is searched without the hierarchy (see below).
 
 The tool writes one Lua file per tile. Keep compiled chunks under `data/<product>/<version>/<map>/` inside the LibNavMesh addon, using the source product, build, and map. The root XML loads the generated tile manifest after `LibNavMesh.lua`; separate load-on-demand data addons are deferred until load time is addressed. Generated data of another schema version is rejected and must be regenerated.
 
@@ -39,8 +37,9 @@ The tool writes one Lua file per tile. Keep compiled chunks under `data/<product
 
 The compiler accepts terrain tiles with a 533.333-yard horizontal extent, a 257-by-257 coordinate lattice at 533.333/256-yard spacing, the checked four-pattern triangle topology, and at most 65,536 canonical triangle slots. It validates grid alignment, triangle mapping, duplicate slots, edge manifoldness, and fixed neighbor relationships; unsupported geometry fails explicitly.
 
-The generated data has schema version 1. `source.lua` calls `LibNavMesh.RegisterDataSource` with `schemaVersion`, `sourceProduct` and `sourceBuild`; the runtime rejects another schema version, refuses tiles before a data source is registered, and refuses a second, different source. Each tile file then calls `LibNavMesh.RegisterTile` with:
+The generated data has schema version 1. Each tile file calls `LibNavMesh.RegisterTile` with:
 
+- `schemaVersion`, `sourceProduct` and `sourceBuild`: the data format and the client product and build the tile was compiled from. The runtime rejects another schema version, and the first registered tile sets the data source: a tile from another product or build is refused with `DATA_SOURCE_CONFLICT`, so embedded copies of different data versions cannot mix. Carrying them in every tile costs about 85 bytes of disk per tile and three table fields in memory; Lua stores each distinct string once.
 - `mapID`, `tileY` and `tileX`: the exported map ID and tile `Y_X` identity.
 - `originX` and `originZ`: the exported `X,Z` grid origin. WoW planar `worldX` maps to exported `Z`; `worldY` maps to exported `X`. The grid spacing is the constant 533⅓/256 yd.
 - `cellMap`: 4,096 little-endian uint16 values, one per aligned 2-by-2 group of cells in row-major order (`groupZ * 64 + groupX`). A value of 1 to 7 is the level of the merged leaf covering the group, an aligned square of 2 to 128 cells per side. 0 marks a fine group whose sixteen triangles are all absent. A value of 8 or more is 8 plus the index of the group's record in `fineTriangles`. The remaining values are reserved, for example for terrain classes of merged leaves.

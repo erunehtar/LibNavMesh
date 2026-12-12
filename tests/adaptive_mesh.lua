@@ -110,9 +110,13 @@ assert(getSearchLeaf(newContext(), tileBase + 128) == false)
 assert(getSearchLeaf(newContext(), tileBase + 0))
 assert(getSearchLeaf(newContext(), tileBase + 2) == false)
 
--- Tiles need a registered data source.
-local bare = support.loadLibrary({ noDataSource = true })
-local unsourced, unsourcedCode = bare.RegisterTile(support.flatTile())
-assert(unsourced == nil and unsourcedCode == "NO_DATA_SOURCE")
+-- The first valid tile sets the data source; tiles from another build are then refused, and a rejected tile sets nothing.
+local fresh = support.loadLibrary()
+local invalid = support.flatTile({ sourceBuild = "first" })
+invalid.cellMap = "\0"
+assert(not fresh.RegisterTile(invalid))
+assert(fresh.RegisterTile(support.flatTile({ tileX = 10, sourceBuild = "second" })))
+local mixed, mixedCode = fresh.RegisterTile(support.flatTile({ tileX = 11 }))
+assert(mixed == nil and mixedCode == "DATA_SOURCE_CONFLICT")
 
 print("adaptive mesh tests passed")

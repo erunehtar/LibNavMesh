@@ -119,6 +119,7 @@ local TRIANGLE_WALKABLE = 1 -- Fine triangle code: present and not steep. Codes 
 local TRIANGLE_STEEP_BASE = 64 -- Fine triangle codes from this up are steep; the rest is the uphill direction.
 local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square.
 local STEEP_DIRECTION_SIDE = STEEP_DIRECTION_HALF_SIDE * 2 -- Steep direction steps per side of the unit square.
+
 -- Uphill direction on each side of the unit square, by side + 1: x = base + scale * u and z = base + scale * u for u in [-1, 1).
 local STEEP_DIRECTION_X_BASE = { 1, 0, -1, 0 }
 local STEEP_DIRECTION_X_SCALE = { 0, -1, 0, 1 }
@@ -149,9 +150,11 @@ local FIND_PATH_PATTERNS = {
     { { 0, 0 }, { 0, 2 }, { 1, 1 } },
     { { 0, 0 }, { 1, 1 }, { 2, 0 } },
 }
+
 -- Sum of each triangle type's vertex coordinates in units of half its leaf side; a third of it is the centroid.
 local FIND_PATH_CENTROID_X_SUM = { 5, 3, 1, 3 }
 local FIND_PATH_CENTROID_Z_SUM = { 3, 5, 3, 1 }
+
 -- Neighbor type, cell X/Z offset, and twice the shared-edge midpoint in cell coordinates.
 local FIND_PATH_NEIGHBORS = {
     { { 1, 0, 0, 3, 3 }, { 3, 0, 0, 3, 1 }, { 2, 1, 0, 4, 2 } },
@@ -159,6 +162,7 @@ local FIND_PATH_NEIGHBORS = {
     { { 0, -1, 0, 0, 2 }, { 1, 0, 0, 1, 3 }, { 3, 0, 0, 1, 1 } },
     { { 1, 0, -1, 2, 0 }, { 0, 0, 0, 3, 1 }, { 2, 0, 0, 1, 1 } },
 }
+
 -- Side (1 to 3) of each triangle type that crosses its cell edge, and the side facing each other type in the same cell.
 local FIND_PATH_EXTERNAL_SIDE, FIND_PATH_FACING_SIDE = {}, {}
 for triangleType = 1, 4 do
@@ -210,6 +214,7 @@ local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png" -- Texture of a route lin
 local PATH_WIDTH = 3 -- Route line width in screen units.
 local PATH_QUAD_SCALE = 16 / 12 -- Line texture quad width per unit of visible line width, including the antialiasing fringe.
 local PATH_MIN_SEGMENT_LENGTH = 4 -- Yards below which a displayed route vertex is merged into a longer segment.
+
 -- Route overlay drawing settings.
 local PATH_OVERLAY = {
     COLOR = { 1, 0.2, 0.1, 1 }, -- Route line color as red, green, blue, alpha.
@@ -239,14 +244,16 @@ LibNavMesh.PathCost = {
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
 LibNavMesh.DEBUG = false
 
---- Product, build and schema of the generated tile data, registered once before any tile.
+--- Product and build the registered tiles were compiled from; every tile must share them.
 --- @class LibNavMesh.DataSource
---- @field schemaVersion integer Generated data schema version.
 --- @field sourceProduct string Source client product.
 --- @field sourceBuild string Source client build.
 
 --- Compiled terrain tile emitted by navmesh_compile; see docs/navmesh-compiler.md for the byte layouts.
 --- @class LibNavMesh.CompiledTile
+--- @field schemaVersion integer Generated data schema version.
+--- @field sourceProduct string Source client product.
+--- @field sourceBuild string Source client build.
 --- @field mapID integer Exported map coordinate-space ID.
 --- @field tileY integer Export filename's first tile coordinate.
 --- @field tileX integer Export filename's second tile coordinate.
@@ -260,10 +267,9 @@ LibNavMesh.DEBUG = false
 --- @alias LibNavMesh.RegisterTileErrorCode
 ---| "INVALID_ARGUMENT"
 ---| "DUPLICATE_TILE"
----| "NO_DATA_SOURCE"
 ---| "DATA_SOURCE_CONFLICT"
 
-local dataSource --- @type LibNavMesh.DataSource? Registered data source.
+local dataSource --- @type LibNavMesh.DataSource? Source of the first registered tile.
 --- Registered tiles indexed by map ID, then tile key.
 --- @type table<integer, table<string, LibNavMesh.CompiledTile>>
 local compiledTiles = {}
@@ -369,41 +375,22 @@ local function GetTriangleWeights(x, z, a, b, c)
     return weightA, weightB, weightC
 end
 
---- Register the product, build and schema of the generated data, accepting identical repeated registrations.
---- The generated manifest loads this before any tile; every embedded copy of the data must come from the same source.
---- @param source LibNavMesh.DataSource Data source emitted by navmesh_compile.
---- @return boolean? success True on success; nil when validation fails.
---- @return LibNavMesh.RegisterTileErrorCode? errorCode Stable failure code, or nil on success.
---- @return string? message Diagnostic for a failure, or nil on success.
-function LibNavMesh.RegisterDataSource(source)
-    if type(source) ~= "table" or type(source.sourceProduct) ~= "string" or type(source.sourceBuild) ~= "string" then
-        return nil, "INVALID_ARGUMENT", "data source must name its source product and build"
-    end
-    if source.schemaVersion ~= TILE_SCHEMA_VERSION then
-        return nil, "INVALID_ARGUMENT", "generated data has schema version " .. tostring(source.schemaVersion)
-            .. "; this library reads version " .. TILE_SCHEMA_VERSION
-    end
-    if dataSource then
-        if dataSource.sourceProduct == source.sourceProduct and dataSource.sourceBuild == source.sourceBuild then
-            return true
-        end
-        return nil, "DATA_SOURCE_CONFLICT", "data from " .. dataSource.sourceProduct .. " " .. dataSource.sourceBuild .. " is already registered"
-    end
-    dataSource = { schemaVersion = source.schemaVersion, sourceProduct = source.sourceProduct, sourceBuild = source.sourceBuild }
-    return true
-end
-
 --- Register one generated terrain tile, accepting identical repeated registrations.
+--- Every tile must come from the same source product and build as the first one registered, so embedded copies of
+--- different data versions cannot mix.
 --- @param tile LibNavMesh.CompiledTile Tile data emitted by navmesh_compile.
 --- @return boolean? success True on success; nil when validation fails.
 --- @return LibNavMesh.RegisterTileErrorCode? errorCode Stable failure code, or nil on success.
 --- @return string? message Diagnostic for a failure, or nil on success.
 function LibNavMesh.RegisterTile(tile)
-    if not dataSource then
-        return nil, "NO_DATA_SOURCE", "register the data source before its tiles"
+    if type(tile) == "table" and tile.schemaVersion ~= TILE_SCHEMA_VERSION then
+        return nil, "INVALID_ARGUMENT", "generated data has schema version " .. tostring(tile.schemaVersion)
+            .. "; this library reads version " .. TILE_SCHEMA_VERSION
     end
     -- Packed contents are trusted like the rest of the generated data; only their shapes are checked.
     local invalidTile = type(tile) ~= "table"
+        or type(tile.sourceProduct) ~= "string"
+        or type(tile.sourceBuild) ~= "string"
         or not IsFiniteNumber(tile.mapID)
         or tile.mapID < 0
         or tile.mapID ~= floor(tile.mapID)
@@ -424,6 +411,10 @@ function LibNavMesh.RegisterTile(tile)
         or (tile.clusterGraph ~= nil and (type(tile.clusterGraph) ~= "string" or #tile.clusterGraph < CLUSTER_GRAPH_HEADER_BYTES))
     if invalidTile then
         return nil, "INVALID_ARGUMENT", "tile metadata or packed data does not match schema version " .. TILE_SCHEMA_VERSION
+    end
+    if dataSource and (tile.sourceProduct ~= dataSource.sourceProduct or tile.sourceBuild ~= dataSource.sourceBuild) then
+        return nil, "DATA_SOURCE_CONFLICT", "tile from " .. tile.sourceProduct .. " " .. tile.sourceBuild .. " conflicts with registered data from "
+            .. dataSource.sourceProduct .. " " .. dataSource.sourceBuild
     end
 
     local mapTiles = compiledTiles[tile.mapID]
@@ -446,6 +437,9 @@ function LibNavMesh.RegisterTile(tile)
         return nil, "DUPLICATE_TILE", "tile is already registered for this map ID"
     end
 
+    if not dataSource then
+        dataSource = { sourceProduct = tile.sourceProduct, sourceBuild = tile.sourceBuild }
+    end
     mapTiles[tileKey] = tile
     local tilesByIndex = compiledTilesByIndex[tile.mapID]
     if not tilesByIndex then

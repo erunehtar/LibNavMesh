@@ -41,7 +41,7 @@ local FINE_VALIDATION_STEP = 0.25
 local SEAM_NUDGES = { { 0.005, 0.005 }, { 0.005, -0.005 }, { -0.005, 0.005 }, { -0.005, -0.005 } } -- Diagonal offsets that clear any seam gap or corner on every side.
 
 local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
-local library = support.loadLibrary({ noDataSource = true })
+local library = support.loadLibrary()
 local upvalue = support.upvalue
 
 local core = upvalue(library.FindPath, "FindPathCore")

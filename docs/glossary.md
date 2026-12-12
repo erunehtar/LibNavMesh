@@ -57,6 +57,6 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 ## Generated Data
 
-- **Data source**: the product and build the data was compiled from, registered once per data version by `source.lua` together with the schema version.
+- **Data source**: the client product and build the data was compiled from. Every tile names it, and the first tile registered fixes it for the session, so tiles from another build are refused.
 - **Schema version**: the version of the generated data format. The runtime rejects data of another version.
 - **Tile mode** and **map mode**: the compiler compiles either one tile, without a cluster graph, or a whole map at once, which is needed to build the cluster graph across seams.

@@ -9,7 +9,10 @@ LibStub = function()
     }
 end
 assert(loadfile(assert(arg[1], "expected generated tile path")))()
-for _, removed in ipairs({ "schemaVersion", "heightSamples", "trianglePresenceMask", "adaptiveLevelMap", "gridStep", "triangleCount" }) do
+assert(tile.schemaVersion == 1, "tile has schema version " .. tostring(tile.schemaVersion))
+assert(type(tile.sourceProduct) == "string" and tile.sourceProduct ~= "" and type(tile.sourceBuild) == "string" and tile.sourceBuild ~= "",
+    "tile does not name its source product and build")
+for _, removed in ipairs({ "heightSamples", "trianglePresenceMask", "adaptiveLevelMap", "gridStep", "triangleCount" }) do
     assert(tile[removed] == nil, "tile carries the removed field " .. removed)
 end
 assert(type(tile.cellMap) == "string" and #tile.cellMap == 8192)

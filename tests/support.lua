@@ -10,7 +10,9 @@ support.ROOT = (root == nil or root == "") and "." or root
 
 support.TILE_SIZE = 533 + 1 / 3 -- Yards per side of a map tile.
 support.GRID_STEP = support.TILE_SIZE / 256 -- Yards between neighboring grid samples.
-support.DATA_SOURCE = { schemaVersion = 1, sourceProduct = "test", sourceBuild = "test" } -- Data source of test tiles.
+support.SCHEMA_VERSION = 1 -- Generated data schema of test tiles.
+support.SOURCE_PRODUCT = "test" -- Source product of test tiles.
+support.SOURCE_BUILD = "test" -- Source build of test tiles.
 
 local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square, as in navmesh_compile.
 local MAX_GRADIENT_SQUARED = math.tan(math.rad(50)) ^ 2 -- Squared gradient above which a triangle is steep.
@@ -41,8 +43,8 @@ function support.upvalue(fn, wanted)
 end
 
 --- Load LibNavMesh with stubbed LibStub, C_Map and SlashCmdList; define any other WoW API stubs before calling this.
---- @param options { path: string?, debug: boolean?, noDataSource: boolean? }? Library source path (default: the repository's
---- LibNavMesh.lua), whether to force LibNavMesh.DEBUG on, and whether to skip registering the test data source.
+--- @param options { path: string?, debug: boolean? }? Library source path (default: the repository's LibNavMesh.lua) and
+--- whether to force LibNavMesh.DEBUG on.
 --- @return table library The loaded library table.
 function support.loadLibrary(options)
     options = options or {}
@@ -62,18 +64,13 @@ function support.loadLibrary(options)
         assert(replacements == 1, "LibNavMesh.DEBUG assignment not found")
     end
     assert(loadstring(text, "@" .. path))("LibNavMesh")
-    if not options.noDataSource and library.RegisterDataSource then
-        assert(library.RegisterDataSource(support.DATA_SOURCE))
-    end
     return library
 end
 
---- Load one map's generated tiles, after the data source of its product and build (the map directory's parent).
+--- Load one map's generated tiles, in the order of its tiles.xml.
 --- @param mapDirectory string Generated map directory holding tiles.xml.
 --- @return integer count Tiles loaded.
 function support.loadMapData(mapDirectory)
-    local sourcePath = mapDirectory:gsub("[/\\]+$", "") .. "\\..\\source.lua"
-    assert(loadfile(sourcePath), "missing data source next to the map: " .. sourcePath)()
     local count = 0
     for line in io.lines(mapDirectory .. "\\tiles.xml") do
         local filename = line:match('file="(tile_%d+_%d+%.lua)"')
@@ -192,6 +189,9 @@ function support.buildTile(options)
         end
     end
     return {
+        schemaVersion = options.schemaVersion or support.SCHEMA_VERSION,
+        sourceProduct = options.sourceProduct or support.SOURCE_PRODUCT,
+        sourceBuild = options.sourceBuild or support.SOURCE_BUILD,
         mapID = options.mapID or 0,
         tileY = options.tileY or 31,
         tileX = options.tileX or 31,
