@@ -29,6 +29,20 @@ In game, the reference measurement is this macro, with debugging enabled locally
 /libnavmesh path close 1
 ```
 
+The path mode applies to the next routing: `async` (the default) spreads the search across frames, `sync` runs it unsliced in one frame, and `sliced` resumes the coroutine immediately after each yield without frame delays. `sync` and `sliced` report search-only elapsed time and the yield count, and can freeze the client or hit its script time limit. Reload before each comparison so no warm caches carry over. `/libnavmesh path dump [id]` prints the input waypoints and route points with full-precision world coordinates; enable `/chatlog` first to save them to the client's chat log. Compare dumped waypoints as well as timings, since equal route lengths do not prove equal routes.
+
+### Differential Checks
+
+`tools\benchmarks\compare_libraries.lua` checks that a change leaves routes unchanged. It loads the tiles, runs a library file's pathfinder without frame scheduling, prints timing and memory to stderr and every waypoint with 17 significant digits to stdout. Run it on the baseline and modified library with the same runtime, data and endpoints, then compare the outputs:
+
+```powershell
+tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync none > before.txt
+tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync none > after.txt
+Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
+```
+
+Optional `originX originY goalX goalY` arguments follow the profiling argument. `sliced` instead of `sync` resumes after each yield. `sample` instead of `none` samples Lua instructions per function; it adds overhead and does not count time inside native calls. For a stronger check, `trace <file>` records every heap insertion and removal with its node ID and full-precision score; compare the trace files' hashes as well as stdout, and ignore the timings of traced runs.
+
 ### Benchmark Routes
 
 | Name | Origin (worldX, worldY) | Destination (worldX, worldY) | Class | Notes |

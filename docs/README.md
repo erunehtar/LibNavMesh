@@ -207,6 +207,10 @@ How `FindPath` searches the compiled data at runtime, from the portal graph and 
 
 The running log of path-search performance work, with the benchmark routes, the baseline, and every experiment tried, is in [path-search-optimization.md](./path-search-optimization.md).
 
+## Coordinates and Map IDs
+
+The endpoint shape, the `mapID` and world-axis conventions, how to get the player's position in game, and how world coordinates map to exported tile files are documented in [coordinates.md](./coordinates.md).
+
 ## Navigation Glossary
 
 The terms used by the compiler, the generated data and the path search, such as leaf, cell map, portal, cluster, entrance, edge and hub, are defined in [glossary.md](./glossary.md).
