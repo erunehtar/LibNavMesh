@@ -101,7 +101,7 @@ local tilesByIndex = upvalue(library.RegisterTile, "compiledTilesByIndex")[60]
 local function newContext()
     return {
         tiles = tilesByIndex, leaves = {}, portalX = {}, portalY = {},
-        portalLeafA = {}, portalSideA = {}, portalLeafB = {}, portalSideB = {},
+        portalB = {}, portalList = {}, portalListSide = {}, portalListCount = 0, entranceClusterA = {}, entranceClusterB = {},
     }
 end
 local tileBase = (31 * 64 + 31) * 65536

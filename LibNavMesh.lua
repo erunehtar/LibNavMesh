@@ -1353,28 +1353,27 @@ end
 --- @field leafKey integer Leaf containing the endpoint.
 
 --- A leaf triangle as seen by one query, with its portals once they are enumerated.
+--- An array rather than named fields: thousands are created per query, and an array part is smaller and faster to read than a hash part.
 --- @class LibNavMesh.SearchLeaf
---- @field cluster integer Global cluster index of the leaf.
---- @field steep boolean Whether uphill movement across the leaf is blocked.
---- @field gradientX number Uphill direction along exported X, of no meaningful length; zero unless steep, the only case it is read.
---- @field gradientZ number Uphill direction along exported Z; zero unless steep.
---- @field portalKeys integer[]? Portals on the leaf's sides.
---- @field portalSides integer[]? Leaf side (1 to 3) holding each portal.
+--- @field [1] integer Global cluster index of the leaf.
+--- @field [2] boolean Whether uphill movement across the leaf is blocked.
+--- @field [3] number Uphill direction along exported X, of no meaningful length; zero unless steep, the only case it is read.
+--- @field [4] number Uphill direction along exported Z; zero unless steep.
+--- @field [5] integer|false Index of the leaf's first portal in the query's portal list, or false until its portals are enumerated.
+--- @field [6] integer Number of portals on the leaf's sides.
 
 --- Per-query state shared by the portal searches of one route.
 --- @class LibNavMesh.SearchContext
 --- @field mapTiles table<string, LibNavMesh.CompiledTile> Map tiles by tile key ("tileY_tileX").
 --- @field tiles table<integer, LibNavMesh.CompiledTile> Map tiles by tile index (tileY * 64 + tileX).
 --- @field leaves table<integer, LibNavMesh.SearchLeaf|false> Leaves by leaf key, or false for an absent triangle or a key that names no leaf.
---- @field portalX table<integer, number> Portal midpoint on the vertical-on-map axis.
+--- @field portalX table<integer, number> Portal midpoint on the vertical-on-map axis, set when a portal or entrance is first seen; not proof of registration.
 --- @field portalY table<integer, number> Portal midpoint on the horizontal-on-map axis.
---- @field portalLeafA table<integer, integer> Leaf key of the portal's owner, whose whole side is the shared edge.
---- @field portalSideA table<integer, integer> Owner side holding the portal.
---- @field portalLeafB table<integer, integer> Leaf key of the other leaf.
---- @field portalSideB table<integer, integer> Side of the other leaf holding the portal.
---- @field entranceX table<integer, number> Cluster entrance midpoint on the vertical-on-map axis, by portal key; derived from the key alone.
---- @field entranceY table<integer, number> Cluster entrance midpoint on the horizontal-on-map axis, by portal key.
---- @field entranceClusterA table<integer, integer> Cluster of the entrance portal's owner leaf, by portal key.
+--- @field portalB table<integer, integer> Other leaf key * PORTAL_SIDE_SLOTS + its side, set only for registered portals, so test this, not portalX, for registration; the owner and its side are the portal key.
+--- @field portalList integer[] Portal keys of every enumerated leaf, each leaf's portals contiguous.
+--- @field portalListSide integer[] Leaf side (1 to 3) holding each portal of portalList.
+--- @field portalListCount integer Number of entries in portalList.
+--- @field entranceClusterA table<integer, integer> Cluster of the entrance portal's owner leaf, by portal key; set with the midpoint.
 --- @field entranceClusterB table<integer, integer|false> Cluster of the leaf across the entrance portal, or false off the map, by portal key.
 --- @field endpoints table<integer, LibNavMesh.SearchEndpoint> Route origin and destination by pseudo-node key.
 --- @field destination LibNavMesh.WorldPosition Route destination, for progress reports.
@@ -1412,10 +1411,12 @@ local function GetSearchLeaf(context, leafKey)
     local leafZ = (localTriangleID - leafX) / TILE_CELLS_PER_AXIS
     local clusterX, clusterZ = leafX % CLUSTER_CELLS, leafZ % CLUSTER_CELLS
     leaf = {
-        cluster = tileIndex * CLUSTERS_PER_TILE + (leafZ - clusterZ) / CLUSTER_CELLS * CLUSTERS_PER_AXIS + (leafX - clusterX) / CLUSTER_CELLS,
-        steep = steep,
-        gradientX = gradientX,
-        gradientZ = gradientZ,
+        tileIndex * CLUSTERS_PER_TILE + (leafZ - clusterZ) / CLUSTER_CELLS * CLUSTERS_PER_AXIS + (leafX - clusterX) / CLUSTER_CELLS,
+        steep,
+        gradientX,
+        gradientZ,
+        false,
+        0,
     }
     context.leaves[leafKey] = leaf
     return leaf
@@ -1424,8 +1425,8 @@ end
 --- Record one portal of a leaf, registering the portal with the query on first sight.
 --- The owner is the smaller leaf, or the one with the lower key when sizes match; the portal is the owner's whole side.
 --- @param context LibNavMesh.SearchContext Query state.
---- @param leaf LibNavMesh.SearchLeaf Leaf whose portal list is being built.
---- @param leafKey integer Key of that leaf.
+--- @param index integer Position of the portal in the query's portal list.
+--- @param leafKey integer Key of the leaf whose portals are being enumerated.
 --- @param side integer Side of that leaf holding the portal.
 --- @param size integer Leaf size in fine cells.
 --- @param neighborKey integer Key of the leaf across the side.
@@ -1439,34 +1440,34 @@ end
 --- @param neighborZ integer Neighbor origin cell Z.
 --- @param entry integer[] Neighbor table entry of the leaf's side.
 --- @param neighborEntry integer[] Neighbor table entry of the neighbor's side.
-local function AddSearchPortal(context, leaf, leafKey, side, size, neighborKey, neighborSide, neighborSize,
+local function AddSearchPortal(context, index, leafKey, side, size, neighborKey, neighborSide, neighborSize,
                                tile, leafX, leafZ, neighborTile, neighborX, neighborZ, entry, neighborEntry)
     local ownerIsLeaf = size < neighborSize or (size == neighborSize and leafKey < neighborKey)
     local portalKey = ownerIsLeaf and leafKey * PORTAL_SIDE_SLOTS + side or neighborKey * PORTAL_SIDE_SLOTS + neighborSide
-    if not context.portalX[portalKey] then
+    if not context.portalB[portalKey] then
+        -- An entrance seen first by the cluster search already has the same midpoint.
         if ownerIsLeaf then
             context.portalX[portalKey] = tile.originZ + (leafZ * 4 + entry[5] * size) * TILE_GRID_STEP / 2
             context.portalY[portalKey] = tile.originX + (leafX * 4 + entry[4] * size) * TILE_GRID_STEP / 2
-            context.portalLeafA[portalKey], context.portalSideA[portalKey] = leafKey, side
-            context.portalLeafB[portalKey], context.portalSideB[portalKey] = neighborKey, neighborSide
+            context.portalB[portalKey] = neighborKey * PORTAL_SIDE_SLOTS + neighborSide
         else
             context.portalX[portalKey] = neighborTile.originZ + (neighborZ * 4 + neighborEntry[5] * neighborSize) * TILE_GRID_STEP / 2
             context.portalY[portalKey] = neighborTile.originX + (neighborX * 4 + neighborEntry[4] * neighborSize) * TILE_GRID_STEP / 2
-            context.portalLeafA[portalKey], context.portalSideA[portalKey] = neighborKey, neighborSide
-            context.portalLeafB[portalKey], context.portalSideB[portalKey] = leafKey, side
+            context.portalB[portalKey] = leafKey * PORTAL_SIDE_SLOTS + side
         end
     end
-    local count = #leaf.portalKeys + 1
-    leaf.portalKeys[count] = portalKey
-    leaf.portalSides[count] = side
+    context.portalList[index] = portalKey
+    context.portalListSide[index] = side
 end
 
 --- Enumerate the portals on every side of a leaf, across tile seams and resolution changes.
+--- Call at most once per leaf and query, when leaf[5] is false: a second call would append duplicates to the shared portal list.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param leafKey integer Leaf to enumerate.
---- @param leaf LibNavMesh.SearchLeaf Its leaf data; receives portalKeys and portalSides.
+--- @param leaf LibNavMesh.SearchLeaf Its leaf data; receives the position and number of its portals in the query's portal list.
 local function CollectSearchPortals(context, leafKey, leaf)
-    leaf.portalKeys, leaf.portalSides = {}, {}
+    local firstIndex = context.portalListCount + 1
+    local index = firstIndex - 1
     local tiles = context.tiles
     local triangleID = leafKey % TILE_TRIANGLE_SLOTS
     local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
@@ -1487,7 +1488,8 @@ local function CollectSearchPortals(context, leafKey, leaf)
             local neighborID = neighborType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
             if GetSearchLeaf(context, tileBase + neighborID) then
                 local neighborSide = FIND_PATH_FACING_SIDE[neighborType + 1][triangleType + 1]
-                AddSearchPortal(context, leaf, leafKey, side, size, tileBase + neighborID, neighborSide, size,
+                index = index + 1
+                AddSearchPortal(context, index, leafKey, side, size, tileBase + neighborID, neighborSide, size,
                     tile, leafX, leafZ, tile, leafX, leafZ, entry, FIND_PATH_NEIGHBORS[neighborType + 1][neighborSide])
             end
         else
@@ -1529,7 +1531,8 @@ local function CollectSearchPortals(context, leafKey, leaf)
                         nextSegment = last
                     end
                     if neighborID ~= previousNeighborID and GetSearchLeaf(context, neighborKey) then
-                        AddSearchPortal(context, leaf, leafKey, side, size, neighborKey, neighborSide, neighborSize,
+                        index = index + 1
+                        AddSearchPortal(context, index, leafKey, side, size, neighborKey, neighborSide, neighborSize,
                             tile, leafX, leafZ, neighborTile, neighborX, neighborZ, entry, neighborEntry)
                     end
                     previousNeighborID = neighborID
@@ -1538,6 +1541,8 @@ local function CollectSearchPortals(context, leafKey, leaf)
             end
         end
     end
+    context.portalListCount = index
+    leaf[5], leaf[6] = firstIndex, index - firstIndex + 1
 end
 
 --- Make sure a portal known only by its key is registered with the query.
@@ -1545,7 +1550,7 @@ end
 --- @param portalKey integer Portal key: owner leaf key * 4 + owner side.
 --- @return boolean known Whether the portal exists in the loaded terrain.
 local function EnsureSearchPortal(context, portalKey)
-    if context.portalX[portalKey] then
+    if context.portalB[portalKey] then
         return true
     end
     local side = portalKey % PORTAL_SIDE_SLOTS
@@ -1555,10 +1560,10 @@ local function EnsureSearchPortal(context, portalKey)
         return false
     end
     local owner = GetSearchLeaf(context, ownerKey)
-    if owner and not owner.portalKeys then
+    if owner and not owner[5] then
         CollectSearchPortals(context, ownerKey, owner)
     end
-    return context.portalX[portalKey] ~= nil
+    return context.portalB[portalKey] ~= nil
 end
 
 --- Return the midpoint and both clusters of a portal from its key alone, without enumerating leaves.
@@ -1569,9 +1574,9 @@ end
 --- @return integer? clusterA Cluster of the owner leaf.
 --- @return integer? clusterB Cluster of the leaf across the owner's side, or nil if its tile is not loaded.
 local function GetEntranceInfo(context, portalKey)
-    local cachedX = context.entranceX[portalKey]
-    if cachedX then
-        return cachedX, context.entranceY[portalKey], context.entranceClusterA[portalKey], context.entranceClusterB[portalKey] or nil
+    local cachedClusterA = context.entranceClusterA[portalKey]
+    if cachedClusterA then
+        return context.portalX[portalKey], context.portalY[portalKey], cachedClusterA, context.entranceClusterB[portalKey] or nil
     end
 
     local tiles = context.tiles
@@ -1626,7 +1631,8 @@ local function GetEntranceInfo(context, portalKey)
             clusterB = nil
         end
     end
-    context.entranceX[portalKey], context.entranceY[portalKey] = worldX, worldY
+    -- The same expression as the portal search's, so a portal registered either way has one midpoint.
+    context.portalX[portalKey], context.portalY[portalKey] = worldX, worldY
     context.entranceClusterA[portalKey], context.entranceClusterB[portalKey] = clusterA, clusterB or false
     return worldX, worldY, clusterA, clusterB
 end
@@ -1640,12 +1646,11 @@ end
 --- @param reverse boolean Whether to search incoming moves.
 --- @param source integer Source node: a portal key or an endpoint pseudo-node key.
 --- @param target integer? Node at which to stop, or nil to search the whole cluster.
---- @return table<integer, number> distance Cost of every reached node.
+--- @return table<integer, number> distance Cost of every reached node, negated once the node is expanded; a search without a target expands every node it reaches.
 --- @return table<integer, integer> parent Previous node of every reached node.
 local function SearchPortalGraph(context, cluster, reverse, source, target)
     local portalX, portalY = context.portalX, context.portalY
-    local portalLeafA, portalSideA = context.portalLeafA, context.portalSideA
-    local portalLeafB, portalSideB = context.portalLeafB, context.portalSideB
+    local portalB, portalList, portalListSide = context.portalB, context.portalList, context.portalListSide
     local endpoints = context.endpoints
     local targetEndpoint = target and endpoints[target]
     local targetX, targetY
@@ -1654,7 +1659,9 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
         targetY = targetEndpoint and targetEndpoint.worldY or portalY[target]
     end
 
-    local distance, parent, closed = { [source] = 0 }, {}, {}
+    -- An expanded node's cost is stored negated, which marks it closed without a table of its own: costs are never negative,
+    -- so `cost < known` already rejects a closed node. A cost of zero closes to -0, which only the pop below tells apart.
+    local distance, parent = { [source] = 0 }, {}
     local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
     PushFindPathHeap(heap, source, 0)
 
@@ -1678,24 +1685,25 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
     -- Expand the node through one of its leaves; enteredSide is the leaf side holding the node, or 0 for an endpoint.
     local function ExpandThroughLeaf(leafKey, enteredSide)
         local leaf = GetSearchLeaf(context, leafKey)
-        if not leaf or (cluster and leaf.cluster ~= cluster) then
+        if not leaf or (cluster and leaf[1] ~= cluster) then
             return
         end
-        if not leaf.portalKeys then
+        local first = leaf[5]
+        if not first then
             CollectSearchPortals(context, leafKey, leaf)
+            first = leaf[5] --[[@as integer]]
         end
 
-        local steep, gradientX, gradientZ = leaf.steep, leaf.gradientX, leaf.gradientZ
-        local keys, sides = leaf.portalKeys --[[@as integer[] ]], leaf.portalSides --[[@as integer[] ]]
-        for index = 1, #keys do
-            local node = keys[index]
-            if sides[index] ~= enteredSide and not closed[node] then
+        local steep, gradientX, gradientZ = leaf[2], leaf[3], leaf[4]
+        for index = first, first + leaf[6] - 1 do
+            local node = portalList[index]
+            local known = distance[node]
+            if portalListSide[index] ~= enteredSide and not (known and known < 0) then
                 local nodeX, nodeY = portalX[node], portalY[node]
                 local deltaX, deltaY = nodeX - currentX, nodeY - currentY
                 local uphill = gradientX * deltaY + gradientZ * deltaX
                 if not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0) then
                     local cost = currentCost + sqrt(deltaX * deltaX + deltaY * deltaY)
-                    local known = distance[node]
                     if not known or cost < known then
                         distance[node], parent[node] = cost, current
                         local score = cost
@@ -1708,7 +1716,7 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
                 end
             end
         end
-        if targetEndpoint and targetEndpoint.leafKey == leafKey and not closed[target] then
+        if targetEndpoint and targetEndpoint.leafKey == leafKey then
             local deltaX, deltaY = targetX - currentX, targetY - currentY
             local uphill = gradientX * deltaY + gradientZ * deltaX
             if not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0) then
@@ -1722,9 +1730,11 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
         if current == nil or current == target then
             break
         end
-        if not closed[current] then
-            closed[current] = true
-            currentCost = distance[current]
+        -- A stale heap entry finds its node closed; 1 / -0 is negative.
+        local cost = distance[current]
+        if cost > 0 or (cost == 0 and 1 / cost > 0) then
+            distance[current] = -cost
+            currentCost = cost
             context.expanded = context.expanded + 1
             local endpoint = endpoints[current]
             if endpoint then
@@ -1746,8 +1756,12 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
             if endpoint then
                 ExpandThroughLeaf(endpoint.leafKey, 0)
             else
-                ExpandThroughLeaf(portalLeafA[current], portalSideA[current])
-                ExpandThroughLeaf(portalLeafB[current], portalSideB[current])
+                -- The portal key names the owner and its side; portalB names the other leaf and its side the same way.
+                local side = current % PORTAL_SIDE_SLOTS
+                ExpandThroughLeaf((current - side) / PORTAL_SIDE_SLOTS, side)
+                local other = portalB[current]
+                side = other % PORTAL_SIDE_SLOTS
+                ExpandThroughLeaf((other - side) / PORTAL_SIDE_SLOTS, side)
             end
         end
     end
@@ -1889,17 +1903,18 @@ end
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param originCluster integer Cluster containing the origin.
 --- @param destinationCluster integer Cluster containing the destination.
---- @param fromOrigin table<integer, number> Costs from the origin to nodes of its cluster.
---- @param toDestination table<integer, number> Costs from nodes of the destination's cluster to the destination.
+--- @param fromOrigin table<integer, number> Negated costs from the origin to nodes of its cluster, as SearchPortalGraph leaves them.
+--- @param toDestination table<integer, number> Negated costs from nodes of the destination's cluster to the destination.
 --- @param avoidHubs boolean Whether to skip hub entrances, which no route can use when no hub links the endpoints.
 --- @return integer[]? hops Nodes from the origin to the destination, or nil if the cluster graph has no route.
 --- @return integer[]? hopClusters Cluster in which each hop is walked, indexed by the hop's end.
 local function SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination, avoidHubs)
     local tiles, destination = context.tiles, context.destination
     local destinationX, destinationY = destination.worldX, destination.worldY
-    local entranceX, entranceY = context.entranceX, context.entranceY
+    local portalX, portalY = context.portalX, context.portalY
     local entranceClusterA, entranceClusterB = context.entranceClusterA, context.entranceClusterB
-    local distance, parent, parentCluster, closed = { [FIND_PATH_ORIGIN] = 0 }, {}, {}, {}
+    -- An expanded node's cost is stored negated, which marks it closed, as in SearchPortalGraph.
+    local distance, parent, parentCluster = { [FIND_PATH_ORIGIN] = 0 }, {}, {}
     local blocks = {} --- @type table<integer, LibNavMesh.ClusterBlock|false> Blocks by cluster, or false without a cluster graph.
     local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
     PushFindPathHeap(heap, FIND_PATH_ORIGIN, 0)
@@ -1908,7 +1923,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     -- Relax one node; the edge loop below inlines this for intra-cluster edges.
     local function Relax(node, cost, cluster)
         local known = distance[node]
-        if closed[node] or (known and cost >= known) then
+        if known and cost >= known then
             return
         end
         local nodeX, nodeY
@@ -1930,8 +1945,10 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
         if current == nil or current == FIND_PATH_DESTINATION then
             break
         end
-        if not closed[current] then
-            closed[current] = true
+        -- A stale heap entry finds its node closed; 1 / -0 is negative.
+        local currentCost = distance[current]
+        if currentCost > 0 or (currentCost == 0 and 1 / currentCost > 0) then
+            distance[current] = -currentCost
             context.expanded = context.expanded + 1
             if context.sliced and context.expanded % FIND_PATH_YIELD_INTERVAL == 0 then
                 if context.reportProgress then
@@ -1949,7 +1966,6 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                 end
             end
 
-            local currentCost = distance[current]
             if current == FIND_PATH_ORIGIN then
                 local block = GetClusterBlock(tiles, originCluster)
                 if block then
@@ -1957,7 +1973,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                     for index = 1, #block.keys do
                         local cost = fromOrigin[block.keys[index]]
                         if cost and not (inHub and inHub[index]) then
-                            Relax(block.keys[index], cost, originCluster)
+                            Relax(block.keys[index], -cost, originCluster)
                         end
                     end
                 end
@@ -1966,7 +1982,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                     for node, cost in pairs(fromOrigin) do
                         local remaining = toDestination[node]
                         if remaining then
-                            Relax(FIND_PATH_DESTINATION, cost + remaining, originCluster)
+                            Relax(FIND_PATH_DESTINATION, -cost - remaining, originCluster)
                         end
                     end
                 end
@@ -1995,14 +2011,14 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                             local middleBit = middle % 2
                             local target = low + middleBit * 256 + 1
                             local node = keys[target]
-                            if not closed[node] and not (inHub and inHub[target]) then
+                            local known = distance[node]
+                            if not (known and known < 0) and not (inHub and inHub[target]) then
                                 local cost = currentCost + ((middle - middleBit) / 2 + high * 128) * CLUSTER_COST_SCALE
-                                local known = distance[node]
                                 if not known or cost < known then
-                                    local nodeX = entranceX[node] --- @type number?
-                                    local nodeY --- @type number?
-                                    if nodeX then
-                                        nodeY = entranceY[node]
+                                    -- A portal search may have set the midpoint without the clusters, which the expansion needs.
+                                    local nodeX, nodeY --- @type number?, number?
+                                    if entranceClusterA[node] then
+                                        nodeX, nodeY = portalX[node], portalY[node]
                                     else
                                         nodeX, nodeY = GetEntranceInfo(context, node)
                                     end
@@ -2016,7 +2032,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                         end
                     end
                     if cluster == destinationCluster and toDestination[current] then
-                        Relax(FIND_PATH_DESTINATION, currentCost + toDestination[current], cluster)
+                        Relax(FIND_PATH_DESTINATION, currentCost - toDestination[current], cluster)
                     end
                 end
             end
@@ -2251,7 +2267,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                     if leaf == nil then
                         leaf = GetSearchLeaf(context, leafKey)
                     end
-                    if not leaf or (leaf.steep and leaf.gradientX * deltaY + leaf.gradientZ * deltaX > 0) then
+                    if not leaf or (leaf[2] and leaf[3] * deltaY + leaf[4] * deltaX > 0) then
                         return false
                     end
                 end
@@ -2422,12 +2438,10 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         leaves = {},
         portalX = {},
         portalY = {},
-        portalLeafA = {},
-        portalSideA = {},
-        portalLeafB = {},
-        portalSideB = {},
-        entranceX = {},
-        entranceY = {},
+        portalB = {},
+        portalList = {},
+        portalListSide = {},
+        portalListCount = 0,
         entranceClusterA = {},
         entranceClusterB = {},
         endpoints = {
@@ -2448,21 +2462,21 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     -- Inside one leaf, walk straight unless that climbs a steep triangle; a route may still leave the leaf and descend back into it.
     local direct = false
     if originLeafKey == destinationLeafKey then
-        local uphill = destinationLeaf.gradientX * (destination.worldY - origin.worldY) + destinationLeaf.gradientZ * (destination.worldX - origin.worldX)
-        direct = not destinationLeaf.steep or uphill <= 0
+        local uphill = destinationLeaf[3] * (destination.worldY - origin.worldY) + destinationLeaf[4] * (destination.worldX - origin.worldX)
+        direct = not destinationLeaf[2] or uphill <= 0
     end
 
     -- Cheaply reject a destination that no neighboring leaf may walk into, such as a steep peak.
     if not direct then
-        CollectSearchPortals(context, destinationLeafKey, destinationLeaf)
+        CollectSearchPortals(context, destinationLeafKey, destinationLeaf) -- The first enumeration of the query, so the leaf has none yet.
         local enterable = false
-        local keys = destinationLeaf.portalKeys --[[@as integer[] ]]
-        for index = 1, #keys do
-            local portalKey = keys[index]
+        local first = destinationLeaf[5] --[[@as integer]]
+        for index = first, first + destinationLeaf[6] - 1 do
+            local portalKey = context.portalList[index]
             local deltaX = destination.worldX - context.portalX[portalKey]
             local deltaY = destination.worldY - context.portalY[portalKey]
-            local uphill = destinationLeaf.gradientX * deltaY + destinationLeaf.gradientZ * deltaX
-            if not destinationLeaf.steep or uphill <= 0 then
+            local uphill = destinationLeaf[3] * deltaY + destinationLeaf[4] * deltaX
+            if not destinationLeaf[2] or uphill <= 0 then
                 enterable = true
                 break
             end
@@ -2476,7 +2490,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     if direct then
         nodes = { FIND_PATH_ORIGIN, FIND_PATH_DESTINATION }
     elseif hierarchicalMaps[origin.mapID] then
-        local originCluster, destinationCluster = originLeaf.cluster, destinationLeaf.cluster
+        local originCluster, destinationCluster = originLeaf[1], destinationLeaf[1]
         local fromOrigin = SearchPortalGraph(context, originCluster, false, FIND_PATH_ORIGIN)
         local toDestination = SearchPortalGraph(context, destinationCluster, true, FIND_PATH_DESTINATION)
 

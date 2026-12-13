@@ -375,15 +375,50 @@ Every one of the 48.2 million Azeroth triangle slots decodes to the same class a
 
 Fine-mesh validation passes with no violations or uncovered samples. In game the gain is smaller than on the desktop, about 4% on the first query; repeated queries ranged from 178 to 202 ms, as frame work and garbage collection steps vary between runs.
 
+### Fewer Per-Query Allocations (2026-12-13)
+
+Measuring allocation per phase with the collector stopped showed that per-leaf and per-portal records, not search scratch tables, made up about three quarters of a query's allocation. On stormwind-blackrock (warm block cache, 14.6 MiB): `AddSearchPortal` 4.4 MiB (six hash entries per portal), `GetEntranceInfo` 2.5 MiB (four per entrance), new leaf records 2.5 MiB, and per-leaf portal lists 1.4 MiB; each search's `distance`, `parent`, `closed` and heap tables made up most of the rest. A hash entry costs about 40 bytes, and doubling growth discards about as much again.
+
+Runtime-only changes:
+
+- A search leaf is a six-slot array instead of a table with named fields, and its portals sit in one shared list per query, addressed by the leaf's first index and count.
+- The portal owner and side are decoded from the portal key instead of stored; the other leaf and its side are packed into one number. Entrances share the portal midpoint tables, which use the same expression.
+- The portal and cluster searches mark an expanded node by negating its cost in `distance` instead of in a `closed` table; the endpoint floods return negated costs, which the cluster search negates back. A zero cost closes to -0, which the pop tells apart with `1 / cost`.
+
+Routes and full heap traces are byte-identical on both benchmark routes, and 120 random Azeroth queries (62 routes, 58 failures) give identical output.
+
+| Measure (desktop, warm median) | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock | 110 ms, 14.6 MiB allocated | 101 ms, 10.0 MiB |
+| stratholme-thandol | 197 ms, 25.8 MiB | 175 ms, 15.8 MiB |
+| plaguelands-stranglethorn (unreachable) | 30 ms, 5.3 MiB | 24 ms, 2.8 MiB |
+| 120 random Azeroth queries, total | 3,164 ms | 2,748 ms |
+| stormwind-blackrock, in game (sync) | 194 ms first query, 178–202 ms repeated | 150–175 ms, first and repeated queries alike |
+| stratholme-thandol, in game (sync) | 316–357 ms | 280–290 ms |
+
+In game, addon memory rose from 118 to 137 MB over the first query, which also decodes and keeps the cluster blocks it touches, and peaked at 164 MB over more than ten queries. The peak is set by when the collector runs, not by the allocation per query, so it stays near the earlier 160 MB; fewer allocations mean more queries between collections. In-game times vary between runs by as much as the gain, likely from incremental garbage collection steps and frame work, so compare ranges over several runs rather than single queries.
+
 ## Idea Backlog
 
-- Flatten per-tile caches (gradients, centroids, steepness) into flat arrays or precomputed compiler output.
-- Precompute leaf adjacency and portal geometry offline instead of walking leaf edges at query time.
-- Reduce the node count further, for example by merging more terrain into larger convex regions.
+### Search Performance
+
+Ideas are grouped by whether they can change the returned path.
+
+- Same paths; these change only how the search runs, not its result:
+  - Allocate less per query: after [Fewer Per-Query Allocations](#fewer-per-query-allocations-2026-12-13), a stormwind-blackrock query still creates about 10 MiB of temporary tables, mostly leaf arrays and the `portalX`, `portalY` and `portalB` entries; the search scratch tables are the rest.
+  - Micro-optimizations: track the heap size instead of using `#heap`, inline heap pushes in the cluster edge loop and the portal loop, and inline `GetAdaptiveCell`, `GetSearchLeaf` and `AddSearchPortal` in `CollectSearchPortals`.
+- Same quality if done carefully:
+  - Landmark (ALT) heuristic for the abstract search, now the largest phase: landmark distances are admissible lower bounds, so taking their `max` with the straight-line bound keeps the abstract search optimal with fewer expansions; only the choice among equal-cost paths may differ.
+  - Faster refinement: reuse the endpoint floods for the first and last hops (no quality change), and precompute intra-cluster routes offline for hops whose straight line is blocked (disk cost; neutral only if the stored routes are the same optimal routes the query computes now, not approximations).
+- Trades quality for speed:
+  - A second hierarchy level for long routes; coarser abstraction gives worse coarse paths.
+  - Cheaper exhaustive smoothing, for example a bounded look-ahead, measured against walking time; less thorough smoothing leaves longer paths.
+  - Bounded-suboptimal search with smoothing to recover quality; like the weighted abstract heuristic, which was measured and not adopted.
+
+### Size on Disk
+
+- Reduce the node count further, for example by merging more terrain into larger convex regions; fewer fine records also shrink `fineTriangles`, the largest field, and speed up portal searches.
+
+### Features
+
 - Off-mesh links (flight paths, portals, hearthstone) as extra abstract-graph edges.
-- A second hierarchy level or landmark (ALT) heuristic for long routes; the abstract search is now the largest phase.
-- Faster refinement: precompute intra-cluster routes offline for hops whose straight line is blocked (disk cost), and reuse the endpoint floods for the first and last hops.
-- Cheaper exhaustive smoothing, for example a bounded look-ahead, measured against walking time.
-- Allocate less per query: a stormwind-blackrock query creates about 17.5 MiB of temporary tables (2.9 MiB stays as the cluster block cache), which the game collects incrementally, so addon memory climbs from 117 to over 160 MB across repeated searches until a collection, and collection steps add variance to in-game timings. Reuse scratch tables within a query, or store per-leaf and per-portal data in fewer, flatter tables.
-- Better heuristics, such as landmark (ALT) lower bounds, or bounded-suboptimal search with smoothing to recover quality.
-- Micro-optimizations: inline hot helpers, avoid closures and callbacks in the inner loop, and cheaper heap and closed-set storage.
