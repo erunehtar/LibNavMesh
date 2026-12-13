@@ -421,6 +421,26 @@ Desktop medians of 11 queries per route, with baseline and new run alternately t
 
 The medians are 2–5% lower. In one of the three rounds, stratholme-thandol and the random total came out 1% slower than the baseline, which is within run-to-run noise. A set measured earlier while another game was running put the new code 4–6% ahead in all three rounds on every route. The baseline is faster than in the previous entry (93 against 101 ms) only because the machine was quieter. In game, stormwind-blackrock averages about 152 ms, at the low end of the previous entry's 150–175 ms range, and stratholme-thandol about 270 ms, against 280–290 ms; both are consistent with the desktop gain, though the earlier in-game figures are ranges rather than averages.
 
+### Phase Breakdown (2026-12-13)
+
+A throwaway harness loaded the library and Azeroth tiles through `tests/support.lua` and wrapped the phase functions with `debug.setupvalue`, found by searching upvalues recursively from `FindPathCore`: the two endpoint floods, `SearchClusterGraph`, the per-hop `IsSegmentWalkable` checks and `SearchPortalGraph` calls, both `SmoothPass` calls and the final verification. Each route ran once to warm the cluster block cache, then 11 times in sync mode. `os.clock` ticks in whole milliseconds on Windows, so a median of a sub-millisecond phase rounds to zero; the table gives query medians and per-phase means, which the rounding does not bias. Instrumented and plain query times agreed within 1 ms, and the phases plus the remainder add up to the query time.
+
+| Phase (desktop) | stormwind-blackrock | stratholme-thandol | plaguelands-stranglethorn (unreachable) |
+| --- | --- | --- | --- |
+| Query, median | 87 ms | 152 ms | 20 ms |
+| Origin flood | 2.9 ms (3%), 868 expansions | 10.0 ms (7%), 2,761 | 9.7 ms (48%), 2,761 |
+| Destination flood | 4.9 ms (6%), 1,354 | 6.2 ms (4%), 1,705 | 10.4 ms (51%), 3,013 |
+| Cluster search | 48.6 ms (56%), 7,866 | 56.0 ms (37%), 8,217 | 0.1 ms, 11 |
+| Hop straight-line checks | 0.6 ms (1%), 56 checks | 1.9 ms (1%), 82 | – |
+| Hop portal searches, middle hops | 21.5 ms (25%), 18 searches, 4,980 expansions | 45.9 ms (30%), 27 searches, 10,874 | – |
+| Hop portal searches, first and last hops | none; both straight lines walkable | 0.9 ms (1%), 2 searches, 328 expansions | – |
+| Fast smoothing pass | 2.9 ms (3%), 248 segment checks | 5.9 ms (4%), 573 | – |
+| Exhaustive smoothing pass | 4.9 ms (6%), 396 segment checks | 24.9 ms (16%), 2,481 | – |
+| Final verification | 0.2 ms | 1.0 ms (1%) | – |
+| Remainder (setup, hub linking, path build) | 0.5 ms | 0.8 ms | 0.2 ms |
+
+stormwind-blackrock has 58 hops, of which 38 pass the straight-line check and 18 need a portal search; stratholme-thandol has 84 hops and 29 searches. No hop search other than the first and last runs inside the origin or destination cluster, so reusing the endpoint floods would save at most 0.9 ms (0.6%) on the long route and nothing on the medium one. The cluster search is the largest phase on reachable routes, at about 6 µs per expansion, followed by the middle-hop portal searches; the exhaustive smoothing pass matters only on long routes. An unreachable query is almost entirely the two endpoint floods.
+
 ## Idea Backlog
 
 ### Search Performance
@@ -430,8 +450,8 @@ Ideas are grouped by whether they can change the returned path.
 - Same paths; these change only how the search runs, not its result:
   - Allocate less per query: after [Fewer Per-Query Allocations](#fewer-per-query-allocations-2026-12-13), a stormwind-blackrock query still creates about 10 MiB of temporary tables, mostly leaf arrays and the `portalX`, `portalY` and `portalB` entries; the search scratch tables are the rest.
 - Same quality if done carefully:
-  - Landmark (ALT) heuristic for the abstract search, now the largest phase: landmark distances are admissible lower bounds, so taking their `max` with the straight-line bound keeps the abstract search optimal with fewer expansions; only the choice among equal-cost paths may differ.
-  - Faster refinement: reuse the endpoint floods for the first and last hops (no quality change), and precompute intra-cluster routes offline for hops whose straight line is blocked (disk cost; neutral only if the stored routes are the same optimal routes the query computes now, not approximations).
+  - Landmark (ALT) heuristic for the abstract search, the largest phase (37–56% of reachable queries; see [Phase Breakdown](#phase-breakdown-2026-12-13)): landmark distances are admissible lower bounds, so taking their `max` with the straight-line bound keeps the abstract search optimal with fewer expansions; only the choice among equal-cost paths may differ.
+  - Faster refinement: precompute intra-cluster routes offline for hops whose straight line is blocked (disk cost; neutral only if the stored routes are the same optimal routes the query computes now, not approximations). Middle-hop portal searches take 25–30% of reachable queries. Reusing the endpoint floods for the first and last hops was measured at under 1% and is not worth pursuing.
 - Trades quality for speed:
   - A second hierarchy level for long routes; coarser abstraction gives worse coarse paths.
   - Cheaper exhaustive smoothing, for example a bounded look-ahead, measured against walking time; less thorough smoothing leaves longer paths.
