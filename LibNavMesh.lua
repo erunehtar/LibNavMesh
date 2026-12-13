@@ -2535,7 +2535,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     local originLeaf = GetSearchLeaf(context, originLeafKey)
     local destinationLeaf = GetSearchLeaf(context, destinationLeafKey)
     if not originLeaf or not destinationLeaf then
-        return nil, "NO_PATH", "terrain triangle has a missing height sample"
+        return nil, "NO_PATH", "an endpoint triangle is absent or does not name a leaf"
     end
 
     -- Inside one leaf, walk straight unless that climbs a steep triangle; a route may still leave the leaf and descend back into it.
