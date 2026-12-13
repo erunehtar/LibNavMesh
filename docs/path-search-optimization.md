@@ -41,7 +41,7 @@ tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua LibNavMesh.lua 
 Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 ```
 
-Optional `originX originY goalX goalY` arguments follow the profiling argument. `sliced` instead of `sync` resumes after each yield. `sample` instead of `none` samples Lua instructions per function; it adds overhead and does not count time inside native calls. For a stronger check, `trace <file>` records every heap insertion and removal with its node ID and full-precision score; compare the trace files' hashes as well as stdout, and ignore the timings of traced runs.
+Optional `originX originY goalX goalY` arguments follow the profiling argument. `sliced` instead of `sync` resumes after each yield. `sample` instead of `none` samples Lua instructions per function; it adds overhead and does not count time inside native calls. For a stronger check, `trace <file>` records every heap removal with its node ID, full-precision score, heap size and a checksum of every live heap entry in heap order, so equal traces mean equal heap contents at every removal; it finds `PopFindPathHeap` by searching upvalues recursively from `FindPathCore`, and pushes are not hooked because the searches inline them. Compare the trace files' hashes as well as stdout, and ignore the timings of traced runs. Traces written before 2026-12-13 also listed each insertion and are not comparable with newer ones.
 
 ### Benchmark Routes
 
@@ -398,6 +398,29 @@ Routes and full heap traces are byte-identical on both benchmark routes, and 120
 
 In game, addon memory rose from 118 to 137 MB over the first query, which also decodes and keeps the cluster blocks it touches, and peaked at 164 MB over more than ten queries. The peak is set by when the collector runs, not by the allocation per query, so it stays near the earlier 160 MB; fewer allocations mean more queries between collections. In-game times vary between runs by as much as the gain, likely from incremental garbage collection steps and frame work, so compare ranges over several runs rather than single queries.
 
+### Micro-Optimizations (2026-12-13)
+
+Runtime-only changes:
+
+- The searches keep the heap size in a local and pass it, with the scores array, to `PushFindPathHeap` and `PopFindPathHeap` instead of reading `#heap` and `heap.scores`; a pop no longer clears the vacated slot, since entries past the size are never read.
+- The heap push is inlined in the cluster search's intra-cluster edge loop and in the portal search's portal loop; the `Relax` closures still call the function.
+- `CollectSearchPortals` reads the cell map inline instead of calling `GetAdaptiveCell`, checks the query's leaf cache before calling `GetSearchLeaf`, and registers portals inline; `AddSearchPortal` is gone.
+
+Routes and heap traces are byte-identical on both benchmark routes, sliced stormwind-blackrock gives identical output, and 120 seeded random Azeroth queries (70 routes, 50 `NO_PATH`) give identical output. The trace check was confirmed to catch a deliberately broken push that left routes unchanged.
+
+Desktop medians of 11 queries per route, with baseline and new run alternately three times on an otherwise idle machine. Each cell gives the median of the three rounds, with their range in parentheses:
+
+| Measure (desktop) | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock | 93 ms (92–96) | 91 ms (88–91) |
+| stratholme-thandol | 161 ms (160–162) | 153 ms (152–163) |
+| plaguelands-stranglethorn (unreachable) | 22 ms (22–22) | 21 ms (21–22) |
+| 120 random Azeroth queries, total | 1,573 ms (1,572–1,581) | 1,523 ms (1,495–1,587) |
+| stormwind-blackrock, in game (sync) | 150–175 ms | about 152 ms on average |
+| stratholme-thandol, in game (sync) | 280–290 ms | about 270 ms on average |
+
+The medians are 2–5% lower. In one of the three rounds, stratholme-thandol and the random total came out 1% slower than the baseline, which is within run-to-run noise. A set measured earlier while another game was running put the new code 4–6% ahead in all three rounds on every route. The baseline is faster than in the previous entry (93 against 101 ms) only because the machine was quieter. In game, stormwind-blackrock averages about 152 ms, at the low end of the previous entry's 150–175 ms range, and stratholme-thandol about 270 ms, against 280–290 ms; both are consistent with the desktop gain, though the earlier in-game figures are ranges rather than averages.
+
 ## Idea Backlog
 
 ### Search Performance
@@ -406,7 +429,6 @@ Ideas are grouped by whether they can change the returned path.
 
 - Same paths; these change only how the search runs, not its result:
   - Allocate less per query: after [Fewer Per-Query Allocations](#fewer-per-query-allocations-2026-12-13), a stormwind-blackrock query still creates about 10 MiB of temporary tables, mostly leaf arrays and the `portalX`, `portalY` and `portalB` entries; the search scratch tables are the rest.
-  - Micro-optimizations: track the heap size instead of using `#heap`, inline heap pushes in the cluster edge loop and the portal loop, and inline `GetAdaptiveCell`, `GetSearchLeaf` and `AddSearchPortal` in `CollectSearchPortals`.
 - Same quality if done carefully:
   - Landmark (ALT) heuristic for the abstract search, now the largest phase: landmark distances are admissible lower bounds, so taking their `max` with the straight-line bound keeps the abstract search optimal with fewer expansions; only the choice among equal-cost paths may differ.
   - Faster refinement: reuse the endpoint floods for the first and last hops (no quality change), and precompute intra-cluster routes offline for hops whose straight line is blocked (disk cost; neutral only if the stored routes are the same optimal routes the query computes now, not approximations).

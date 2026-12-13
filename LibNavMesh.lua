@@ -544,6 +544,7 @@ end
 --- @field drawnFrameLevel number? Map frame level used for the last refresh.
 --- @field openMapWarning boolean? Whether an unsupported OpenMap API was already reported.
 --- @field frameLevelWarning boolean? Whether an unavailable map frame level was already reported.
+
 --- Opaque handle identifying one independently displayed path.
 --- @class LibNavMesh.PathDisplayHandle
 
@@ -785,6 +786,7 @@ local function RoundCanvasPath(points, halfWidth)
     local rounded = { points[1] }
     local minimumDistanceSquared = (halfWidth * PATH_OVERLAY.ROUND_MIN_DISTANCE_RATIO) ^ 2
 
+    -- Append a point unless it nearly repeats the last one.
     local function AddPoint(point)
         local previous = rounded[#rounded]
         local dx, dy = point.x - previous.x, point.y - previous.y
@@ -918,6 +920,7 @@ local function DrawPathRun(provider, points, halfWidth, segmentCount, capCount)
         end
     end
 
+    -- Unit left normal and length of each segment.
     local normals, lengths = {}, {}
     for index = 1, #points - 1 do
         local dx = points[index + 1].x - points[index].x
@@ -976,6 +979,7 @@ local function DrawPathRun(provider, points, halfWidth, segmentCount, capCount)
             finish.x + endLeft.x, finish.y + endLeft.y, finish.x + endRight.x, finish.y + endRight.y)
     end
 
+    -- End caps: a half-width quad past each end of the run, textured with one half of the round cap.
     for _, index in ipairs({ 1, #points }) do
         local point = points[index]
         local normal = index == 1 and normals[1] or normals[#normals]
@@ -1072,6 +1076,7 @@ function PathOverlayProviderMixin:RefreshAllData()
                     segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
                     points = {}
                 else
+                    -- Drop a point too close to the previous one, and start a new run at a sharp reversal, which a mitered join cannot draw.
                     local point = { x = canvasWidth * position.x, y = canvasHeight * position.y }
                     local previous = points[#points]
                     local dx, dy = previous and point.x - previous.x or 0, previous and point.y - previous.y or 0
@@ -1237,6 +1242,7 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
     local selectedDistance = huge
     local cellX = min(floor(gridX / 2), TILE_CELLS_PER_AXIS - 1)
     local cellZ = min(floor(gridZ / 2), TILE_CELLS_PER_AXIS - 1)
+    -- Check the endpoint's cell and the ring of eight around it, since an endpoint on a cell edge also lies in triangles beyond it.
     for radius = 0, 1 do
         for deltaZ = -radius, radius do
             for deltaX = -radius, radius do
@@ -1249,6 +1255,7 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
                         local _, leafX, leafZ, size = GetAdaptiveCell(tile, nearbyCellX, nearbyCellZ)
                         for triangleType = 0, 3 do
                             local triangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
+                            -- The endpoint in the pattern's units, half the leaf side.
                             local pattern = FIND_PATH_PATTERNS[triangleType + 1]
                             local x = (gridX - leafX * 2) / size
                             local z = (gridZ - leafZ * 2) / size
@@ -1274,45 +1281,49 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
     return selectedTriangleID
 end
 
---- @class LibNavMesh.FindPathHeap
---- @field [integer] integer Node keys in heap order.
---- @field scores number[] Estimated total cost at insertion, in heap order.
+-- The A* searches keep a binary min-heap as two parallel arrays, node keys and their scores, plus a size in a local of their own.
+-- Slots past the size hold stale entries that are never read. SearchPortalGraph and SearchClusterGraph inline the push in
+-- their hottest loops; keep those copies in step with PushFindPathHeap.
 
 --- Push an A* state onto a binary min-heap.
---- @param heap LibNavMesh.FindPathHeap Heap of scored node keys.
+--- @param heap integer[] Node keys in heap order.
+--- @param scores number[] Estimated total cost at insertion, in heap order.
+--- @param size integer Heap size before the push.
 --- @param node integer Node key to insert.
 --- @param score number Estimated total cost.
-local function PushFindPathHeap(heap, node, score)
-    local scores = heap.scores
-    local index = #heap + 1
+--- @return integer size Heap size after the push.
+local function PushFindPathHeap(heap, scores, size, node, score)
+    size = size + 1
+    local index = size
 
     while index > 1 do
         local parent = (index - index % 2) / 2
-        if scores[parent] <= score then
+        local parentScore = scores[parent]
+        if parentScore <= score then
             break
         end
         heap[index] = heap[parent]
-        scores[index] = scores[parent]
+        scores[index] = parentScore
         index = parent
     end
     heap[index] = node
     scores[index] = score
+    return size
 end
 
 --- Pop the lowest estimated-score node from an A* heap.
---- @param heap LibNavMesh.FindPathHeap Heap of scored node keys.
+--- @param heap integer[] Node keys in heap order.
+--- @param scores number[] Estimated total cost at insertion, in heap order.
+--- @param size integer Heap size before the pop.
 --- @return integer? node Lowest-score node, or nil when empty.
-local function PopFindPathHeap(heap)
-    local size = #heap
+--- @return integer size Heap size after the pop.
+local function PopFindPathHeap(heap, scores, size)
     if size == 0 then
-        return nil
+        return nil, 0
     end
-    local scores = heap.scores
     local result = heap[1]
     local last = heap[size]
     local lastScore = scores[size]
-    heap[size] = nil
-    scores[size] = nil
     size = size - 1
 
     if size > 0 then
@@ -1343,7 +1354,7 @@ local function PopFindPathHeap(heap)
         heap[index] = last
         scores[index] = lastScore
     end
-    return result
+    return result, size
 end
 
 --- A route endpoint inside a leaf, used as a pseudo-node by portal searches.
@@ -1422,50 +1433,18 @@ local function GetSearchLeaf(context, leafKey)
     return leaf
 end
 
---- Record one portal of a leaf, registering the portal with the query on first sight.
---- The owner is the smaller leaf, or the one with the lower key when sizes match; the portal is the owner's whole side.
---- @param context LibNavMesh.SearchContext Query state.
---- @param index integer Position of the portal in the query's portal list.
---- @param leafKey integer Key of the leaf whose portals are being enumerated.
---- @param side integer Side of that leaf holding the portal.
---- @param size integer Leaf size in fine cells.
---- @param neighborKey integer Key of the leaf across the side.
---- @param neighborSide integer Side of the neighbor facing back.
---- @param neighborSize integer Neighbor size in fine cells.
---- @param tile LibNavMesh.CompiledTile Tile of the leaf.
---- @param leafX integer Leaf origin cell X.
---- @param leafZ integer Leaf origin cell Z.
---- @param neighborTile LibNavMesh.CompiledTile Tile of the neighbor.
---- @param neighborX integer Neighbor origin cell X.
---- @param neighborZ integer Neighbor origin cell Z.
---- @param entry integer[] Neighbor table entry of the leaf's side.
---- @param neighborEntry integer[] Neighbor table entry of the neighbor's side.
-local function AddSearchPortal(context, index, leafKey, side, size, neighborKey, neighborSide, neighborSize,
-                               tile, leafX, leafZ, neighborTile, neighborX, neighborZ, entry, neighborEntry)
-    local ownerIsLeaf = size < neighborSize or (size == neighborSize and leafKey < neighborKey)
-    local portalKey = ownerIsLeaf and leafKey * PORTAL_SIDE_SLOTS + side or neighborKey * PORTAL_SIDE_SLOTS + neighborSide
-    if not context.portalB[portalKey] then
-        -- An entrance seen first by the cluster search already has the same midpoint.
-        if ownerIsLeaf then
-            context.portalX[portalKey] = tile.originZ + (leafZ * 4 + entry[5] * size) * TILE_GRID_STEP / 2
-            context.portalY[portalKey] = tile.originX + (leafX * 4 + entry[4] * size) * TILE_GRID_STEP / 2
-            context.portalB[portalKey] = neighborKey * PORTAL_SIDE_SLOTS + neighborSide
-        else
-            context.portalX[portalKey] = neighborTile.originZ + (neighborZ * 4 + neighborEntry[5] * neighborSize) * TILE_GRID_STEP / 2
-            context.portalY[portalKey] = neighborTile.originX + (neighborX * 4 + neighborEntry[4] * neighborSize) * TILE_GRID_STEP / 2
-            context.portalB[portalKey] = leafKey * PORTAL_SIDE_SLOTS + side
-        end
-    end
-    context.portalList[index] = portalKey
-    context.portalListSide[index] = side
-end
-
 --- Enumerate the portals on every side of a leaf, across tile seams and resolution changes.
+--- The owner of a portal is the smaller leaf, or the one with the lower key when sizes match; the portal is the owner's whole side.
+--- A portal is registered on first sight, by setting its midpoint and portalB entry; an entrance seen first by the cluster
+--- search already has the same midpoint, but no portalB entry yet.
 --- Call at most once per leaf and query, when leaf[5] is false: a second call would append duplicates to the shared portal list.
+--- This runs for every leaf a query reaches, so it inlines GetAdaptiveCell, the cache hit of GetSearchLeaf and the portal registration.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param leafKey integer Leaf to enumerate.
 --- @param leaf LibNavMesh.SearchLeaf Its leaf data; receives the position and number of its portals in the query's portal list.
 local function CollectSearchPortals(context, leafKey, leaf)
+    local leaves, portalX, portalY, portalB = context.leaves, context.portalX, context.portalY, context.portalB
+    local portalList, portalListSide = context.portalList, context.portalListSide
     local firstIndex = context.portalListCount + 1
     local index = firstIndex - 1
     local tiles = context.tiles
@@ -1477,20 +1456,50 @@ local function CollectSearchPortals(context, leafKey, leaf)
     local triangleType = (triangleID - localTriangleID) / TILE_TRIANGLES_PER_TYPE
     local leafX = localTriangleID % TILE_CELLS_PER_AXIS
     local leafZ = (localTriangleID - leafX) / TILE_CELLS_PER_AXIS
-    local _, _, _, size = GetAdaptiveCell(tile, leafX, leafZ)
     local entries = FIND_PATH_NEIGHBORS[triangleType + 1]
 
-    -- GetSearchLeaf decides each neighbor's presence, and caches it for the query.
+    -- Leaf size, read from the cell map as GetAdaptiveCell does.
+    local offset = (leafZ - leafZ % 2) * TILE_GROUPS_PER_AXIS + leafX - leafX % 2
+    local low, high = byte(tile.cellMap, offset + 1, offset + 2)
+    local level = low + high * 256
+    local size = 1
+    if level ~= CELL_MAP_EMPTY and level < CELL_MAP_FINE_BASE then
+        size = ADAPTIVE_LEVEL_SIZES[level]
+    end
+
+    -- A neighbor leaf comes from the query's leaf cache; on a miss, GetSearchLeaf decides whether it exists and caches the answer.
     for side = 1, 3 do
         local entry = entries[side]
         local neighborType, deltaX, deltaZ = entry[1], entry[2], entry[3]
         if deltaX == 0 and deltaZ == 0 then
-            local neighborID = neighborType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
-            if GetSearchLeaf(context, tileBase + neighborID) then
+            local neighborKey = tileBase + (neighborType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX)
+            local neighborLeaf = leaves[neighborKey]
+            if neighborLeaf == nil then
+                neighborLeaf = GetSearchLeaf(context, neighborKey)
+            end
+            if neighborLeaf then
+                -- Both triangles share the cell and its size, so the lower key owns the portal.
                 local neighborSide = FIND_PATH_FACING_SIDE[neighborType + 1][triangleType + 1]
+                local portalKey
+                if leafKey < neighborKey then
+                    portalKey = leafKey * PORTAL_SIDE_SLOTS + side
+                    if not portalB[portalKey] then
+                        portalX[portalKey] = tile.originZ + (leafZ * 4 + entry[5] * size) * TILE_GRID_STEP / 2
+                        portalY[portalKey] = tile.originX + (leafX * 4 + entry[4] * size) * TILE_GRID_STEP / 2
+                        portalB[portalKey] = neighborKey * PORTAL_SIDE_SLOTS + neighborSide
+                    end
+                else
+                    portalKey = neighborKey * PORTAL_SIDE_SLOTS + neighborSide
+                    if not portalB[portalKey] then
+                        local neighborEntry = FIND_PATH_NEIGHBORS[neighborType + 1][neighborSide]
+                        portalX[portalKey] = tile.originZ + (leafZ * 4 + neighborEntry[5] * size) * TILE_GRID_STEP / 2
+                        portalY[portalKey] = tile.originX + (leafX * 4 + neighborEntry[4] * size) * TILE_GRID_STEP / 2
+                        portalB[portalKey] = leafKey * PORTAL_SIDE_SLOTS + side
+                    end
+                end
                 index = index + 1
-                AddSearchPortal(context, index, leafKey, side, size, tileBase + neighborID, neighborSide, size,
-                    tile, leafX, leafZ, tile, leafX, leafZ, entry, FIND_PATH_NEIGHBORS[neighborType + 1][neighborSide])
+                portalList[index] = portalKey
+                portalListSide[index] = side
             end
         else
             local horizontal = deltaX ~= 0
@@ -1522,18 +1531,49 @@ local function CollectSearchPortals(context, leafKey, leaf)
                 end
 
                 if neighborTile then
+                    -- Neighbor leaf origin and size, read from the cell map as GetAdaptiveCell does.
                     -- A fine cell inside a merged leaf resolves to the leaf's origin, which names the leaf.
-                    local _, neighborX, neighborZ, neighborSize = GetAdaptiveCell(neighborTile, fineX, fineZ)
+                    offset = (fineZ - fineZ % 2) * TILE_GROUPS_PER_AXIS + fineX - fineX % 2
+                    low, high = byte(neighborTile.cellMap, offset + 1, offset + 2)
+                    level = low + high * 256
+                    local neighborX, neighborZ, neighborSize = fineX, fineZ, 1
+                    if level ~= CELL_MAP_EMPTY and level < CELL_MAP_FINE_BASE then
+                        local aligned = ADAPTIVE_LEVEL_ALIGNED[level]
+                        neighborX, neighborZ, neighborSize = aligned[fineX], aligned[fineZ], ADAPTIVE_LEVEL_SIZES[level]
+                    end
                     local neighborID = neighborType * TILE_TRIANGLES_PER_TYPE + neighborZ * TILE_CELLS_PER_AXIS + neighborX
                     local neighborKey = neighborTileIndex * TILE_TRIANGLE_SLOTS + neighborID
                     nextSegment = (horizontal and neighborZ or neighborX) + neighborSize
                     if nextSegment > last then
                         nextSegment = last
                     end
-                    if neighborID ~= previousNeighborID and GetSearchLeaf(context, neighborKey) then
-                        index = index + 1
-                        AddSearchPortal(context, index, leafKey, side, size, neighborKey, neighborSide, neighborSize,
-                            tile, leafX, leafZ, neighborTile, neighborX, neighborZ, entry, neighborEntry)
+                    if neighborID ~= previousNeighborID then
+                        local neighborLeaf = leaves[neighborKey]
+                        if neighborLeaf == nil then
+                            neighborLeaf = GetSearchLeaf(context, neighborKey)
+                        end
+                        if neighborLeaf then
+                            -- The smaller leaf owns the portal; the lower key breaks a tie.
+                            local portalKey
+                            if size < neighborSize or (size == neighborSize and leafKey < neighborKey) then
+                                portalKey = leafKey * PORTAL_SIDE_SLOTS + side
+                                if not portalB[portalKey] then
+                                    portalX[portalKey] = tile.originZ + (leafZ * 4 + entry[5] * size) * TILE_GRID_STEP / 2
+                                    portalY[portalKey] = tile.originX + (leafX * 4 + entry[4] * size) * TILE_GRID_STEP / 2
+                                    portalB[portalKey] = neighborKey * PORTAL_SIDE_SLOTS + neighborSide
+                                end
+                            else
+                                portalKey = neighborKey * PORTAL_SIDE_SLOTS + neighborSide
+                                if not portalB[portalKey] then
+                                    portalX[portalKey] = neighborTile.originZ + (neighborZ * 4 + neighborEntry[5] * neighborSize) * TILE_GRID_STEP / 2
+                                    portalY[portalKey] = neighborTile.originX + (neighborX * 4 + neighborEntry[4] * neighborSize) * TILE_GRID_STEP / 2
+                                    portalB[portalKey] = leafKey * PORTAL_SIDE_SLOTS + side
+                                end
+                            end
+                            index = index + 1
+                            portalList[index] = portalKey
+                            portalListSide[index] = side
+                        end
                     end
                     previousNeighborID = neighborID
                 end
@@ -1662,8 +1702,8 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
     -- An expanded node's cost is stored negated, which marks it closed without a table of its own: costs are never negative,
     -- so `cost < known` already rejects a closed node. A cost of zero closes to -0, which only the pop below tells apart.
     local distance, parent = { [source] = 0 }, {}
-    local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
-    PushFindPathHeap(heap, source, 0)
+    local heap, scores = {}, {} --- @type integer[], number[]
+    local heapSize = PushFindPathHeap(heap, scores, 0, source, 0)
 
     -- Reused per expanded node: the current node, its position and cost.
     local current, currentX, currentY, currentCost
@@ -1678,7 +1718,7 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
                 local deltaX, deltaY = targetX - nodeX, targetY - nodeY
                 score = cost + sqrt(deltaX * deltaX + deltaY * deltaY)
             end
-            PushFindPathHeap(heap, node, score)
+            heapSize = PushFindPathHeap(heap, scores, heapSize, node, score)
         end
     end
 
@@ -1711,7 +1751,22 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
                             local remainingX, remainingY = targetX - nodeX, targetY - nodeY
                             score = cost + sqrt(remainingX * remainingX + remainingY * remainingY)
                         end
-                        PushFindPathHeap(heap, node, score)
+
+                        -- Push onto the heap, as PushFindPathHeap does: sift up from the new last slot.
+                        heapSize = heapSize + 1
+                        local slot = heapSize
+                        while slot > 1 do
+                            local up = (slot - slot % 2) / 2
+                            local upScore = scores[up]
+                            if upScore <= score then
+                                break
+                            end
+                            heap[slot] = heap[up]
+                            scores[slot] = upScore
+                            slot = up
+                        end
+                        heap[slot] = node
+                        scores[slot] = score
                     end
                 end
             end
@@ -1726,7 +1781,7 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
     end
 
     while true do
-        current = PopFindPathHeap(heap)
+        current, heapSize = PopFindPathHeap(heap, scores, heapSize)
         if current == nil or current == target then
             break
         end
@@ -1848,6 +1903,8 @@ local function GetClusterBlock(tiles, cluster)
     local block = tileBlocks[localCluster]
     if not block then
         -- Decoded inline: blocks are decoded on first use during the search, so call overhead per field adds up.
+        -- The graph starts with a uint32 offset per cluster; a block holds its entrance count (uint16), the entrance keys
+        -- (uint32 each), the hub mask pairs (two uint16 each), then each entrance's edge count (uint16) and edges.
         local byte1, byte2, byte3, byte4 = byte(data, localCluster * 4 + 1, localCluster * 4 + 4)
         local offset = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
         local low, high = byte(data, offset + 1, offset + 2)
@@ -1916,8 +1973,8 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     -- An expanded node's cost is stored negated, which marks it closed, as in SearchPortalGraph.
     local distance, parent, parentCluster = { [FIND_PATH_ORIGIN] = 0 }, {}, {}
     local blocks = {} --- @type table<integer, LibNavMesh.ClusterBlock|false> Blocks by cluster, or false without a cluster graph.
-    local heap = { scores = {} } --- @type LibNavMesh.FindPathHeap
-    PushFindPathHeap(heap, FIND_PATH_ORIGIN, 0)
+    local heap, scores = {}, {} --- @type integer[], number[]
+    local heapSize = PushFindPathHeap(heap, scores, 0, FIND_PATH_ORIGIN, 0)
 
     local current
     -- Relax one node; the edge loop below inlines this for intra-cluster edges.
@@ -1937,11 +1994,11 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
         end
         distance[node], parent[node], parentCluster[node] = cost, current, cluster
         local deltaX, deltaY = destination.worldX - nodeX, destination.worldY - nodeY
-        PushFindPathHeap(heap, node, cost + sqrt(deltaX * deltaX + deltaY * deltaY))
+        heapSize = PushFindPathHeap(heap, scores, heapSize, node, cost + sqrt(deltaX * deltaX + deltaY * deltaY))
     end
 
     while true do
-        current = PopFindPathHeap(heap)
+        current, heapSize = PopFindPathHeap(heap, scores, heapSize)
         if current == nil or current == FIND_PATH_DESTINATION then
             break
         end
@@ -1988,6 +2045,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                 end
             else
                 -- Every expanded entrance was relaxed first, which cached its clusters.
+                -- An entrance borders two clusters: follow its edges in each, skipping a cluster that is missing or repeated.
                 local clusterA, clusterB = entranceClusterA[current], entranceClusterB[current]
                 for which = 1, 2 do
                     local cluster = which == 1 and clusterA or clusterB
@@ -2025,7 +2083,23 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                                     if nodeX then
                                         distance[node], parent[node], parentCluster[node] = cost, current, cluster
                                         local deltaX, deltaY = destinationX - nodeX, destinationY - nodeY
-                                        PushFindPathHeap(heap, node, cost + sqrt(deltaX * deltaX + deltaY * deltaY))
+                                        local score = cost + sqrt(deltaX * deltaX + deltaY * deltaY)
+
+                                        -- Push onto the heap, as PushFindPathHeap does: sift up from the new last slot.
+                                        heapSize = heapSize + 1
+                                        local slot = heapSize
+                                        while slot > 1 do
+                                            local up = (slot - slot % 2) / 2
+                                            local upScore = scores[up]
+                                            if upScore <= score then
+                                                break
+                                            end
+                                            heap[slot] = heap[up]
+                                            scores[slot] = upScore
+                                            slot = up
+                                        end
+                                        heap[slot] = node
+                                        scores[slot] = score
                                     end
                                 end
                             end
@@ -2106,6 +2180,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
         if not tile or gridX < 0 or gridX >= TILE_GRID_LAST or gridZ < 0 or gridZ >= TILE_GRID_LAST then
             tile = GetTileAtWorldPosition(tiles, worldX, worldY)
             if not tile then
+                -- Off the loaded tiles; allowed only for a vanishing remainder at the segment's end.
                 return (1 - progress) * length < PATH_SMOOTH_EDGE_TOLERANCE
             end
             gridX, gridZ = (worldY - tile.originX) / TILE_GRID_STEP, (worldX - tile.originZ) / TILE_GRID_STEP
@@ -2185,6 +2260,8 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             leafX, leafZ = aligned[leafX], aligned[leafZ]
         end
         local gridDeltaX, gridDeltaZ = deltaY / TILE_GRID_STEP, deltaX / TILE_GRID_STEP
+        -- Segment fraction from the probe to where the segment leaves the leaf, or to its end; the piece is at least one probe step long,
+        -- so the walk always advances.
         local leafGridX, leafGridZ = leafX * 2, leafZ * 2
         local exit = 1 - probe
         if gridDeltaX > 0 then
@@ -2249,6 +2326,8 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             local middle = (pieceStart + pieceStop) / 2 - probe
             pieceStart = pieceStop
             local x, z = offsetX + middle * slopeX, offsetZ + middle * slopeZ
+            -- Triangle types 0 to 3 lie toward +x, +z, -x and -z of the leaf center; a piece on a diagonal is checked against both triangles.
+            -- A steep leaf blocks a piece with any uphill component.
             local absX, absZ = x < 0 and -x or x, z < 0 and -z or z
             for triangleType = 0, 3 do
                 local inside
@@ -2634,6 +2713,7 @@ local function RunAsyncSearches()
     local startedAt = DebugProfileStop()
     while asyncSearches[1] and DebugProfileStop() - startedAt < ASYNC_FRAME_BUDGET_MS do
         local search = asyncSearches[1]
+        -- A yield carries the expanded count and the straight-line distance to the goal; the end carries FindPathCore's results.
         local results = { coresume(search.thread) }
         if costatus(search.thread) == "dead" then
             tremove(asyncSearches, 1)
@@ -2706,6 +2786,7 @@ SimplifyPathForOverlay = function(path)
 
     local keep = {}
 
+    -- Douglas-Peucker: keep the waypoint farthest from the chord when it exceeds the tolerance, then simplify both halves.
     local function SimplifyRange(startIndex, endIndex)
         if endIndex - startIndex <= 1 then
             return
@@ -2756,6 +2837,7 @@ SimplifyPathForOverlay = function(path)
     if sqrt(deltaX * deltaX + deltaY * deltaY) >= PATH_MIN_SEGMENT_LENGTH or #lengthFiltered == 1 then
         lengthFiltered[#lengthFiltered + 1] = finalPoint
     elseif lengthFiltered[#lengthFiltered] ~= finalPoint then
+        -- Too close to the last kept point: move that point onto the destination, so the route still ends there.
         lengthFiltered[#lengthFiltered] = finalPoint
     end
     return lengthFiltered

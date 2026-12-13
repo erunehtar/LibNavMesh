@@ -23,6 +23,7 @@ local stderr = io.stderr
 local stderrWrite = stderr.write
 local tonumber = tonumber
 local tostring = tostring
+local type = type
 local write = io.write
 
 local source = assert(arg[1], "expected library source path")
@@ -55,28 +56,43 @@ local traceFile
 if tracePath then
     traceFile = assert(open(tracePath, "wb"))
     local writeTrace = traceFile.write
-    local hooked = 0
-    for index = 1, huge do
-        local name, original = getupvalue(core, index)
-        if not name then
-            break
-        elseif name == "PopFindPathHeap" then
-            setupvalue(core, index, function(heap)
-                if heap[1] then
-                    assert(writeTrace(traceFile, format("O %d %.17g\n", heap[1], heap.scores[1])))
-                end
-                return original(heap)
-            end)
-            hooked = hooked + 1
-        elseif name == "PushFindPathHeap" then
-            setupvalue(core, index, function(heap, node, score)
-                assert(writeTrace(traceFile, format("I %d %.17g\n", node, score)))
-                return original(heap, node, score)
-            end)
-            hooked = hooked + 1
+    -- Searches inline pushes in their hot loops, so record each pop with the heap size and a checksum of every live entry
+    -- instead of each push: equal checksums at every pop mean equal heap contents in equal order. The heap functions are
+    -- upvalues of functions nested in FindPathCore, so search upvalues recursively; closures share the upvalue cell.
+    local hooked = false
+    local visited = {}
+    local function hook(fn)
+        if visited[fn] then
+            return
+        end
+        visited[fn] = true
+        for index = 1, huge do
+            local name, value = getupvalue(fn, index)
+            if not name then
+                break
+            elseif name == "PopFindPathHeap" and not hooked then
+                local original = value
+                -- Before 2026-12-13 the heap carried its scores and used #heap; afterward the caller passes both.
+                setupvalue(fn, index, function(heap, scores, size)
+                    local scoreList = scores or heap.scores
+                    local count = size or #heap
+                    if count > 0 then
+                        local checksum = 0
+                        for slot = 1, count do
+                            checksum = checksum + (heap[slot] % 1000003) * slot + scoreList[slot] * (slot % 97 + 1)
+                        end
+                        assert(writeTrace(traceFile, format("O %d %.17g %d %.17g\n", heap[1], scoreList[1], count, checksum)))
+                    end
+                    return original(heap, scores, size)
+                end)
+                hooked = true
+            elseif type(value) == "function" then
+                hook(value)
+            end
         end
     end
-    assert(hooked == 2, "missing heap operations")
+    hook(core)
+    assert(hooked, "missing heap operations")
 end
 local loadStarted = clock()
 local count = support.loadMapData(dataDirectory)
