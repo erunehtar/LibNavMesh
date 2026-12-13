@@ -7,7 +7,7 @@ Running log of the path-search performance work: goals, how to measure, results,
 - Minimize path-query latency; sub-100 ms for medium routes is the aspirational target. Long routes, such as the length of the Eastern Kingdoms, are a later goal.
 - The raw search result may differ slightly from the optimal route, provided the smoothed route is not noticeably worse in walking time. Compare final smoothed lengths, not only raw search cost.
 - Do as much work offline in the compiler as possible. Any change that substantially increases data size on disk needs a discussion before it is adopted. Data-size reduction is a later task.
-- Keep future features in mind: off-mesh links (flight paths, mage portals, hearthstone), liquid areas with roughly half movement speed, and placed-object collision from the compiler.
+- Keep future features in mind: off-mesh links (flight paths, mage portals, hearthstone), liquid areas with roughly half movement speed, and placed-object collision from the compiler. Terrain-only optimization is paused while these are added; see [world-features.md](world-features.md).
 
 ## Measuring
 

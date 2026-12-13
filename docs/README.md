@@ -207,6 +207,10 @@ How `FindPath` searches the compiled data at runtime, from the portal graph and 
 
 The running log of path-search performance work, with the benchmark routes, the baseline, and every experiment tried, is in [path-search-optimization.md](./path-search-optimization.md).
 
+## World Features
+
+The plan and order for compiling placed objects, liquids, layered surfaces and off-mesh links, with the decisions taken so far, is in [world-features.md](./world-features.md).
+
 ## Coordinates and Map IDs
 
 The endpoint shape, the `mapID` and world-axis conventions, how to get the player's position in game, and how world coordinates map to exported tile files are documented in [coordinates.md](./coordinates.md).
