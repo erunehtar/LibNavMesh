@@ -6,4 +6,5 @@
 ## Dependencies:
 ## OptionalDeps:
 
+Libs\LibStub\LibStub.lua
 LibNavMesh.xml
