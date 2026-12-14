@@ -33,6 +33,15 @@
 - Keep C function calls off the path-search hot path (everything a query runs per node, leaf, portal or segment step): use `%` arithmetic instead of `math.floor`, comparisons instead of `min`/`max`/`abs`, integer tile indices instead of string keys, and no `bit` library calls. Only `string.byte` and `math.sqrt` are acceptable there; in game every C call, and every Lua helper call, costs several table reads (see [docs/path-search-optimization.md](docs/path-search-optimization.md#in-game-operation-costs-2026-12-12)).
 - LibStub returns the same library table to every consuming addon. Keep per-call and per-consumer state out of shared library fields; keep query scratch state local to each invocation.
 
+## Performance measurements
+
+- Measure every new feature, optimization and bug fix on all four axes, before and after the change, and report them in the change's docs entry (lower is better on each):
+  - synchronous search speed, in milliseconds, on every benchmark route;
+  - search memory usage, in megabytes, allocated per query;
+  - initial addon memory footprint before any search, in megabytes, with all data loaded;
+  - total data size on disk, in megabytes, for all generated data.
+- Use the desktop Lua 5.1 tools in [docs/path-search-optimization.md](docs/path-search-optimization.md#measuring) and add in-game figures when available. A change that worsens any axis must say so and why.
+
 ## Coordinates and assets
 
 - Keep coordinate systems distinct in public APIs: WoW planar world coordinates use `worldX` for the vertical-on-map axis and `worldY` for the horizontal-on-map axis; UI-map-local coordinates use `x` horizontal and `y` vertical. Document local-coordinate APIs explicitly and use WoW map conversion APIs between coordinate systems.
