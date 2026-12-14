@@ -151,6 +151,27 @@ do
         local gradientX, gradientZ = decodeSteepDirection(code)
         return gradientX * deltaWorldY + gradientZ * deltaWorldX <= 0, triangleID, level
     end
+    -- Whether a layer piece of the sample's cell holds the point: a route may cross steep or absent ground on a bridge or floor.
+    local surface = upvalue(core, "Surface")
+    local function layerHolds(tile, position)
+        local sampleX = floor((position.worldY - tile.originX) / gridStep * 8)
+        local sampleZ = floor((position.worldX - tile.originZ) / gridStep * 8)
+        if sampleX < 0 or sampleX >= 2048 or sampleZ < 0 or sampleZ >= 2048 then
+            return false
+        end
+        local cellX, cellZ = floor(sampleX / 16), floor(sampleZ / 16)
+        local _, layerNumber = surface.GetCellSurface(tile, cellX, cellZ)
+        if layerNumber == 0 then
+            return false
+        end
+        local firstPiece, pieceCount = surface.ReadLayerCell(tile, layerNumber)
+        for piece = firstPiece, firstPiece + pieceCount - 1 do
+            if surface.PieceHas(tile, piece, sampleZ % 16 * 16 + sampleX % 16) then
+                return true
+            end
+        end
+        return false
+    end
     local function tileAt(position)
         return compiledTiles[origin.mapID][floor(32 - position.worldY / (533 + 1 / 3)) .. "_" .. floor(32 - position.worldX / (533 + 1 / 3))]
     end
@@ -183,7 +204,7 @@ do
         return floor(value / 2 ^ (sample % 8)) % 2 == 1
     end
 
-    local checked, violations, uncovered, blocked = 0, 0, 0, 0
+    local checked, violations, uncovered, blocked, layered = 0, 0, 0, 0, 0
     local blockedRuns, blockedRun, longestBlockedRun = 0, 0, 0 -- Runs of consecutive blocked samples: one per obstacle crossed or grazed.
     for index = 2, #points do
         local from, to = points[index - 1], points[index]
@@ -197,6 +218,10 @@ do
             local allowed, triangleID, level
             if tile then
                 allowed, triangleID, level = fineTriangleAllows(tile, position, dx, dy)
+                if allowed ~= true and layerHolds(tile, position) then
+                    allowed = true
+                    layered = layered + 1
+                end
             end
             checked = checked + 1
             if obstacleDirectory and isBlocked(position) then
@@ -249,8 +274,8 @@ do
             end
         end
     end
-    print(format("  fine-mesh validation: %d samples; %d blocked-direction violations; %d uncovered",
-        checked, violations, uncovered))
+    print(format("  fine-mesh validation: %d samples; %d blocked-direction violations; %d uncovered; %d off the ground on a layer",
+        checked, violations, uncovered, layered))
     if obstacleDirectory then
         print(format("  obstacle validation: %d of %d samples blocked (%.2f yd) in %d runs, longest %.2f yd", blocked, checked,
             blocked * FINE_VALIDATION_STEP, blockedRuns, longestBlockedRun * FINE_VALIDATION_STEP))

@@ -30,6 +30,12 @@ tools\lua51\bin\lua51.exe tools\benchmarks\measure.lua data\wowf\1.60.1.71346\az
 - **Initial footprint**: `collectgarbage("count")` after loading the library and every tile of the map, less the count before; in game, `GetAddOnMemoryUsage` before any search.
 - **Disk**: the total size of `data/`, for example `(Get-ChildItem data -Recurse -File | Measure-Object Length -Sum).Sum / 1MB`; `measure.lua` also prints the size of the map it loads.
 
+The benchmark routes are too few to catch rare faults. `tools\benchmarks\sweep.lua` runs many seeded random synchronous queries on one map (2,000 by default, each origin uniform over the registered tiles and each destination at most 600 yd away), counts each outcome and lists every route the search found but assembly could not walk. It exits nonzero if any exist, so the target is 0 on every map:
+
+```powershell
+tools\lua51\bin\lua51.exe tools\benchmarks\sweep.lua data\wowf\1.60.1.71346\azeroth 0 2000 11 600
+```
+
 In game, the reference measurement is this macro, with debugging enabled locally:
 
 ```text
@@ -59,7 +65,7 @@ Optional `originX originY goalX goalY` arguments follow the profiling argument. 
 | Name | Origin (worldX, worldY) | Destination (worldX, worldY) | Class | Notes |
 | --- | --- | --- | --- | --- |
 | stormwind-blackrock | -9143.166, 376.158 | -7952.633, -1139.558 | medium | Stormwind front entrance (Elwynn Forest) to the south entrance of Blackrock Mountain (Burning Steppes); tiles `adt_31_49` to `adt_34_46`. The default benchmark route. The destination lies on a ramp that the obstacle rules `any` and `medial` wall off, so with obstacles the route is also measured to the ramp's foot, -7959.9, -1157.7. |
-| plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | unreachable | North of Eastern Plaguelands to the south of Stranglethorn Vale; tiles `adt_38_25` to `adt_31_58`. Unreachable on terrain alone and with obstacles carved: carving only removes terrain, so the Dun Algaz pass needs layered surfaces. |
+| plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | unreachable | North of Eastern Plaguelands to the south of Stranglethorn Vale; tiles `adt_38_25` to `adt_31_58`. Unreachable on terrain alone and with obstacles carved: carving only removes terrain, so the Dun Algaz pass needs walkable surfaces (step 1 of [world-features.md](world-features.md#step-1-walkable-surfaces)). |
 | stratholme-thandol | 3278.867, -3379.094 | -2238.133, -2454.267 | long | North of Eastern Plaguelands to Thandol Span (Wetlands); tiles `adt_38_25` to `adt_36_36`. A reachable long route. |
 
 More routes (short, long, cross-tile, unreachable) will be added when needed.
@@ -454,7 +460,7 @@ stormwind-blackrock has 58 hops, of which 38 pass the straight-line check and 18
 
 ### Obstacles Carved into the Terrain (2026-12-13)
 
-Step 1 of [world-features.md](world-features.md#step-1-obstacles) carves placed-object collision out of the terrain and snaps endpoints that land off it. The four axes, measured on Azeroth with `tools/benchmarks/measure.lua` (median of 11 warm sync runs), before (obstacles off) and after with the default `medial` rule and the measured 1.15 yd step height:
+Step 1 of [world-features.md](world-features.md#carving-current-data) carves placed-object collision out of the terrain and snaps endpoints that land off it. The four axes, measured on Azeroth with `tools/benchmarks/measure.lua` (median of 11 warm sync runs), before (obstacles off) and after with the default `medial` rule and the measured 1.15 yd step height:
 
 | Axis | Before | After (`medial`) |
 | --- | --- | --- |

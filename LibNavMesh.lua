@@ -120,6 +120,60 @@ local TRIANGLE_STEEP_BASE = 64 -- Fine triangle codes from this up are steep; th
 local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square.
 local STEEP_DIRECTION_SIDE = STEEP_DIRECTION_HALF_SIDE * 2 -- Steep direction steps per side of the unit square.
 
+-- Walkable surfaces: ground masks and layers (see docs/world-features.md#phase-2-format). One table, since the main chunk is
+-- near Lua 5.1's limit of 200 locals; functions on the search's hot path copy the fields they read into locals.
+local SURFACE = {
+    SAMPLES_PER_CELL = 16, -- Raster samples per cell side.
+    LAST_SAMPLE = 15, -- Highest sample coordinate within a cell.
+    WALK_LINK_RADIUS = 1, -- Samples around a hop's end sample, along each axis, that a leaf walk may link straight to the end.
+    SAMPLES_PER_GRID_STEP = 8, -- Raster samples per grid step.
+    SAMPLES_PER_TILE = 2048, -- Raster samples per tile side.
+    STEP = TILE_SIZE / 2048, -- Yards per raster sample.
+    GROUP_EXTRA_BYTES = 16, -- Bytes per extended record in groupExtras: four ground mask numbers, then four layer cell numbers.
+    GROUND_MASK_BYTES = 33, -- Bytes of a ground mask: a sample mask, then the open sides of the cell's triangles.
+    SAMPLE_MASK_BYTES = 32, -- Bytes of a sample mask: bit sampleX % 8 of byte sampleZ * 2 + floor(sampleX / 8).
+    LAYER_CELL_BYTES = 10, -- Bytes of a layer cell: cell, first piece, piece count, first link (uint24) and link count.
+    LAYER_PIECE_BYTES = 6, -- Bytes of a layer piece: mask number, then its lowest and highest floor as int16 eighths of a yard.
+    LAYER_LINK_BYTES = 4, -- Bytes of a link: source node, direction + target node * 8 as uint16, and the source-side sample.
+    NODE_BASE = 4, -- A cell's nodes are its ground triangles 0 to 3, then its layer pieces from this number up.
+    HEIGHT_SCALE = 1 / 8, -- Yards per unit of a stored layer piece height.
+    PIECE_LEAF_BASE = 268435456, -- 2^28: leaf keys of layer pieces, above every triangle leaf key; must match navmesh_compile.
+    PIECE_LEAF_NODE_SLOTS = 256, -- Piece leaf key stride per cell: (tile index * cells per tile + cell) * slots + node.
+    LINK_PORTAL_BASE = 1073741824, -- 2^30: portal keys of links, above every triangle portal key; must match navmesh_compile.
+    LINK_PORTAL_TILE_SLOTS = 262144, -- 2^18: link portal keys per tile, one per link record.
+    LINK_PORTAL_SIDE = 4, -- Side under which a leaf lists its link portals; no triangle side has it.
+    LINK_ENTERED_SIDE = 5, -- Side through which a leaf is entered from a link, so that none of its portals is skipped.
+    STEEP_LINK_SLOT_BASE = 4, -- Steep exception slot of a triangle's first link record; slots 1 to 3 are its sides.
+    STEEP_ALLOWED_FLAG = 128, -- Added to a steep exception's from slot when the pair is walkable.
+    STEEP_SLOT_KEY = 256, -- Multiplier of the from slot in a steep exception's pair key.
+    ENDPOINT_LAYER_TOLERANCE = 1, -- Yards between an endpoint's height and a layer piece's floors within which it stands on the piece.
+    MASK_BIT_VALUES = { [0] = 1, 2, 4, 8, 16, 32, 64, 128 }, -- Value of each bit of a mask byte.
+    -- Cell offset of each link direction (1 +X, 2 +Z, 3 -X, 4 -Z), and the reverse of each direction; 0 stays in the cell.
+    LINK_DELTA_X = { 1, 0, -1, 0 },
+    LINK_DELTA_Z = { 0, 1, 0, -1 },
+    LINK_REVERSE = { [0] = 0, 3, 4, 1, 2 },
+    -- Positions along a cell side from its middle outward, short of the corners, where an open side's crossing is sought.
+    EDGE_ORDER = { 7, 8, 6, 9, 5, 10, 4, 11, 3, 12, 2, 13, 1, 14 },
+    -- The triangle type of each sample of a cell, by sampleZ * 16 + sampleX: the lowest type containing its center, so that a
+    -- sample on a diagonal belongs to the lower of its two triangles, as navmesh_compile assigns them.
+    SAMPLE_TRIANGLE = {},
+}
+for sampleZ = 0, SURFACE.LAST_SAMPLE do
+    for sampleX = 0, SURFACE.LAST_SAMPLE do
+        local x, z = sampleX + 0.5 - SURFACE.SAMPLES_PER_CELL / 2, sampleZ + 0.5 - SURFACE.SAMPLES_PER_CELL / 2
+        local absX, absZ = abs(x), abs(z)
+        local triangleType = 3
+        if x >= absZ then
+            triangleType = 0
+        elseif z >= absX then
+            triangleType = 1
+        elseif -x >= absZ then
+            triangleType = 2
+        end
+        SURFACE.SAMPLE_TRIANGLE[sampleZ * SURFACE.SAMPLES_PER_CELL + sampleX] = triangleType
+    end
+end
+
 -- Uphill direction on each side of the unit square, by side + 1: x = base + scale * u and z = base + scale * u for u in [-1, 1).
 local STEEP_DIRECTION_X_BASE = { 1, 0, -1, 0 }
 local STEEP_DIRECTION_X_SCALE = { 0, -1, 0, 1 }
@@ -264,6 +318,13 @@ LibNavMesh.DEBUG = false
 --- @field cellMap string One little-endian uint16 per 2-by-2 cell group: a merged leaf level, or the group's fine record.
 --- @field fineTriangles string Fine records of 16 little-endian uint16 triangle codes.
 --- @field clusterGraph string? Packed cluster entrances and intra-cluster costs for hierarchical search.
+--- @field groupExtras string? Per extended record: four uint16 ground mask numbers, then four uint16 layer cell numbers.
+--- @field groundMasks string? Ground masks of 33 bytes: walkable samples at terrain level, then the open sides of the triangles.
+--- @field layerCells string? Layer cells of 10 bytes: cell, first piece, piece count, first link and link count.
+--- @field layerPieces string? Layer pieces of 6 bytes: mask number and the height range of their floors.
+--- @field layerMasks string? Partial layer piece masks of 32 bytes.
+--- @field layerLinks string? Links of 4 bytes between a cell's nodes and those of the same or a neighboring cell.
+--- @field steepExceptions string? Portal pairs of steep triangles whose walkability differs from the steep rule, by triangle.
 
 --- Stable registration errors returned for generated data.
 --- @alias LibNavMesh.RegisterTileErrorCode
@@ -411,6 +472,22 @@ function LibNavMesh.RegisterTile(tile)
         or type(tile.fineTriangles) ~= "string"
         or #tile.fineTriangles % FINE_RECORD_BYTES ~= 0
         or (tile.clusterGraph ~= nil and (type(tile.clusterGraph) ~= "string" or #tile.clusterGraph < CLUSTER_GRAPH_HEADER_BYTES))
+        or (tile.steepExceptions ~= nil and (type(tile.steepExceptions) ~= "string" or #tile.steepExceptions < 2))
+    -- The surface fields come together or not at all; their records have fixed sizes.
+    local surfaceFields = {
+        groupExtras = SURFACE.GROUP_EXTRA_BYTES,
+        groundMasks = SURFACE.GROUND_MASK_BYTES,
+        layerCells = SURFACE.LAYER_CELL_BYTES,
+        layerPieces = SURFACE.LAYER_PIECE_BYTES,
+        layerMasks = SURFACE.SAMPLE_MASK_BYTES,
+        layerLinks = SURFACE.LAYER_LINK_BYTES,
+    }
+    for field, recordBytes in pairs(surfaceFields) do
+        local value = not invalidTile and tile[field]
+        if value ~= nil and value ~= false and (type(value) ~= "string" or #value % recordBytes ~= 0 or not tile.groupExtras) then
+            invalidTile = true
+        end
+    end
     if invalidTile then
         return nil, "INVALID_ARGUMENT", "tile metadata or packed data does not match schema version " .. TILE_SCHEMA_VERSION
     end
@@ -433,6 +510,13 @@ function LibNavMesh.RegisterTile(tile)
             and existing.cellMap == tile.cellMap
             and existing.fineTriangles == tile.fineTriangles
             and existing.clusterGraph == tile.clusterGraph
+            and existing.groupExtras == tile.groupExtras
+            and existing.groundMasks == tile.groundMasks
+            and existing.layerCells == tile.layerCells
+            and existing.layerPieces == tile.layerPieces
+            and existing.layerMasks == tile.layerMasks
+            and existing.layerLinks == tile.layerLinks
+            and existing.steepExceptions == tile.steepExceptions
         if identical then
             return true
         end
@@ -467,6 +551,7 @@ end
 --- @field mapID integer Exported map coordinate-space ID.
 --- @field worldX number Planar world coordinate on WoW's vertical-on-map axis.
 --- @field worldY number Planar world coordinate on WoW's horizontal-on-map axis; not elevation.
+--- @field worldZ number? Optional elevation in yards, which picks the floor at a route endpoint where floors overlap; waypoints omit it.
 
 --- Ordered positions from a path origin to its destination.
 --- @alias LibNavMesh.Waypoints LibNavMesh.WorldPosition[]
@@ -572,6 +657,7 @@ local function IsValidWorldPosition(worldPosition)
         and worldPosition.mapID == floor(worldPosition.mapID)
         and IsFiniteNumber(worldPosition.worldX)
         and IsFiniteNumber(worldPosition.worldY)
+        and (worldPosition.worldZ == nil or IsFiniteNumber(worldPosition.worldZ))
 end
 
 --- Validate and copy the current waypoints for display.
@@ -1214,6 +1300,974 @@ function LibNavMesh.ClearDestination()
 end
 
 ------------------------------------------------------------------------------------------------------------------------
+-- Walkable surfaces
+------------------------------------------------------------------------------------------------------------------------
+
+-- Ground masks, layer pieces and links, read from the tiles where the search needs them. The functions live in one table,
+-- since the main chunk is near Lua 5.1's limit of 200 locals; none of them runs per node of a search.
+local Surface = {}
+
+--- Return a fine cell's ground mask and layer cell.
+--- @param tile LibNavMesh.CompiledTile Compiled tile.
+--- @param cellX integer Fine cell X.
+--- @param cellZ integer Fine cell Z.
+--- @return integer maskNumber 1-based record in groundMasks, or 0 when every sample of the cell's present triangles is walkable.
+--- @return integer layerNumber 1-based record in layerCells, or 0 when the cell has no layer piece or link.
+function Surface.GetCellSurface(tile, cellX, cellZ)
+    local groupExtras = tile.groupExtras
+    if not groupExtras then
+        return 0, 0
+    end
+    local oddX, oddZ = cellX % 2, cellZ % 2
+    local offset = (cellZ - oddZ) * TILE_GROUPS_PER_AXIS + cellX - oddX
+    local low, high = byte(tile.cellMap, offset + 1, offset + 2)
+    local record = low + high * 256 - CELL_MAP_FINE_BASE
+    if record < 0 or record * SURFACE.GROUP_EXTRA_BYTES >= #groupExtras then
+        return 0, 0
+    end
+    offset = record * SURFACE.GROUP_EXTRA_BYTES + (oddZ * 2 + oddX) * 2
+    local maskLow, maskHigh = byte(groupExtras, offset + 1, offset + 2)
+    local layerLow, layerHigh = byte(groupExtras, offset + 9, offset + 10)
+    return maskLow + maskHigh * 256, layerLow + layerHigh * 256
+end
+
+--- Test one sample of a sample mask.
+--- @param data string Packed masks.
+--- @param offset integer Zero-based byte offset of the mask.
+--- @param sample integer Sample of the cell, sampleZ * 16 + sampleX.
+--- @return boolean set Whether the mask holds the sample.
+function Surface.MaskHas(data, offset, sample)
+    local sampleX = sample % SURFACE.SAMPLES_PER_CELL
+    local value = byte(data, offset + (sample - sampleX) / 8 + (sampleX - sampleX % 8) / 8 + 1)
+    local bit = SURFACE.MASK_BIT_VALUES[sampleX % 8]
+    return value % (bit + bit) >= bit
+end
+
+--- Read a layer cell record.
+--- @param tile LibNavMesh.CompiledTile Compiled tile.
+--- @param layerNumber integer 1-based record in layerCells.
+--- @return integer firstPiece Zero-based index of the cell's first piece in layerPieces.
+--- @return integer pieceCount Pieces of the cell.
+--- @return integer firstLink Zero-based index of the cell's first link in layerLinks.
+--- @return integer linkCount Links of the cell.
+--- @return integer cell The cell, cellZ * 128 + cellX.
+function Surface.ReadLayerCell(tile, layerNumber)
+    local offset = (layerNumber - 1) * SURFACE.LAYER_CELL_BYTES
+    local cellLow, cellHigh, pieceLow, pieceHigh, pieceCount, link1, link2, link3, countLow, countHigh = byte(tile.layerCells, offset + 1, offset + 10)
+    return pieceLow + pieceHigh * 256, pieceCount, link1 + link2 * 256 + link3 * 65536, countLow + countHigh * 256, cellLow + cellHigh * 256
+end
+
+--- Read a link record.
+--- @param tile LibNavMesh.CompiledTile Compiled tile.
+--- @param linkIndex integer Zero-based index in layerLinks.
+--- @return integer source Source node in the link's cell.
+--- @return integer direction 0 within the cell, else 1 +X, 2 +Z, 3 -X or 4 -Z.
+--- @return integer target Target node in the target cell.
+--- @return integer sample Source-side sample where the link crosses.
+function Surface.ReadLink(tile, linkIndex)
+    local source, low, high, sample = byte(tile.layerLinks, linkIndex * SURFACE.LAYER_LINK_BYTES + 1, linkIndex * SURFACE.LAYER_LINK_BYTES + 4)
+    local packed = low + high * 256
+    local direction = packed % 8
+    return source, direction, (packed - direction) / 8, sample
+end
+
+--- Return a layer piece's mask and height range.
+--- @param tile LibNavMesh.CompiledTile Compiled tile.
+--- @param pieceIndex integer Zero-based index in layerPieces.
+--- @return integer? maskOffset Zero-based byte offset of its mask in layerMasks, or nil when it holds every sample of its cell.
+--- @return number low Lowest floor height in yards.
+--- @return number high Highest floor height in yards.
+function Surface.GetPiece(tile, pieceIndex)
+    local maskLow, maskHigh, lowLow, lowHigh, highLow, highHigh = byte(tile.layerPieces, pieceIndex * SURFACE.LAYER_PIECE_BYTES + 1,
+        pieceIndex * SURFACE.LAYER_PIECE_BYTES + 6)
+    local maskNumber, low, high = maskLow + maskHigh * 256, lowLow + lowHigh * 256, highLow + highHigh * 256
+    if low >= 32768 then
+        low = low - 65536
+    end
+    if high >= 32768 then
+        high = high - 65536
+    end
+    return maskNumber > 0 and (maskNumber - 1) * SURFACE.SAMPLE_MASK_BYTES or nil, low * SURFACE.HEIGHT_SCALE, high * SURFACE.HEIGHT_SCALE
+end
+
+--- Test whether a layer piece holds a sample of its cell.
+--- @param tile LibNavMesh.CompiledTile Compiled tile.
+--- @param pieceIndex integer Zero-based index in layerPieces.
+--- @param sample integer Sample of the cell.
+--- @return boolean holds Whether the piece has a floor at the sample.
+function Surface.PieceHas(tile, pieceIndex, sample)
+    local maskOffset = Surface.GetPiece(tile, pieceIndex)
+    return not maskOffset or Surface.MaskHas(tile.layerMasks, maskOffset, sample)
+end
+
+--- Return the leaf key of a cell's node: a ground triangle (0 to 3) or a layer piece (4 and up).
+--- @param tileIndex integer Tile index, tileY * 64 + tileX.
+--- @param cellX integer Fine cell X.
+--- @param cellZ integer Fine cell Z.
+--- @param node integer Node in the cell.
+--- @return integer leafKey Leaf key.
+function Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, node)
+    local cell = cellZ * TILE_CELLS_PER_AXIS + cellX
+    if node < SURFACE.NODE_BASE then
+        return tileIndex * TILE_TRIANGLE_SLOTS + node * TILE_TRIANGLES_PER_TYPE + cell
+    end
+    return SURFACE.PIECE_LEAF_BASE + (tileIndex * TILE_TRIANGLES_PER_TYPE + cell) * SURFACE.PIECE_LEAF_NODE_SLOTS + node
+end
+
+--- Split a leaf key into its tile, origin cell and node.
+--- @param leafKey integer Triangle or layer piece leaf key.
+--- @return integer tileIndex Tile index.
+--- @return integer cellX Origin cell X.
+--- @return integer cellZ Origin cell Z.
+--- @return integer node Triangle type, or the layer piece's node.
+function Surface.DecodeLeafKey(leafKey)
+    local cell, node, tileIndex
+    if leafKey >= SURFACE.PIECE_LEAF_BASE then
+        local rest = leafKey - SURFACE.PIECE_LEAF_BASE
+        node = rest % SURFACE.PIECE_LEAF_NODE_SLOTS
+        local tileCell = (rest - node) / SURFACE.PIECE_LEAF_NODE_SLOTS
+        cell = tileCell % TILE_TRIANGLES_PER_TYPE
+        tileIndex = (tileCell - cell) / TILE_TRIANGLES_PER_TYPE
+    else
+        local triangleID = leafKey % TILE_TRIANGLE_SLOTS
+        tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
+        cell = triangleID % TILE_TRIANGLES_PER_TYPE
+        node = (triangleID - cell) / TILE_TRIANGLES_PER_TYPE
+    end
+    local cellX = cell % TILE_CELLS_PER_AXIS
+    return tileIndex, cellX, (cell - cellX) / TILE_CELLS_PER_AXIS, node
+end
+
+--- Return the global cluster index of a leaf, by its origin cell.
+--- @param leafKey integer Triangle or layer piece leaf key.
+--- @return integer cluster Global cluster index.
+function Surface.GetLeafCluster(leafKey)
+    local tileIndex, cellX, cellZ = Surface.DecodeLeafKey(leafKey)
+    return tileIndex * CLUSTERS_PER_TILE + (cellZ - cellZ % CLUSTER_CELLS) / CLUSTER_CELLS * CLUSTERS_PER_AXIS
+        + (cellX - cellX % CLUSTER_CELLS) / CLUSTER_CELLS
+end
+
+--- Return the cell a link points to, crossing into the neighboring tile at a tile edge.
+--- @param tiles table<integer, LibNavMesh.CompiledTile> Map tiles by tile index.
+--- @param tile LibNavMesh.CompiledTile Tile of the link's cell.
+--- @param tileIndex integer Its tile index.
+--- @param cellX integer The link's cell X.
+--- @param cellZ integer The link's cell Z.
+--- @param direction integer Link direction.
+--- @return LibNavMesh.CompiledTile? targetTile Tile of the target cell, or nil when it is not registered.
+--- @return integer targetTileIndex Its tile index.
+--- @return integer targetCellX Target cell X.
+--- @return integer targetCellZ Target cell Z.
+function Surface.GetLinkTarget(tiles, tile, tileIndex, cellX, cellZ, direction)
+    if direction == 0 then
+        return tile, tileIndex, cellX, cellZ
+    end
+    local deltaX, deltaZ = SURFACE.LINK_DELTA_X[direction], SURFACE.LINK_DELTA_Z[direction]
+    cellX, cellZ = cellX + deltaX, cellZ + deltaZ
+    if cellX < 0 or cellX > TILE_LAST_CELL or cellZ < 0 or cellZ > TILE_LAST_CELL then
+        -- Increasing grid X is decreasing tileY; increasing grid Z is decreasing tileX.
+        local tileY, tileX = tile.tileY - deltaX, tile.tileX - deltaZ
+        if tileY < 0 or tileY >= WORLD_TILES_PER_AXIS or tileX < 0 or tileX >= WORLD_TILES_PER_AXIS then
+            return nil, 0, 0, 0
+        end
+        tileIndex = tileY * WORLD_TILES_PER_AXIS + tileX
+        tile = tiles[tileIndex]
+        cellX, cellZ = cellX % TILE_CELLS_PER_AXIS, cellZ % TILE_CELLS_PER_AXIS
+    end
+    return tile, tileIndex, cellX, cellZ
+end
+
+--- Find a cell's link record from one node to another.
+--- @param tile LibNavMesh.CompiledTile Compiled tile.
+--- @param cellX integer Fine cell X.
+--- @param cellZ integer Fine cell Z.
+--- @param source integer Source node.
+--- @param direction integer Link direction.
+--- @param target integer Target node.
+--- @return integer? linkIndex Zero-based index in layerLinks, or nil when the cell holds no such link.
+function Surface.FindLink(tile, cellX, cellZ, source, direction, target)
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    if layerNumber == 0 then
+        return nil
+    end
+    local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
+    local packed = direction + target * 8
+    local layerLinks = tile.layerLinks
+    for linkIndex = firstLink, firstLink + linkCount - 1 do
+        local offset = linkIndex * SURFACE.LAYER_LINK_BYTES
+        local linkSource, low, high = byte(layerLinks, offset + 1, offset + 3)
+        if linkSource == source and low + high * 256 == packed then
+            return linkIndex
+        end
+    end
+    return nil
+end
+
+--- Return where a link crosses: between the centers of its two samples, as navmesh_compile places its portal.
+--- @param tile LibNavMesh.CompiledTile Tile of the link's cell.
+--- @param cellX integer The link's cell X.
+--- @param cellZ integer The link's cell Z.
+--- @param linkIndex integer Zero-based index in layerLinks.
+--- @return number worldX Crossing on the vertical-on-map axis.
+--- @return number worldY Crossing on the horizontal-on-map axis.
+--- @return integer sample The link's sample in its cell.
+--- @return integer otherSample The other sample, in the target cell.
+function Surface.GetLinkCrossing(tile, cellX, cellZ, linkIndex)
+    local source, direction, target, sample = Surface.ReadLink(tile, linkIndex)
+    local localX = sample % SURFACE.SAMPLES_PER_CELL
+    local localZ = (sample - localX) / SURFACE.SAMPLES_PER_CELL
+    local sampleX = cellX * SURFACE.SAMPLES_PER_CELL + localX + 0.5
+    local sampleZ = cellZ * SURFACE.SAMPLES_PER_CELL + localZ + 0.5
+    local otherSample = sample
+    if direction > 0 then
+        local deltaX, deltaZ = SURFACE.LINK_DELTA_X[direction], SURFACE.LINK_DELTA_Z[direction]
+        sampleX, sampleZ = sampleX + deltaX * 0.5, sampleZ + deltaZ * 0.5
+        otherSample = (localZ + deltaZ) % SURFACE.SAMPLES_PER_CELL * SURFACE.SAMPLES_PER_CELL + (localX + deltaX) % SURFACE.SAMPLES_PER_CELL
+    else
+        -- Within a cell, the other sample is the one the target's record names.
+        local other = Surface.FindLink(tile, cellX, cellZ, target, 0, source)
+        if other then
+            local _, _, _, reverseSample = Surface.ReadLink(tile, other)
+            local otherX = reverseSample % SURFACE.SAMPLES_PER_CELL
+            sampleX = sampleX + (otherX - localX) * 0.5
+            sampleZ = sampleZ + ((reverseSample - otherX) / SURFACE.SAMPLES_PER_CELL - localZ) * 0.5
+            otherSample = reverseSample
+        end
+    end
+    return tile.originZ + sampleZ * SURFACE.STEP, tile.originX + sampleX * SURFACE.STEP, sample, otherSample
+end
+
+--- Register a link's portal with the query, given the record held by one of its nodes, and return its key.
+--- The portal is named by its owner's record: the piece's, or the lower-keyed piece's when both nodes are pieces.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param tile LibNavMesh.CompiledTile Tile of the record's cell.
+--- @param tileIndex integer Its tile index.
+--- @param cellX integer The record's cell X.
+--- @param cellZ integer The record's cell Z.
+--- @param linkIndex integer Zero-based index of the record in layerLinks.
+--- @param sourceLeafKey integer Leaf of the record's source node.
+--- @return integer? portalKey Link portal key, or nil when the target cell is not registered.
+function Surface.RegisterLinkPortal(context, tile, tileIndex, cellX, cellZ, linkIndex, sourceLeafKey)
+    local source, direction, target = Surface.ReadLink(tile, linkIndex)
+    local targetTile, targetTileIndex, targetCellX, targetCellZ = Surface.GetLinkTarget(context.tiles, tile, tileIndex, cellX, cellZ, direction)
+    if not targetTile then
+        return nil
+    end
+    local targetLeafKey = Surface.GetNodeLeafKey(targetTileIndex, targetCellX, targetCellZ, target)
+    local ownerTile, ownerTileIndex, ownerCellX, ownerCellZ, ownerIndex = tile, tileIndex, cellX, cellZ, linkIndex
+    local ownerLeafKey, otherLeafKey = sourceLeafKey, targetLeafKey
+    if source < SURFACE.NODE_BASE or (target >= SURFACE.NODE_BASE and targetLeafKey < sourceLeafKey) then
+        ownerIndex = Surface.FindLink(targetTile, targetCellX, targetCellZ, target, SURFACE.LINK_REVERSE[direction], source)
+        if not ownerIndex then
+            return nil
+        end
+        ownerTile, ownerTileIndex, ownerCellX, ownerCellZ = targetTile, targetTileIndex, targetCellX, targetCellZ
+        ownerLeafKey, otherLeafKey = targetLeafKey, sourceLeafKey
+    end
+    local portalKey = SURFACE.LINK_PORTAL_BASE + ownerTileIndex * SURFACE.LINK_PORTAL_TILE_SLOTS + ownerIndex
+    if not context.portalB[portalKey] then
+        local worldX, worldY, sample, otherSample = Surface.GetLinkCrossing(ownerTile, ownerCellX, ownerCellZ, ownerIndex)
+        context.portalX[portalKey], context.portalY[portalKey] = worldX, worldY
+        context.crossings[portalKey] = { worldX, worldY, sample, otherSample }
+        context.portalA[portalKey] = ownerLeafKey
+        context.portalB[portalKey] = otherLeafKey * PORTAL_SIDE_SLOTS
+    end
+    return portalKey
+end
+
+--- Register a link portal known only by its key, as a cluster graph names it.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param portalKey integer Link portal key.
+--- @return boolean known Whether the portal exists in the loaded tiles.
+function Surface.ResolveLinkPortal(context, portalKey)
+    if context.portalB[portalKey] then
+        return true
+    end
+    local rest = portalKey - SURFACE.LINK_PORTAL_BASE
+    local linkIndex = rest % SURFACE.LINK_PORTAL_TILE_SLOTS
+    local tileIndex = (rest - linkIndex) / SURFACE.LINK_PORTAL_TILE_SLOTS
+    local tile = context.tiles[tileIndex]
+    local layerCells = tile and tile.layerCells
+    if not layerCells then
+        return false
+    end
+
+    -- Links are stored by layer cell, so the record's cell is the last layer cell whose first link is not past it.
+    local low, high = 1, #layerCells / SURFACE.LAYER_CELL_BYTES
+    while low < high do
+        local span = high - low
+        local middle = high - (span - span % 2) / 2
+        local _, _, firstLink = Surface.ReadLayerCell(tile, middle)
+        if firstLink <= linkIndex then
+            low = middle
+        else
+            high = middle - 1
+        end
+    end
+    local _, _, _, _, cell = Surface.ReadLayerCell(tile, low)
+    local cellX = cell % TILE_CELLS_PER_AXIS
+    local cellZ = (cell - cellX) / TILE_CELLS_PER_AXIS
+    local source = Surface.ReadLink(tile, linkIndex)
+    Surface.RegisterLinkPortal(context, tile, tileIndex, cellX, cellZ, linkIndex, Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, source))
+    return context.portalB[portalKey] ~= nil
+end
+
+--- Return the samples of a masked triangle's largest walkable piece, the one the compiler opens sides for.
+--- Pieces are numbered from their first sample in sample order, and the first of the largest is taken, as navmesh_compile does.
+--- @param context LibNavMesh.SearchContext Query state, whose majorPieces cache the result.
+--- @param leafKey integer Fine triangle leaf.
+--- @return table<integer, boolean>? piece Samples of the piece, or nil when the triangle's cell has no ground mask.
+function Surface.GetMajorPiece(context, leafKey)
+    local cached = context.majorPieces[leafKey]
+    if cached ~= nil then
+        return cached or nil
+    end
+    local tileIndex, cellX, cellZ, triangleType = Surface.DecodeLeafKey(leafKey)
+    local tile = context.tiles[tileIndex]
+    local maskNumber = tile and Surface.GetCellSurface(tile, cellX, cellZ) or 0
+    if maskNumber == 0 then
+        context.majorPieces[leafKey] = false
+        return nil
+    end
+
+    local data, offset = tile.groundMasks, (maskNumber - 1) * SURFACE.GROUND_MASK_BYTES
+    local side, sampleTriangle = SURFACE.SAMPLES_PER_CELL, SURFACE.SAMPLE_TRIANGLE
+    local pieceOf, stack = {}, {}
+    local best, bestSize = nil, 0
+    for start = 0, side * side - 1 do
+        if sampleTriangle[start] == triangleType and not pieceOf[start] and Surface.MaskHas(data, offset, start) then
+            pieceOf[start] = start
+            stack[1] = start
+            local top, size = 1, 0
+            while top > 0 do
+                local sample = stack[top]
+                top = top - 1
+                size = size + 1
+                local sampleX = sample % side
+                local sampleZ = (sample - sampleX) / side
+                for direction = 1, 4 do
+                    local x, z = sampleX + SURFACE.LINK_DELTA_X[direction], sampleZ + SURFACE.LINK_DELTA_Z[direction]
+                    local next = z * side + x
+                    if x >= 0 and x < side and z >= 0 and z < side and sampleTriangle[next] == triangleType and not pieceOf[next]
+                        and Surface.MaskHas(data, offset, next) then
+                        pieceOf[next] = start
+                        top = top + 1
+                        stack[top] = next
+                    end
+                end
+            end
+            if size > bestSize then
+                best, bestSize = start, size
+            end
+        end
+    end
+    local piece = {}
+    for sample, root in pairs(pieceOf) do
+        if root == best then
+            piece[sample] = true
+        end
+    end
+    context.majorPieces[leafKey] = piece
+    return piece
+end
+
+--- Return the sample at position k along one side of a cell.
+--- @param side integer Cell side: 0 +X, 1 +Z, 2 -X, 3 -Z.
+--- @param k integer Position along the side, 0 to 15.
+--- @return integer sample Sample of the cell.
+function Surface.GetEdgeSample(side, k)
+    local last = SURFACE.LAST_SAMPLE
+    if side == 0 then
+        return k * SURFACE.SAMPLES_PER_CELL + last
+    elseif side == 1 then
+        return last * SURFACE.SAMPLES_PER_CELL + k
+    elseif side == 2 then
+        return k * SURFACE.SAMPLES_PER_CELL
+    end
+    return k
+end
+
+--- Return where a route crosses a triangle side: its midpoint, or on a side of a masked cell, the boundary between the two
+--- facing samples nearest the midpoint that lie in both triangles' largest pieces, the pieces the compiler opened the side for.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param portalKey integer Registered triangle portal key.
+--- @return number worldX Crossing on the vertical-on-map axis.
+--- @return number worldY Crossing on the horizontal-on-map axis.
+--- @return integer? ownerSample Sample of the owner's cell next to the crossing, when the crossing is not the midpoint.
+--- @return integer? otherSample Sample of the other leaf's cell next to the crossing.
+function Surface.GetPortalCrossing(context, portalKey)
+    local cached = context.crossings[portalKey]
+    if cached then
+        return cached[1], cached[2], cached[3], cached[4]
+    end
+    local worldX, worldY = context.portalX[portalKey], context.portalY[portalKey]
+    local side = portalKey % PORTAL_SIDE_SLOTS
+    local ownerKey = (portalKey - side) / PORTAL_SIDE_SLOTS
+    local other = context.portalB[portalKey]
+    local otherKey = (other - other % PORTAL_SIDE_SLOTS) / PORTAL_SIDE_SLOTS
+    local tileIndex, cellX, cellZ, ownerType = Surface.DecodeLeafKey(ownerKey)
+    local otherTileIndex, otherCellX, otherCellZ, otherType = Surface.DecodeLeafKey(otherKey)
+    local tile, otherTile = context.tiles[tileIndex], context.tiles[otherTileIndex]
+    local _, _, _, size = GetAdaptiveCell(tile, cellX, cellZ)
+    local _, _, _, otherSize = GetAdaptiveCell(otherTile, otherCellX, otherCellZ)
+    local ownerPiece = size == 1 and Surface.GetMajorPiece(context, ownerKey) or nil
+    local otherPiece = otherSize == 1 and Surface.GetMajorPiece(context, otherKey) or nil
+    local ownerSample, otherSample
+    if ownerPiece or otherPiece then
+        local cellSide = SURFACE.SAMPLES_PER_CELL
+        local entry = FIND_PATH_NEIGHBORS[ownerType + 1][side]
+        if entry[2] ~= 0 or entry[3] ~= 0 then
+            -- The owner is the smaller leaf, so a masked side is a fine cell's: cross at the first open position from its middle.
+            for _, k in ipairs(SURFACE.EDGE_ORDER) do
+                local sample = Surface.GetEdgeSample(ownerType, k)
+                local facing = Surface.GetEdgeSample((ownerType + 2) % 4, k)
+                if (not ownerPiece or ownerPiece[sample]) and (not otherPiece or otherPiece[facing]) then
+                    ownerSample, otherSample = sample, facing
+                    break
+                end
+            end
+            if ownerSample then
+                local localX = ownerSample % cellSide
+                local localZ = (ownerSample - localX) / cellSide
+                local sampleX = cellX * cellSide + localX + 0.5 + entry[2] * 0.5
+                local sampleZ = cellZ * cellSide + localZ + 0.5 + entry[3] * 0.5
+                worldX, worldY = tile.originZ + sampleZ * SURFACE.STEP, tile.originX + sampleX * SURFACE.STEP
+            end
+        elseif ownerPiece and otherPiece then
+            -- Within a cell, take the neighboring samples of the two triangles nearest the midpoint of their shared half-diagonal.
+            local middleX = (worldY - tile.originX) / SURFACE.STEP - cellX * cellSide
+            local middleZ = (worldX - tile.originZ) / SURFACE.STEP - cellZ * cellSide
+            local bestDistance = huge
+            for sample = 0, cellSide * cellSide - 1 do
+                if ownerPiece[sample] then
+                    local sampleX = sample % cellSide
+                    local sampleZ = (sample - sampleX) / cellSide
+                    for direction = 1, 4 do
+                        local x, z = sampleX + SURFACE.LINK_DELTA_X[direction], sampleZ + SURFACE.LINK_DELTA_Z[direction]
+                        local facing = z * cellSide + x
+                        if x >= 0 and x < cellSide and z >= 0 and z < cellSide and otherPiece[facing] then
+                            local deltaX, deltaZ = (sampleX + x) / 2 + 0.5 - middleX, (sampleZ + z) / 2 + 0.5 - middleZ
+                            local distance = deltaX * deltaX + deltaZ * deltaZ
+                            if distance < bestDistance then
+                                bestDistance, ownerSample, otherSample = distance, sample, facing
+                            end
+                        end
+                    end
+                end
+            end
+            if ownerSample then
+                local ownerX, otherX = ownerSample % cellSide, otherSample % cellSide
+                local sampleX = cellX * cellSide + (ownerX + otherX) / 2 + 0.5
+                local sampleZ = cellZ * cellSide + ((ownerSample - ownerX) + (otherSample - otherX)) / cellSide / 2 + 0.5
+                worldX, worldY = tile.originZ + sampleZ * SURFACE.STEP, tile.originX + sampleX * SURFACE.STEP
+            end
+        end
+    end
+    context.crossings[portalKey] = { worldX, worldY, ownerSample, otherSample }
+    return worldX, worldY, ownerSample, otherSample
+end
+
+--- Return the samples of its cell that a fine leaf holds, and its uphill direction.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Fine triangle or layer piece leaf.
+--- @return table<integer, boolean>? held Whether the leaf holds each sample, or nil for a coarse or unloaded leaf.
+--- @return number gradientX Uphill direction along sample X on a steep triangle, else zero.
+--- @return number gradientZ Uphill direction along sample Z on a steep triangle, else zero.
+function Surface.GetLeafSamples(context, leafKey)
+    local tileIndex, cellX, cellZ, node = Surface.DecodeLeafKey(leafKey)
+    local tile = context.tiles[tileIndex]
+    local side = SURFACE.SAMPLES_PER_CELL
+    local held = {}
+    local gradientX, gradientZ = 0, 0
+    if not tile then
+        return nil, 0, 0
+    elseif leafKey >= SURFACE.PIECE_LEAF_BASE then
+        local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+        local firstPiece = Surface.ReadLayerCell(tile, layerNumber)
+        for sample = 0, side * side - 1 do
+            held[sample] = Surface.PieceHas(tile, firstPiece + node - SURFACE.NODE_BASE, sample)
+        end
+    else
+        local _, _, _, size = GetAdaptiveCell(tile, cellX, cellZ)
+        if size ~= 1 then
+            return nil, 0, 0
+        end
+        local maskNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+        for sample = 0, side * side - 1 do
+            held[sample] = SURFACE.SAMPLE_TRIANGLE[sample] == node
+                and (maskNumber == 0 or Surface.MaskHas(tile.groundMasks, (maskNumber - 1) * SURFACE.GROUND_MASK_BYTES, sample))
+        end
+        local code = GetLeafCode(tile, leafKey % TILE_TRIANGLE_SLOTS)
+        if code and code >= TRIANGLE_STEEP_BASE then
+            gradientX, gradientZ = DecodeSteepDirection(code)
+        end
+    end
+    return held, gradientX, gradientZ
+end
+
+--- Return the sample a fine leaf holds nearest to a point.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Fine triangle or layer piece leaf.
+--- @param worldX number Point on the vertical-on-map axis.
+--- @param worldY number Point on the horizontal-on-map axis.
+--- @return integer? sample Nearest held sample of the leaf's cell, or nil when the leaf holds none.
+function Surface.GetNearestLeafSample(context, leafKey, worldX, worldY)
+    local held = Surface.GetLeafSamples(context, leafKey)
+    if not held then
+        return nil
+    end
+    local tileIndex, cellX, cellZ = Surface.DecodeLeafKey(leafKey)
+    local tile = context.tiles[tileIndex]
+    local side = SURFACE.SAMPLES_PER_CELL
+    local pointX = (worldY - tile.originX) / SURFACE.STEP - cellX * side
+    local pointZ = (worldX - tile.originZ) / SURFACE.STEP - cellZ * side
+    local best, bestDistance = nil, huge
+    for sample = 0, side * side - 1 do
+        if held[sample] then
+            local sampleX = sample % side
+            local deltaX, deltaZ = sampleX + 0.5 - pointX, (sample - sampleX) / side + 0.5 - pointZ
+            local distance = deltaX * deltaX + deltaZ * deltaZ
+            if distance < bestDistance then
+                best, bestDistance = sample, distance
+            end
+        end
+    end
+    return best
+end
+
+--- Return the center of a sample of a leaf's cell.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Fine triangle or layer piece leaf.
+--- @param sample integer Sample of the leaf's cell.
+--- @return number worldX Center on the vertical-on-map axis.
+--- @return number worldY Center on the horizontal-on-map axis.
+function Surface.GetSampleCenter(context, leafKey, sample)
+    local tileIndex, cellX, cellZ = Surface.DecodeLeafKey(leafKey)
+    local tile = context.tiles[tileIndex]
+    local side = SURFACE.SAMPLES_PER_CELL
+    local sampleX = sample % side
+    return tile.originZ + (cellZ * side + (sample - sampleX) / side + 0.5) * SURFACE.STEP, tile.originX + (cellX * side + sampleX + 0.5) * SURFACE.STEP
+end
+
+--- Find a walk over the samples one fine leaf holds, from any of some start samples to any of some end samples, moving between
+--- neighboring samples, diagonally only past two held samples, and on a steep triangle never uphill.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Fine triangle or layer piece leaf.
+--- @param starts table<integer, boolean> Samples of the leaf's cell the walk may start from.
+--- @param ends table<integer, boolean> Samples of the leaf's cell the walk may end at.
+--- @param banned table<integer, boolean> Steps not to take, by sample * 256 + next sample.
+--- @return integer[]? samples Samples from a start to an end, or nil when none connects them.
+function Surface.SearchLeafSamples(context, leafKey, starts, ends, banned)
+    local held, gradientX, gradientZ = Surface.GetLeafSamples(context, leafKey)
+    if not held then
+        return nil
+    end
+    local side = SURFACE.SAMPLES_PER_CELL
+
+    local parent, queue, head, reached = {}, {}, 1, nil
+    for sample in pairs(starts) do
+        if held[sample] then
+            parent[sample] = false
+            queue[#queue + 1] = sample
+        end
+    end
+    sort(queue)
+    while queue[head] and not reached do
+        local sample = queue[head]
+        head = head + 1
+        if ends[sample] then
+            reached = sample
+        else
+            local sampleX = sample % side
+            local sampleZ = (sample - sampleX) / side
+            for deltaZ = -1, 1 do
+                for deltaX = -1, 1 do
+                    local x, z = sampleX + deltaX, sampleZ + deltaZ
+                    local next = z * side + x
+                    local inside = (deltaX ~= 0 or deltaZ ~= 0) and x >= 0 and x < side and z >= 0 and z < side
+                    if inside and held[next] and parent[next] == nil and gradientX * deltaX + gradientZ * deltaZ <= 0
+                        and (deltaX == 0 or deltaZ == 0 or (held[sampleZ * side + x] and held[z * side + sampleX]))
+                        and not banned[sample * 256 + next] then
+                        parent[next] = sample
+                        queue[#queue + 1] = next
+                    end
+                end
+            end
+        end
+    end
+    if not reached then
+        return nil
+    end
+    local reversed, sample = {}, reached
+    while sample do
+        reversed[#reversed + 1] = sample
+        sample = parent[sample]
+    end
+    local samples = {}
+    for index = #reversed, 1, -1 do
+        samples[#samples + 1] = reversed[index]
+    end
+    return samples
+end
+
+--- Walk a hop across one fine leaf that a straight segment cannot: from its start point to a sample center it reaches
+--- straight, over neighboring samples, and straight from a last sample center to its end point. Every segment of the walk passes
+--- Surface.IsRouteSegmentWalkable, so what it returns is walkable as verification checks it.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Fine triangle or layer piece leaf the hop crosses.
+--- @param from LibNavMesh.RoutePoint Hop start; its outSurface is the leaf's surface.
+--- @param to LibNavMesh.RoutePoint Hop end.
+--- @param startSample integer? Sample of the leaf next to the start, when known.
+--- @param endSample integer? Sample of the leaf next to the end, when known.
+--- @return LibNavMesh.RoutePoint[]? points Points strictly between the start and the end, or nil when no walk exists.
+function Surface.WalkLeaf(context, leafKey, from, to, startSample, endSample)
+    local held = Surface.GetLeafSamples(context, leafKey)
+    startSample = startSample or Surface.GetNearestLeafSample(context, leafKey, from.worldX, from.worldY)
+    endSample = endSample or Surface.GetNearestLeafSample(context, leafKey, to.worldX, to.worldY)
+    if not held or not startSample or not endSample then
+        return nil
+    end
+    local side, last, radius = SURFACE.SAMPLES_PER_CELL, SURFACE.LAST_SAMPLE, SURFACE.WALK_LINK_RADIUS
+    local surface = from.outSurface
+    local points = {} --- @type table<integer, LibNavMesh.RoutePoint>
+    local function GetPoint(sample)
+        local point = points[sample]
+        if not point then
+            local worldX, worldY = Surface.GetSampleCenter(context, leafKey, sample)
+            point = { worldX = worldX, worldY = worldY, inSurface = surface, outSurface = surface }
+            points[sample] = point
+        end
+        return point
+    end
+
+    -- The samples near each end that it reaches in a straight, walkable segment.
+    local function CollectLinked(center, isStart)
+        local linked = {}
+        local centerX = center % side
+        local centerZ = (center - centerX) / side
+        for z = centerZ - radius, centerZ + radius do
+            for x = centerX - radius, centerX + radius do
+                local sample = z * side + x
+                if x >= 0 and x <= last and z >= 0 and z <= last and held[sample] then
+                    if isStart and Surface.IsRouteSegmentWalkable(context, from, GetPoint(sample))
+                        or not isStart and Surface.IsRouteSegmentWalkable(context, GetPoint(sample), to) then
+                        linked[sample] = true
+                    end
+                end
+            end
+        end
+        return linked
+    end
+    local starts, ends = CollectLinked(startSample, true), CollectLinked(endSample, false)
+
+    -- A step between sample centers that fails the segment check is banned, and the walk sought again.
+    local banned = {}
+    while true do
+        local samples = Surface.SearchLeafSamples(context, leafKey, starts, ends, banned)
+        if not samples then
+            return nil
+        end
+        local failed = false
+        for index = 2, #samples do
+            local previous, sample = samples[index - 1], samples[index]
+            if not Surface.IsRouteSegmentWalkable(context, GetPoint(previous), GetPoint(sample)) then
+                banned[previous * 256 + sample] = true
+                failed = true
+                break
+            end
+        end
+        if not failed then
+            local walk = {}
+            for index = 1, #samples do
+                walk[index] = GetPoint(samples[index])
+            end
+            return walk
+        end
+    end
+end
+
+--- Find the steep exceptions of a triangle in a tile's steepExceptions field.
+--- @param data string The tile's steepExceptions field.
+--- @param triangleID integer Canonical triangle ID.
+--- @return integer|false offset Zero-based byte offset of the triangle's pair count, or false when it has none.
+function Surface.FindSteepExceptions(data, triangleID)
+    local countLow, countHigh = byte(data, 1, 2)
+    local low, high = 0, countLow + countHigh * 256 - 1
+    while low <= high do
+        local span = high - low
+        local middle = low + (span - span % 2) / 2
+        local idLow, idHigh, offsetLow, offsetHigh = byte(data, 3 + middle * 4, 6 + middle * 4)
+        local id = idLow + idHigh * 256
+        if id == triangleID then
+            return offsetLow + offsetHigh * 256
+        elseif id < triangleID then
+            low = middle + 1
+        else
+            high = middle - 1
+        end
+    end
+    return false
+end
+
+--- Decode a steep leaf's exceptions once its portals are enumerated: the walkability of each listed portal pair, and the
+--- slot of each of its portals, as navmesh_compile numbers them: the side, or for a link, STEEP_LINK_SLOT_BASE plus its
+--- record's place among the cell's links.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Steep triangle leaf whose leaf[7] holds its exceptions' offset.
+--- @param leaf LibNavMesh.SearchLeaf Its leaf data, with its portals enumerated; receives the decoded exceptions in leaf[8].
+--- @return table exceptions { [1] = walkability by fromSlot * STEEP_SLOT_KEY + toSlot, [2] = slot by portal key }.
+function Surface.GetLeafExceptions(context, leafKey, leaf)
+    local triangleID = leafKey % TILE_TRIANGLE_SLOTS
+    local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
+    local tile = context.tiles[tileIndex]
+    local data, offset = tile.steepExceptions, leaf[7]
+    local walkable = {}
+    for index = 0, byte(data, offset + 1) - 1 do
+        local from, to = byte(data, offset + 2 + index * 2, offset + 3 + index * 2)
+        local allowed = from >= SURFACE.STEEP_ALLOWED_FLAG
+        if allowed then
+            from = from - SURFACE.STEEP_ALLOWED_FLAG
+        end
+        walkable[from * SURFACE.STEEP_SLOT_KEY + to] = allowed
+    end
+
+    local slots = {}
+    for index = leaf[5], leaf[5] + leaf[6] - 1 do
+        local side = context.portalListSide[index]
+        if side ~= SURFACE.LINK_PORTAL_SIDE then
+            slots[context.portalList[index]] = side
+        end
+    end
+    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
+    local triangleType = (triangleID - localTriangleID) / TILE_TRIANGLES_PER_TYPE
+    local cellX = localTriangleID % TILE_CELLS_PER_AXIS
+    local cellZ = (localTriangleID - cellX) / TILE_CELLS_PER_AXIS
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    if layerNumber > 0 then
+        local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
+        for linkIndex = firstLink, firstLink + linkCount - 1 do
+            if Surface.ReadLink(tile, linkIndex) == triangleType then
+                local portalKey = Surface.RegisterLinkPortal(context, tile, tileIndex, cellX, cellZ, linkIndex, leafKey)
+                if portalKey then
+                    slots[portalKey] = SURFACE.STEEP_LINK_SLOT_BASE + linkIndex - firstLink
+                end
+            end
+        end
+    end
+    local exceptions = { walkable, slots }
+    leaf[8] = exceptions
+    return exceptions
+end
+
+--- Return whether a steep exception overrides the steep rule for a move between two portals of a leaf.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Leaf crossed.
+--- @param fromSlot integer? Slot of the portal moved from.
+--- @param toSlot integer? Slot of the portal moved to.
+--- @return boolean? walkable The exception's walkability, or nil when none is listed.
+function Surface.GetSteepException(context, leafKey, fromSlot, toSlot)
+    local leaf = context.leaves[leafKey]
+    if not leaf or not leaf[7] or not fromSlot or not toSlot then
+        return nil
+    end
+    local exceptions = leaf[8] or Surface.GetLeafExceptions(context, leafKey, leaf)
+    return exceptions[1][fromSlot * SURFACE.STEEP_SLOT_KEY + toSlot]
+end
+
+--- Test whether route assembly can walk a hop across one leaf between two search nodes: straight, or over the leaf's samples.
+--- This is the exact test the steep rule stands in for; navmesh_compile stores where the two differ as steep exceptions.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Leaf crossed.
+--- @param fromNode integer Portal key or endpoint pseudo-node key moved from.
+--- @param toNode integer Portal key or endpoint pseudo-node key moved to.
+--- @return boolean walkable Whether the hop can be walked.
+function Surface.IsLeafHopWalkable(context, leafKey, fromNode, toNode)
+    local surface = leafKey >= SURFACE.PIECE_LEAF_BASE and leafKey or 0
+    local fromX, fromY = Surface.GetNodePoint(context, fromNode)
+    local toX, toY = Surface.GetNodePoint(context, toNode)
+    local from = { worldX = fromX, worldY = fromY, inSurface = surface, outSurface = surface }
+    local to = { worldX = toX, worldY = toY, inSurface = surface, outSurface = surface }
+    if Surface.IsRouteSegmentWalkable(context, from, to) then
+        return true
+    end
+    local _, fromSampleA, fromLeafB, fromSampleB = Surface.GetNodeLeaves(context, fromNode)
+    local _, toSampleA, toLeafB, toSampleB = Surface.GetNodeLeaves(context, toNode)
+    local fromSample = fromLeafB == leafKey and fromSampleB or fromSampleA
+    local toSample = toLeafB == leafKey and toSampleB or toSampleA
+    return Surface.WalkLeaf(context, leafKey, from, to, fromSample, toSample) ~= nil
+end
+
+--- Test whether a straight run inside one fine cell stays on the walkable samples of its ground mask.
+--- The run's position is given in samples from the cell's corner, at a parameter that grows by one along the whole segment.
+--- @param data string Packed ground masks.
+--- @param offset integer Zero-based byte offset of the cell's mask.
+--- @param positionX number Sample X at parameter zero.
+--- @param positionZ number Sample Z at parameter zero.
+--- @param slopeX number Change of the sample X per unit of the parameter.
+--- @param slopeZ number Change of the sample Z per unit of the parameter.
+--- @param from number Parameter where the run starts.
+--- @param to number Parameter where the run ends.
+--- @return boolean walkable Whether every sample the run passes through is walkable.
+function Surface.IsMaskRunWalkable(data, offset, positionX, positionZ, slopeX, slopeZ, from, to)
+    local side, last = SURFACE.SAMPLES_PER_CELL, SURFACE.LAST_SAMPLE
+    local x, z = positionX + from * slopeX, positionZ + from * slopeZ
+    local sampleX, sampleZ = x - x % 1, z - z % 1
+    sampleX = sampleX < 0 and 0 or sampleX > last and last or sampleX
+    sampleZ = sampleZ < 0 and 0 or sampleZ > last and last or sampleZ
+    -- Parameters of the next sample lines crossed, and the parameter between two lines.
+    local nextX, stepX, spanX = huge, 0, 0
+    if slopeX > 0 then
+        nextX, stepX, spanX = from + (sampleX + 1 - x) / slopeX, 1, 1 / slopeX
+    elseif slopeX < 0 then
+        nextX, stepX, spanX = from + (sampleX - x) / slopeX, -1, -1 / slopeX
+    end
+    local nextZ, stepZ, spanZ = huge, 0, 0
+    if slopeZ > 0 then
+        nextZ, stepZ, spanZ = from + (sampleZ + 1 - z) / slopeZ, 1, 1 / slopeZ
+    elseif slopeZ < 0 then
+        nextZ, stepZ, spanZ = from + (sampleZ - z) / slopeZ, -1, -1 / slopeZ
+    end
+    local bits = SURFACE.MASK_BIT_VALUES
+    while true do
+        local value = byte(data, offset + sampleZ * 2 + (sampleX - sampleX % 8) / 8 + 1)
+        local bit = bits[sampleX % 8]
+        if value % (bit + bit) < bit then
+            return false
+        end
+        if nextX >= to and nextZ >= to then
+            return true
+        end
+        if nextX <= nextZ then
+            sampleX, nextX = sampleX + stepX, nextX + spanX
+        else
+            sampleZ, nextZ = sampleZ + stepZ, nextZ + spanZ
+        end
+        if sampleX < 0 or sampleX > last or sampleZ < 0 or sampleZ > last then
+            return true
+        end
+    end
+end
+
+--- Test whether a straight segment can be walked on layer pieces: within a cell on the samples its piece holds, and into a
+--- neighboring cell only through a link of its piece to a piece holding the next sample.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param startX number Segment start on the vertical-on-map axis.
+--- @param startY number Segment start on the horizontal-on-map axis.
+--- @param endX number Segment end on the vertical-on-map axis.
+--- @param endY number Segment end on the horizontal-on-map axis.
+--- @param startLeafKey integer Layer piece the segment starts on.
+--- @param endLeafKey integer Layer piece the segment must end on.
+--- @return boolean walkable Whether the whole segment is allowed.
+function Surface.IsLayerSegmentWalkable(context, startX, startY, endX, endY, startLeafKey, endLeafKey)
+    local tiles = context.tiles
+    local tileIndex, cellX, cellZ, node = Surface.DecodeLeafKey(startLeafKey)
+    local tile = tiles[tileIndex]
+    local deltaX, deltaY = endX - startX, endY - startY
+    local length = sqrt(deltaX * deltaX + deltaY * deltaY)
+    if not tile or length < PATH_SMOOTH_PROBE_STEP then
+        return tile ~= nil and startLeafKey == endLeafKey
+    end
+
+    -- Samples counted from the start tile's corner, continued across its edges; neighboring tiles' rasters line up with it to
+    -- within their origins' offsets from the tile grid, a few thousandths of a sample.
+    local tileSamples, cellSide = SURFACE.SAMPLES_PER_TILE, SURFACE.SAMPLES_PER_CELL
+    local baseTileY, baseTileX = tile.tileY, tile.tileX
+    local slopeX, slopeZ = deltaY / SURFACE.STEP, deltaX / SURFACE.STEP
+    -- A link crossing on a tile seam can lie a hair inside the neighboring tile's raster, so the ends are skipped by the seam tolerance.
+    local first, last = PATH_BOUNDARY_TOLERANCE / length, 1 - PATH_BOUNDARY_TOLERANCE / length
+    if first > last then
+        first, last = 0.5, 0.5
+    end
+    local x = (startY - tile.originX) / SURFACE.STEP + first * slopeX
+    local z = (startX - tile.originZ) / SURFACE.STEP + first * slopeZ
+    local sampleX, sampleZ = x - x % 1, z - z % 1
+    local nextX, stepX, spanX = huge, 0, 0
+    if slopeX > 0 then
+        nextX, stepX, spanX = first + (sampleX + 1 - x) / slopeX, 1, 1 / slopeX
+    elseif slopeX < 0 then
+        nextX, stepX, spanX = first + (sampleX - x) / slopeX, -1, -1 / slopeX
+    end
+    local nextZ, stepZ, spanZ = huge, 0, 0
+    if slopeZ > 0 then
+        nextZ, stepZ, spanZ = first + (sampleZ + 1 - z) / slopeZ, 1, 1 / slopeZ
+    elseif slopeZ < 0 then
+        nextZ, stepZ, spanZ = first + (sampleZ - z) / slopeZ, -1, -1 / slopeZ
+    end
+
+    -- The first sample must be the start piece's.
+    local pieceIndex, firstLink, linkCount
+    local function EnterCell()
+        local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+        if layerNumber == 0 then
+            return false
+        end
+        local firstPiece, pieceCount
+        firstPiece, pieceCount, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
+        if node - SURFACE.NODE_BASE >= pieceCount then
+            return false
+        end
+        pieceIndex = firstPiece + node - SURFACE.NODE_BASE
+        return true
+    end
+    if sampleX - sampleX % cellSide ~= cellX * cellSide or sampleZ - sampleZ % cellSide ~= cellZ * cellSide or not EnterCell()
+        or not Surface.PieceHas(tile, pieceIndex, sampleZ % cellSide * cellSide + sampleX % cellSide) then
+        return false
+    end
+
+    while nextX < last or nextZ < last do
+        local direction
+        if nextX <= nextZ then
+            sampleX, nextX = sampleX + stepX, nextX + spanX
+            direction = stepX > 0 and 1 or 3
+        else
+            sampleZ, nextZ = sampleZ + stepZ, nextZ + spanZ
+            direction = stepZ > 0 and 2 or 4
+        end
+        local sample = sampleZ % cellSide * cellSide + sampleX % cellSide
+        local wrappedX, wrappedZ = sampleX % tileSamples, sampleZ % tileSamples
+        local newCellX = (wrappedX - wrappedX % cellSide) / cellSide
+        local newCellZ = (wrappedZ - wrappedZ % cellSide) / cellSide
+        local newTileY = baseTileY - (sampleX - wrappedX) / tileSamples
+        local newTileX = baseTileX - (sampleZ - wrappedZ) / tileSamples
+        if newCellX == cellX and newCellZ == cellZ and newTileY == tile.tileY and newTileX == tile.tileX then
+            if not Surface.PieceHas(tile, pieceIndex, sample) then
+                return false
+            end
+        else
+            -- Cross into the neighboring cell through a link of this piece, in this direction, to a piece holding the sample.
+            local layerLinks = tile.layerLinks
+            local nextTile, nextTileIndex, nextNode
+            for linkIndex = firstLink, firstLink + linkCount - 1 do
+                local offset = linkIndex * SURFACE.LAYER_LINK_BYTES
+                local linkSource, low, high = byte(layerLinks, offset + 1, offset + 3)
+                local packed = low + high * 256
+                local linkTarget = (packed - packed % 8) / 8
+                if not nextNode and linkSource == node and packed % 8 == direction and linkTarget >= SURFACE.NODE_BASE then
+                    local targetTile, targetTileIndex = Surface.GetLinkTarget(tiles, tile, tileIndex, cellX, cellZ, direction)
+                    if targetTile then
+                        local _, layerNumber = Surface.GetCellSurface(targetTile, newCellX, newCellZ)
+                        if layerNumber > 0 then
+                            local firstPiece = Surface.ReadLayerCell(targetTile, layerNumber)
+                            if Surface.PieceHas(targetTile, firstPiece + linkTarget - SURFACE.NODE_BASE, sample) then
+                                nextTile, nextTileIndex, nextNode = targetTile, targetTileIndex, linkTarget
+                            end
+                        end
+                    end
+                end
+            end
+            if not nextNode then
+                return false
+            end
+            tile, tileIndex, cellX, cellZ, node = nextTile, nextTileIndex, newCellX, newCellZ, nextNode
+            if not EnterCell() then
+                return false
+            end
+        end
+    end
+    return Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, node) == endLeafKey
+end
+
+------------------------------------------------------------------------------------------------------------------------
 -- Path search
 ------------------------------------------------------------------------------------------------------------------------
 
@@ -1319,30 +2373,98 @@ local function GetNearestTrianglePoint(x, z, ax, az, bx, bz, cx, cz)
     return bestX, bestZ
 end
 
---- Locate an endpoint's present triangle, or move the endpoint to the nearest present triangle within ENDPOINT_SNAP_RADIUS.
---- Placed-object collision carves terrain triangles, so an endpoint inside a building or against a tree may lie on none.
---- @param mapTiles table<string, LibNavMesh.CompiledTile> Compiled tiles of the endpoint's map, by "tileY_tileX".
+--- Locate an endpoint's leaf: the ground triangle or layer piece under it, or the nearest one within ENDPOINT_SNAP_RADIUS.
+--- Where floors overlap, an endpoint with a height stands on the layer piece nearest that height, unless none is within
+--- SURFACE.ENDPOINT_LAYER_TOLERANCE of it and the ground is walkable there; without a height it stands on the ground, or on
+--- the lowest piece. Placed objects block the ground under them, so an endpoint inside a building or against a tree may lie on
+--- no floor: it then moves to the nearest walkable ground, or with a height, to the nearest ground or piece within the tolerance.
+--- @param context LibNavMesh.SearchContext Query state, for its tiles and caches.
 --- @param tile LibNavMesh.CompiledTile Compiled tile containing the endpoint.
 --- @param worldPosition LibNavMesh.WorldPosition Endpoint to locate.
---- @return LibNavMesh.CompiledTile? tile Tile of the located triangle, or nil when no present terrain is in range.
---- @return integer? triangleID Located triangle.
---- @return number? worldX Endpoint worldX, moved onto the triangle when it was snapped.
---- @return number? worldY Endpoint worldY, moved onto the triangle when it was snapped.
-local function LocateEndpoint(mapTiles, tile, worldPosition)
-    local worldX, worldY = worldPosition.worldX, worldPosition.worldY
-    local triangleID = FindContainingTerrainTriangle(tile, worldPosition)
-    if triangleID then
-        return tile, triangleID, worldX, worldY
+--- @return LibNavMesh.CompiledTile? tile Tile of the located leaf, or nil when no floor is in range.
+--- @return integer? leafKey Located leaf.
+--- @return number? worldX Endpoint worldX, moved onto the leaf when it was snapped.
+--- @return number? worldY Endpoint worldY, moved onto the leaf when it was snapped.
+local function LocateEndpoint(context, tile, worldPosition)
+    local mapTiles = context.mapTiles
+    local worldX, worldY, height = worldPosition.worldX, worldPosition.worldY, worldPosition.worldZ
+    local tileIndex = tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX
+    local side, tolerance = SURFACE.SAMPLES_PER_CELL, SURFACE.ENDPOINT_LAYER_TOLERANCE
+
+    --- Return how far a height lies from a layer piece's floors, or zero without a height.
+    local function GetHeightDistance(pieceTile, pieceIndex)
+        if not height then
+            return 0
+        end
+        local _, low, high = Surface.GetPiece(pieceTile, pieceIndex)
+        return height < low and low - height or height > high and height - high or 0
     end
+
+    -- The endpoint's cell and sample, clamped into the tile grid as FindContainingTerrainTriangle clamps it.
+    local gridX = max(0, min(TILE_GRID_LAST, (worldY - tile.originX) / TILE_GRID_STEP))
+    local gridZ = max(0, min(TILE_GRID_LAST, (worldX - tile.originZ) / TILE_GRID_STEP))
+    local cellX, cellZ = min(floor(gridX / 2), TILE_LAST_CELL), min(floor(gridZ / 2), TILE_LAST_CELL)
+    local sampleX = min(floor((gridX - cellX * 2) * SURFACE.SAMPLES_PER_GRID_STEP), SURFACE.LAST_SAMPLE)
+    local sampleZ = min(floor((gridZ - cellZ * 2) * SURFACE.SAMPLES_PER_GRID_STEP), SURFACE.LAST_SAMPLE)
+    local sample = sampleZ * side + sampleX
+    local maskNumber, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+
+    -- The ground: the containing triangle, or in a masked cell the sample's own triangle, when the sample lies in that
+    -- triangle's largest walkable piece, the one the search reaches.
+    local groundKey
+    local triangleID = FindContainingTerrainTriangle(tile, worldPosition)
+    if maskNumber > 0 then
+        local leafKey = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, SURFACE.SAMPLE_TRIANGLE[sample])
+        local piece = Surface.GetMajorPiece(context, leafKey)
+        if piece and piece[sample] then
+            groundKey = leafKey
+            if triangleID ~= leafKey % TILE_TRIANGLE_SLOTS then
+                -- Near a diagonal the point can lie in the other triangle; the sample's center lies in its own.
+                worldX = tile.originZ + (cellZ * side + sampleZ + 0.5) * SURFACE.STEP
+                worldY = tile.originX + (cellX * side + sampleX + 0.5) * SURFACE.STEP
+            end
+        end
+    elseif triangleID then
+        groundKey = tileIndex * TILE_TRIANGLE_SLOTS + triangleID
+    end
+
+    -- The layer pieces holding the sample, bottom up; ties keep the lowest.
+    local pieceKey, pieceDistance
+    if layerNumber > 0 then
+        local firstPiece, pieceCount = Surface.ReadLayerCell(tile, layerNumber)
+        for piece = 0, pieceCount - 1 do
+            if Surface.PieceHas(tile, firstPiece + piece, sample) then
+                local distance = GetHeightDistance(tile, firstPiece + piece)
+                if not pieceKey or distance < pieceDistance then
+                    pieceKey, pieceDistance = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, SURFACE.NODE_BASE + piece), distance
+                end
+            end
+        end
+    end
+    if pieceKey and (not groundKey or (height and pieceDistance <= tolerance)) then
+        return tile, pieceKey, worldPosition.worldX, worldPosition.worldY
+    elseif groundKey then
+        return tile, groundKey, worldX, worldY
+    end
+    worldX, worldY = worldPosition.worldX, worldPosition.worldY
 
     -- Search square rings of cells outward; a ring is at least its index minus one cell sides from the endpoint.
     local cellSide = TILE_GRID_STEP * 2
-    local cellX = floor((worldY - tile.originX) / cellSide)
-    local cellZ = floor((worldX - tile.originZ) / cellSide)
-    local bestTile, bestTriangleID, bestX, bestY, bestCenterX, bestCenterY
+    cellX = floor((worldY - tile.originX) / cellSide)
+    cellZ = floor((worldX - tile.originZ) / cellSide)
+    local bestTile, bestKey, bestX, bestY, bestCenterX, bestCenterY
     local bestDistance = ENDPOINT_SNAP_RADIUS * ENDPOINT_SNAP_RADIUS
+
+    --- Keep a candidate point if it is the nearest so far; a center, when given, is where to move it off the leaf's edge.
+    local function Consider(candidateTile, leafKey, x, y, centerX, centerY)
+        local distance = (x - worldX) ^ 2 + (y - worldY) ^ 2
+        if distance < bestDistance or (distance == bestDistance and not bestKey) then
+            bestTile, bestKey, bestDistance, bestX, bestY, bestCenterX, bestCenterY = candidateTile, leafKey, distance, x, y, centerX, centerY
+        end
+    end
+
     for radius = 0, floor(ENDPOINT_SNAP_RADIUS / cellSide) + 1 do
-        if bestTriangleID and bestDistance <= ((radius - 1) * cellSide) ^ 2 then
+        if bestKey and bestDistance <= ((radius - 1) * cellSide) ^ 2 then
             break
         end
         for deltaZ = -radius, radius do
@@ -1354,25 +2476,52 @@ local function LocateEndpoint(mapTiles, tile, worldPosition)
                     local nearbyTile = mapTiles[(tile.tileY - (nearbyX - nearbyCellX) / TILE_CELLS_PER_AXIS) .. "_"
                         .. (tile.tileX - (nearbyZ - nearbyCellZ) / TILE_CELLS_PER_AXIS)]
                     if nearbyTile then
+                        local nearbyTileIndex = nearbyTile.tileY * WORLD_TILES_PER_AXIS + nearbyTile.tileX
                         local _, leafX, leafZ, size = GetAdaptiveCell(nearbyTile, nearbyCellX, nearbyCellZ)
+                        local nearbyMask, nearbyLayer = Surface.GetCellSurface(nearbyTile, nearbyCellX, nearbyCellZ)
                         local gridX = (worldY - nearbyTile.originX) / TILE_GRID_STEP
                         local gridZ = (worldX - nearbyTile.originZ) / TILE_GRID_STEP
                         for triangleType = 0, 3 do
                             local nearbyTriangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
                             local code = GetLeafCode(nearbyTile, nearbyTriangleID)
                             if code and (code == TRIANGLE_WALKABLE or code >= TRIANGLE_STEEP_BASE) then
-                                local pattern = FIND_PATH_PATTERNS[triangleType + 1]
-                                local a, b, c = pattern[1], pattern[2], pattern[3]
-                                local originX, originZ = leafX * 2, leafZ * 2
-                                local nearX, nearZ = GetNearestTrianglePoint(gridX, gridZ, originX + a[1] * size, originZ + a[2] * size,
-                                    originX + b[1] * size, originZ + b[2] * size, originX + c[1] * size, originZ + c[2] * size)
-                                local distance = ((nearX - gridX) ^ 2 + (nearZ - gridZ) ^ 2) * TILE_GRID_STEP * TILE_GRID_STEP
-                                if distance < bestDistance or (distance == bestDistance and not bestTriangleID) then
-                                    bestTile, bestTriangleID, bestDistance = nearbyTile, nearbyTriangleID, distance
-                                    bestX = nearbyTile.originZ + nearZ * TILE_GRID_STEP
-                                    bestY = nearbyTile.originX + nearX * TILE_GRID_STEP
-                                    bestCenterX = nearbyTile.originZ + (originZ + FIND_PATH_CENTROID_Z_SUM[triangleType + 1] / 3 * size) * TILE_GRID_STEP
-                                    bestCenterY = nearbyTile.originX + (originX + FIND_PATH_CENTROID_X_SUM[triangleType + 1] / 3 * size) * TILE_GRID_STEP
+                                local leafKey = nearbyTileIndex * TILE_TRIANGLE_SLOTS + nearbyTriangleID
+                                if nearbyMask > 0 then
+                                    -- A masked triangle is reached at the samples of its largest piece.
+                                    local piece = Surface.GetMajorPiece(context, leafKey) or {}
+                                    for pieceSample = 0, side * side - 1 do
+                                        if piece[pieceSample] then
+                                            local pieceX = pieceSample % side
+                                            Consider(nearbyTile, leafKey, nearbyTile.originZ + (leafZ * side + (pieceSample - pieceX) / side + 0.5) * SURFACE.STEP,
+                                                nearbyTile.originX + (leafX * side + pieceX + 0.5) * SURFACE.STEP)
+                                        end
+                                    end
+                                else
+                                    local pattern = FIND_PATH_PATTERNS[triangleType + 1]
+                                    local a, b, c = pattern[1], pattern[2], pattern[3]
+                                    local originX, originZ = leafX * 2, leafZ * 2
+                                    local nearX, nearZ = GetNearestTrianglePoint(gridX, gridZ, originX + a[1] * size, originZ + a[2] * size,
+                                        originX + b[1] * size, originZ + b[2] * size, originX + c[1] * size, originZ + c[2] * size)
+                                    Consider(nearbyTile, leafKey, nearbyTile.originZ + nearZ * TILE_GRID_STEP, nearbyTile.originX + nearX * TILE_GRID_STEP,
+                                        nearbyTile.originZ + (originZ + FIND_PATH_CENTROID_Z_SUM[triangleType + 1] / 3 * size) * TILE_GRID_STEP,
+                                        nearbyTile.originX + (originX + FIND_PATH_CENTROID_X_SUM[triangleType + 1] / 3 * size) * TILE_GRID_STEP)
+                                end
+                            end
+                        end
+
+                        -- With a height, the layer pieces near it are candidates too, at their samples.
+                        if height and nearbyLayer > 0 then
+                            local firstPiece, pieceCount = Surface.ReadLayerCell(nearbyTile, nearbyLayer)
+                            for piece = 0, pieceCount - 1 do
+                                if GetHeightDistance(nearbyTile, firstPiece + piece) <= tolerance then
+                                    local leafKey = Surface.GetNodeLeafKey(nearbyTileIndex, leafX, leafZ, SURFACE.NODE_BASE + piece)
+                                    for pieceSample = 0, side * side - 1 do
+                                        if Surface.PieceHas(nearbyTile, firstPiece + piece, pieceSample) then
+                                            local pieceX = pieceSample % side
+                                            Consider(nearbyTile, leafKey, nearbyTile.originZ + (leafZ * side + (pieceSample - pieceX) / side + 0.5) * SURFACE.STEP,
+                                                nearbyTile.originX + (leafX * side + pieceX + 0.5) * SURFACE.STEP)
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -1381,18 +2530,20 @@ local function LocateEndpoint(mapTiles, tile, worldPosition)
             end
         end
     end
-    if not bestTriangleID then
+    if not bestKey then
         return nil
     end
 
-    -- Move the point off the triangle's edge, so the search and verification see it inside the triangle.
-    local towardX, towardY = bestCenterX - bestX, bestCenterY - bestY
-    local length = sqrt(towardX * towardX + towardY * towardY)
-    if length > 0 then
-        local step = min(ENDPOINT_SNAP_INSET, length / 2) / length
-        bestX, bestY = bestX + towardX * step, bestY + towardY * step
+    -- Move a point on a triangle's edge inside it, so the search and verification see it there; a sample's center is inside.
+    if bestCenterX then
+        local towardX, towardY = bestCenterX - bestX, bestCenterY - bestY
+        local length = sqrt(towardX * towardX + towardY * towardY)
+        if length > 0 then
+            local step = min(ENDPOINT_SNAP_INSET, length / 2) / length
+            bestX, bestY = bestX + towardX * step, bestY + towardY * step
+        end
     end
-    return bestTile, bestTriangleID, bestX, bestY
+    return bestTile, bestKey, bestX, bestY
 end
 
 -- The A* searches keep a binary min-heap as two parallel arrays, node keys and their scores, plus a size in a local of their own.
@@ -1486,6 +2637,8 @@ end
 --- @field [4] number Uphill direction along exported Z; zero unless steep.
 --- @field [5] integer|false Index of the leaf's first portal in the query's portal list, or false until its portals are enumerated.
 --- @field [6] integer Number of portals on the leaf's sides.
+--- @field [7] integer? Offset of a steep leaf's exceptions in its tile's steepExceptions field, when it has any.
+--- @field [8] table? Its exceptions once decoded by Surface.GetLeafExceptions.
 
 --- Per-query state shared by the portal searches of one route.
 --- @class LibNavMesh.SearchContext
@@ -1494,7 +2647,10 @@ end
 --- @field leaves table<integer, LibNavMesh.SearchLeaf|false> Leaves by leaf key, or false for an absent triangle or a key that names no leaf.
 --- @field portalX table<integer, number> Portal midpoint on the vertical-on-map axis, set when a portal or entrance is first seen; not proof of registration.
 --- @field portalY table<integer, number> Portal midpoint on the horizontal-on-map axis.
+--- @field portalA table<integer, integer> Owner leaf key of each registered link portal, by portal key.
 --- @field portalB table<integer, integer> Other leaf key * PORTAL_SIDE_SLOTS + its side, set only for registered portals, so test this, not portalX, for registration; the owner and its side are the portal key.
+--- @field majorPieces table<integer, table<integer, boolean>|false> Samples of each masked triangle's largest piece, or false when unmasked, by leaf key.
+--- @field crossings table<integer, table> Where a route crosses each portal and the samples on its two sides, by portal key.
 --- @field portalList integer[] Portal keys of every enumerated leaf, each leaf's portals contiguous.
 --- @field portalListSide integer[] Leaf side (1 to 3) holding each portal of portalList.
 --- @field portalListCount integer Number of entries in portalList.
@@ -1513,6 +2669,13 @@ end
 local function GetSearchLeaf(context, leafKey)
     local leaf = context.leaves[leafKey]
     if leaf ~= nil then
+        return leaf
+    end
+
+    -- A layer piece is walkable by its slope, so it is never steep; its key comes only from a link or an endpoint.
+    if leafKey >= SURFACE.PIECE_LEAF_BASE then
+        leaf = { Surface.GetLeafCluster(leafKey), false, 0, 0, false, 0 }
+        context.leaves[leafKey] = leaf
         return leaf
     end
 
@@ -1543,6 +2706,10 @@ local function GetSearchLeaf(context, leafKey)
         false,
         0,
     }
+    local exceptions = steep and tile.steepExceptions
+    if exceptions then
+        leaf[7] = Surface.FindSteepExceptions(exceptions, triangleID) or nil
+    end
     context.leaves[leafKey] = leaf
     return leaf
 end
@@ -1557,8 +2724,13 @@ end
 --- @param leafKey integer Leaf to enumerate.
 --- @param leaf LibNavMesh.SearchLeaf Its leaf data; receives the position and number of its portals in the query's portal list.
 local function CollectSearchPortals(context, leafKey, leaf)
+    if leafKey >= SURFACE.PIECE_LEAF_BASE then
+        Surface.CollectPiecePortals(context, leafKey, leaf)
+        return
+    end
     local leaves, portalX, portalY, portalB = context.leaves, context.portalX, context.portalY, context.portalB
     local portalList, portalListSide = context.portalList, context.portalListSide
+    local bitValues = SURFACE.MASK_BIT_VALUES
     local firstIndex = context.portalListCount + 1
     local index = firstIndex - 1
     local tiles = context.tiles
@@ -1581,7 +2753,22 @@ local function CollectSearchPortals(context, leafKey, leaf)
         size = ADAPTIVE_LEVEL_SIZES[level]
     end
 
+    -- A fine leaf of an extended group may have a ground mask, whose last byte holds its open sides, and layer links.
+    local open, layerNumber = nil, 0
+    local groupExtras = tile.groupExtras
+    local record = level - CELL_MAP_FINE_BASE
+    if groupExtras and record >= 0 and record * SURFACE.GROUP_EXTRA_BYTES < #groupExtras then
+        local extraOffset = record * SURFACE.GROUP_EXTRA_BYTES + (leafZ % 2 * 2 + leafX % 2) * 2
+        local maskLow, maskHigh = byte(groupExtras, extraOffset + 1, extraOffset + 2)
+        local layerLow, layerHigh = byte(groupExtras, extraOffset + 9, extraOffset + 10)
+        if maskLow + maskHigh > 0 then
+            open = byte(tile.groundMasks, (maskLow + maskHigh * 256) * SURFACE.GROUND_MASK_BYTES)
+        end
+        layerNumber = layerLow + layerHigh * 256
+    end
+
     -- A neighbor leaf comes from the query's leaf cache; on a miss, GetSearchLeaf decides whether it exists and caches the answer.
+    -- A masked cell opens a side only where the two triangles' largest walkable pieces touch, as its open bits say.
     for side = 1, 3 do
         local entry = entries[side]
         local neighborType, deltaX, deltaZ = entry[1], entry[2], entry[3]
@@ -1590,6 +2777,12 @@ local function CollectSearchPortals(context, leafKey, leaf)
             local neighborLeaf = leaves[neighborKey]
             if neighborLeaf == nil then
                 neighborLeaf = GetSearchLeaf(context, neighborKey)
+            end
+            if open then
+                local bit = bitValues[neighborType == (triangleType + 1) % 4 and 4 + triangleType or 4 + neighborType]
+                if open % (bit + bit) < bit then
+                    neighborLeaf = false
+                end
             end
             if neighborLeaf then
                 -- Both triangles share the cell and its size, so the lower key owns the portal.
@@ -1623,6 +2816,12 @@ local function CollectSearchPortals(context, leafKey, leaf)
             local neighborEntry = FIND_PATH_NEIGHBORS[neighborType + 1][neighborSide]
             local previousNeighborID
             local segment = first
+            if open then
+                local bit = bitValues[triangleType]
+                if open % (bit + bit) < bit then
+                    segment = last
+                end
+            end
             while segment < last do
                 local nextSegment = segment + 1
                 local fineX = horizontal and (leafX + (deltaX > 0 and size or -1)) or segment
@@ -1666,6 +2865,21 @@ local function CollectSearchPortals(context, leafKey, leaf)
                         if neighborLeaf == nil then
                             neighborLeaf = GetSearchLeaf(context, neighborKey)
                         end
+                        -- From a leaf without a mask, a masked fine neighbor's open bit decides; two masked cells' bits agree.
+                        local neighborExtras = neighborTile.groupExtras
+                        local neighborRecord = level - CELL_MAP_FINE_BASE
+                        if neighborLeaf and not open and neighborExtras and neighborRecord >= 0
+                            and neighborRecord * SURFACE.GROUP_EXTRA_BYTES < #neighborExtras then
+                            local extraOffset = neighborRecord * SURFACE.GROUP_EXTRA_BYTES + (neighborZ % 2 * 2 + neighborX % 2) * 2
+                            local maskLow, maskHigh = byte(neighborExtras, extraOffset + 1, extraOffset + 2)
+                            if maskLow + maskHigh > 0 then
+                                local neighborOpen = byte(neighborTile.groundMasks, (maskLow + maskHigh * 256) * SURFACE.GROUND_MASK_BYTES)
+                                local bit = bitValues[neighborType]
+                                if neighborOpen % (bit + bit) < bit then
+                                    neighborLeaf = false
+                                end
+                            end
+                        end
                         if neighborLeaf then
                             -- The smaller leaf owns the portal; the lower key breaks a tie.
                             local portalKey
@@ -1695,6 +2909,51 @@ local function CollectSearchPortals(context, leafKey, leaf)
             end
         end
     end
+
+    -- The triangle's links to layer pieces, in its own cell or a neighboring one.
+    if layerNumber > 0 then
+        local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
+        local layerLinks = tile.layerLinks
+        for linkIndex = firstLink, firstLink + linkCount - 1 do
+            if byte(layerLinks, linkIndex * SURFACE.LAYER_LINK_BYTES + 1) == triangleType then
+                local portalKey = Surface.RegisterLinkPortal(context, tile, tileIndex, leafX, leafZ, linkIndex, leafKey)
+                if portalKey then
+                    index = index + 1
+                    portalList[index] = portalKey
+                    portalListSide[index] = SURFACE.LINK_PORTAL_SIDE
+                end
+            end
+        end
+    end
+    context.portalListCount = index
+    leaf[5], leaf[6] = firstIndex, index - firstIndex + 1
+end
+
+--- Enumerate the link portals of a layer piece; see CollectSearchPortals.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Layer piece leaf.
+--- @param leaf LibNavMesh.SearchLeaf Its leaf data; receives the position and number of its portals in the query's portal list.
+function Surface.CollectPiecePortals(context, leafKey, leaf)
+    local portalList, portalListSide = context.portalList, context.portalListSide
+    local firstIndex = context.portalListCount + 1
+    local index = firstIndex - 1
+    local tileIndex, cellX, cellZ, node = Surface.DecodeLeafKey(leafKey)
+    local tile = context.tiles[tileIndex]
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    if layerNumber > 0 then
+        local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
+        local layerLinks = tile.layerLinks
+        for linkIndex = firstLink, firstLink + linkCount - 1 do
+            if byte(layerLinks, linkIndex * SURFACE.LAYER_LINK_BYTES + 1) == node then
+                local portalKey = Surface.RegisterLinkPortal(context, tile, tileIndex, cellX, cellZ, linkIndex, leafKey)
+                if portalKey then
+                    index = index + 1
+                    portalList[index] = portalKey
+                    portalListSide[index] = SURFACE.LINK_PORTAL_SIDE
+                end
+            end
+        end
+    end
     context.portalListCount = index
     leaf[5], leaf[6] = firstIndex, index - firstIndex + 1
 end
@@ -1706,6 +2965,9 @@ end
 local function EnsureSearchPortal(context, portalKey)
     if context.portalB[portalKey] then
         return true
+    end
+    if portalKey >= SURFACE.LINK_PORTAL_BASE then
+        return Surface.ResolveLinkPortal(context, portalKey)
     end
     local side = portalKey % PORTAL_SIDE_SLOTS
     local ownerKey = (portalKey - side) / PORTAL_SIDE_SLOTS
@@ -1731,6 +2993,17 @@ local function GetEntranceInfo(context, portalKey)
     local cachedClusterA = context.entranceClusterA[portalKey]
     if cachedClusterA then
         return context.portalX[portalKey], context.portalY[portalKey], cachedClusterA, context.entranceClusterB[portalKey] or nil
+    end
+
+    -- A link is registered whole from its owner's record; its clusters are those of its two leaves.
+    if portalKey >= SURFACE.LINK_PORTAL_BASE then
+        if not Surface.ResolveLinkPortal(context, portalKey) then
+            return nil
+        end
+        local clusterA = Surface.GetLeafCluster(context.portalA[portalKey])
+        local clusterB = Surface.GetLeafCluster(context.portalB[portalKey] / PORTAL_SIDE_SLOTS)
+        context.entranceClusterA[portalKey], context.entranceClusterB[portalKey] = clusterA, clusterB
+        return context.portalX[portalKey], context.portalY[portalKey], clusterA, clusterB
     end
 
     local tiles = context.tiles
@@ -1804,7 +3077,8 @@ end
 --- @return table<integer, integer> parent Previous node of every reached node.
 local function SearchPortalGraph(context, cluster, reverse, source, target)
     local portalX, portalY = context.portalX, context.portalY
-    local portalB, portalList, portalListSide = context.portalB, context.portalList, context.portalListSide
+    local portalA, portalB, portalList, portalListSide = context.portalA, context.portalB, context.portalList, context.portalListSide
+    local linkPortalBase, linkEnteredSide = SURFACE.LINK_PORTAL_BASE, SURFACE.LINK_ENTERED_SIDE
     local endpoints = context.endpoints
     local targetEndpoint = target and endpoints[target]
     local targetX, targetY
@@ -1849,6 +3123,11 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
         end
 
         local steep, gradientX, gradientZ = leaf[2], leaf[3], leaf[4]
+        -- On a steep leaf, a listed exception overrides the steep rule between two portals, and a move from an endpoint is tested exactly.
+        local exceptions, fromEndpoint = nil, steep and enteredSide == 0
+        if steep and leaf[7] and enteredSide ~= 0 then
+            exceptions = leaf[8] or Surface.GetLeafExceptions(context, leafKey, leaf)
+        end
         for index = first, first + leaf[6] - 1 do
             local node = portalList[index]
             local known = distance[node]
@@ -1856,7 +3135,25 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
                 local nodeX, nodeY = portalX[node], portalY[node]
                 local deltaX, deltaY = nodeX - currentX, nodeY - currentY
                 local uphill = gradientX * deltaY + gradientZ * deltaX
-                if not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0) then
+                local permitted = not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0)
+                if exceptions then
+                    local slots = exceptions[2]
+                    local fromSlot, toSlot = slots[current], slots[node]
+                    if reverse then
+                        fromSlot, toSlot = toSlot, fromSlot
+                    end
+                    local walkable = fromSlot and toSlot and exceptions[1][fromSlot * SURFACE.STEEP_SLOT_KEY + toSlot]
+                    if walkable ~= nil then
+                        permitted = walkable
+                    end
+                elseif fromEndpoint then
+                    if reverse then
+                        permitted = Surface.IsLeafHopWalkable(context, leafKey, node, current)
+                    else
+                        permitted = Surface.IsLeafHopWalkable(context, leafKey, current, node)
+                    end
+                end
+                if permitted then
                     local cost = currentCost + sqrt(deltaX * deltaX + deltaY * deltaY)
                     if not known or cost < known then
                         distance[node], parent[node] = cost, current
@@ -1887,8 +3184,15 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
         end
         if targetEndpoint and targetEndpoint.leafKey == leafKey then
             local deltaX, deltaY = targetX - currentX, targetY - currentY
-            local uphill = gradientX * deltaY + gradientZ * deltaX
-            if not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0) then
+            local permitted = not steep
+            if steep then
+                if reverse then
+                    permitted = Surface.IsLeafHopWalkable(context, leafKey, target, current)
+                else
+                    permitted = Surface.IsLeafHopWalkable(context, leafKey, current, target)
+                end
+            end
+            if permitted then
                 Relax(target, targetX, targetY, sqrt(deltaX * deltaX + deltaY * deltaY))
             end
         end
@@ -1924,6 +3228,10 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
 
             if endpoint then
                 ExpandThroughLeaf(endpoint.leafKey, 0)
+            elseif current >= linkPortalBase then
+                -- A link joins its two leaves at a point; entering either through it skips none of its portals.
+                ExpandThroughLeaf(portalA[current], linkEnteredSide)
+                ExpandThroughLeaf(portalB[current] / PORTAL_SIDE_SLOTS, linkEnteredSide)
             else
                 -- The portal key names the owner and its side; portalB names the other leaf and its side the same way.
                 local side = current % PORTAL_SIDE_SLOTS
@@ -2268,6 +3576,7 @@ end
 --- @return boolean walkable Whether the whole segment is allowed.
 local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
     local tiles, leaves = context.tiles, context.leaves
+    local groupExtraBytes, groundMaskBytes, samplesPerGridStep = SURFACE.GROUP_EXTRA_BYTES, SURFACE.GROUND_MASK_BYTES, SURFACE.SAMPLES_PER_GRID_STEP
     local deltaX, deltaY = endX - startX, endY - startY
     local length = sqrt(deltaX * deltaX + deltaY * deltaY)
     if length < PATH_SMOOTH_PROBE_STEP then
@@ -2466,6 +3775,20 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                 end
             end
         end
+
+        -- In a masked cell, every raster sample the piece passes through must be walkable.
+        local groupExtras = tile.groupExtras
+        local record = level - CELL_MAP_FINE_BASE
+        if groupExtras and record >= 0 and record * groupExtraBytes < #groupExtras then
+            local extraOffset = record * groupExtraBytes + (leafZ % 2 * 2 + leafX % 2) * 2
+            local maskLow, maskHigh = byte(groupExtras, extraOffset + 1, extraOffset + 2)
+            local first, last = progress + crossingTolerance - probe, pieceEnd - crossingTolerance - probe
+            if maskLow + maskHigh > 0 and last > first and not Surface.IsMaskRunWalkable(tile.groundMasks,
+                (maskLow + maskHigh * 256 - 1) * groundMaskBytes, (gridX - leafGridX) * samplesPerGridStep,
+                (gridZ - leafGridZ) * samplesPerGridStep, gridDeltaX * samplesPerGridStep, gridDeltaZ * samplesPerGridStep, first, last) then
+                return false
+            end
+        end
         progress = pieceEnd
     end
     return true
@@ -2505,11 +3828,132 @@ local function IsSegmentWalkable(context, startX, startY, endX, endY)
     return true
 end
 
+--- A route point while the route is assembled, with the surfaces walked into and out of it.
+--- @class LibNavMesh.RoutePoint
+--- @field worldX number Position on the vertical-on-map axis.
+--- @field worldY number Position on the horizontal-on-map axis.
+--- @field inSurface integer Surface walked into the point: 0 for the ground, else the layer piece's leaf key.
+--- @field outSurface integer Surface walked out of the point.
+
+--- Test whether a straight segment between two route points can be walked on one surface: the ground, or layer pieces joined by links.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param from LibNavMesh.RoutePoint Segment start.
+--- @param to LibNavMesh.RoutePoint Segment end.
+--- @return boolean walkable Whether the whole segment is allowed.
+function Surface.IsRouteSegmentWalkable(context, from, to)
+    local startSurface, endSurface = from.outSurface, to.inSurface
+    if startSurface == 0 and endSurface == 0 then
+        return IsSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY)
+    elseif startSurface == 0 or endSurface == 0 then
+        return false
+    end
+    return Surface.IsLayerSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY, startSurface, endSurface)
+end
+
+--- Return where a route passes a search node, and whether it lies on the ground.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param node integer Registered portal key or endpoint pseudo-node key.
+--- @return number worldX Position on the vertical-on-map axis.
+--- @return number worldY Position on the horizontal-on-map axis.
+--- @return boolean ground Whether the ground holds the position on both sides.
+function Surface.GetNodePoint(context, node)
+    local endpoint = context.endpoints[node]
+    if endpoint then
+        return endpoint.worldX, endpoint.worldY, endpoint.leafKey < SURFACE.PIECE_LEAF_BASE
+    elseif node >= SURFACE.LINK_PORTAL_BASE then
+        return context.portalX[node], context.portalY[node], false
+    end
+    local worldX, worldY = Surface.GetPortalCrossing(context, node)
+    return worldX, worldY, true
+end
+
+--- Return the two leaves a search node joins, with the samples next to its crossing.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param node integer Registered portal key or endpoint pseudo-node key.
+--- @return integer leafA First leaf.
+--- @return integer? sampleA Sample of the first leaf's cell at the crossing, when known.
+--- @return integer? leafB Second leaf, or nil for an endpoint.
+--- @return integer? sampleB Sample of the second leaf's cell at the crossing, when known.
+function Surface.GetNodeLeaves(context, node)
+    local endpoint = context.endpoints[node]
+    if endpoint then
+        return endpoint.leafKey, nil, nil, nil
+    end
+    local _, _, sampleA, sampleB = Surface.GetPortalCrossing(context, node)
+    local other = context.portalB[node]
+    local leafB = (other - other % PORTAL_SIDE_SLOTS) / PORTAL_SIDE_SLOTS
+    if node >= SURFACE.LINK_PORTAL_BASE then
+        return context.portalA[node], sampleA, leafB, sampleB
+    end
+    local side = node % PORTAL_SIDE_SLOTS
+    return (node - side) / PORTAL_SIDE_SLOTS, sampleA, leafB, sampleB
+end
+
+--- Turn the search nodes of a route into route points, each with the surfaces on its two sides, and walk a hop that a straight
+--- segment cannot over the samples of its leaf.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param nodes integer[] Search nodes from the origin to the destination.
+--- @param directHops table<integer, boolean> Hops walked straight on the ground, by the index of their first node.
+--- @return LibNavMesh.RoutePoint[] route Route points.
+function Surface.BuildRoute(context, nodes, directHops)
+    local count = #nodes
+    local points, leaves, samples = {}, {}, {}
+    for index = 1, count do
+        local worldX, worldY = Surface.GetNodePoint(context, nodes[index])
+        local leafA, sampleA, leafB, sampleB = Surface.GetNodeLeaves(context, nodes[index])
+        points[index] = { worldX = worldX, worldY = worldY, inSurface = 0, outSurface = 0 }
+        leaves[index] = { leafA, leafB }
+        samples[index] = { [leafA] = sampleA }
+        if leafB then
+            samples[index][leafB] = sampleB
+        end
+    end
+
+    -- A hop crosses the leaf its two nodes share; when both share two, the one the route did not just cross.
+    local hopLeaves = {} --- @type table<integer, integer|false>
+    local previous
+    for index = 1, count - 1 do
+        local hopLeaf = false
+        if not directHops[index] then
+            local here, there = leaves[index], leaves[index + 1]
+            for side = 1, 2 do
+                local leaf = here[side]
+                if leaf and (leaf == there[1] or leaf == there[2]) and (not hopLeaf or hopLeaf == previous) then
+                    hopLeaf = leaf
+                end
+            end
+        end
+        hopLeaves[index] = hopLeaf
+        previous = hopLeaf
+        local surface = hopLeaf and hopLeaf >= SURFACE.PIECE_LEAF_BASE and hopLeaf or 0
+        points[index].outSurface = surface
+        points[index + 1].inSurface = surface
+    end
+    points[1].inSurface = points[1].outSurface
+    points[count].outSurface = points[count].inSurface
+
+    local route = { points[1] }
+    for index = 1, count - 1 do
+        local from, to = points[index], points[index + 1]
+        local hopLeaf = hopLeaves[index]
+        if hopLeaf and not Surface.IsRouteSegmentWalkable(context, from, to) then
+            local walk = Surface.WalkLeaf(context, hopLeaf, from, to, samples[index][hopLeaf], samples[index + 1][hopLeaf])
+            if walk then
+                for walkIndex = 1, #walk do
+                    route[#route + 1] = walk[walkIndex]
+                end
+            end
+        end
+        route[#route + 1] = to
+    end
+    return route
+end
+
 --- Drop waypoints that a straight, walkable segment makes unnecessary.
---- @param path LibNavMesh.Waypoints Route waypoints.
+--- @param path LibNavMesh.RoutePoint[] Route points.
 --- @param context LibNavMesh.SearchContext Query state, for walkability tests and yielding.
 --- @param exhaustive boolean? Whether to try every later waypoint, since reachability is not monotonic along a route.
---- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
+--- @return LibNavMesh.RoutePoint[] smoothed Route with redundant points removed.
 local function SmoothPass(path, context, exhaustive)
     local count = #path
     local goal = path[count]
@@ -2523,8 +3967,7 @@ local function SmoothPass(path, context, exhaustive)
                 coyield()
             end
         end
-        local a, b = path[from], path[to]
-        return IsSegmentWalkable(context, a.worldX, a.worldY, b.worldX, b.worldY)
+        return Surface.IsRouteSegmentWalkable(context, path[from], path[to])
     end
 
     local smoothed = { path[1] }
@@ -2571,9 +4014,9 @@ end
 --- Drop waypoints that a straight, walkable segment makes unnecessary.
 --- The first pass is fast but can stop at a blocked probe; a second pass tries every later waypoint.
 --- A further exhaustive pass cannot shrink the route: each waypoint's farthest walkable successor is still a candidate, and every candidate past it already failed.
---- @param path LibNavMesh.Waypoints Route waypoints.
+--- @param path LibNavMesh.RoutePoint[] Route points.
 --- @param context LibNavMesh.SearchContext Query state, for walkability tests and yielding.
---- @return LibNavMesh.Waypoints smoothed Route with redundant waypoints removed.
+--- @return LibNavMesh.RoutePoint[] smoothed Route with redundant points removed.
 local function SmoothPath(path, context)
     return SmoothPass(SmoothPass(path, context), context, true)
 end
@@ -2615,13 +4058,37 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         return nil, "NO_COVERAGE", "compiled terrain for the destination tile is not loaded"
     end
 
-    -- An endpoint off present terrain moves to the nearest present triangle; the route then starts or ends there.
-    local originTriangleID, destinationTriangleID, originX, originY, destinationX, destinationY
-    tile, originTriangleID, originX, originY = LocateEndpoint(mapTiles, tile, origin)
+    --- @type LibNavMesh.SearchContext
+    local context = {
+        mapTiles = mapTiles,
+        tiles = compiledTilesByIndex[origin.mapID],
+        leaves = {},
+        portalX = {},
+        portalY = {},
+        portalA = {},
+        portalB = {},
+        portalList = {},
+        portalListSide = {},
+        portalListCount = 0,
+        entranceClusterA = {},
+        entranceClusterB = {},
+        majorPieces = {},
+        crossings = {},
+        endpoints = {},
+        destination = destination,
+        expanded = 0,
+        sliced = sliced,
+        reportProgress = reportProgress,
+    }
+    local tiles = context.tiles
+
+    -- An endpoint off every floor moves to the nearest one; the route then starts or ends there.
+    local originLeafKey, destinationLeafKey, originX, originY, destinationX, destinationY
+    tile, originLeafKey, originX, originY = LocateEndpoint(context, tile, origin)
     if not tile then
         return nil, "NO_PATH", format("no walkable terrain within %d yd of the origin", ENDPOINT_SNAP_RADIUS)
     end
-    destinationTile, destinationTriangleID, destinationX, destinationY = LocateEndpoint(mapTiles, destinationTile, destination)
+    destinationTile, destinationLeafKey, destinationX, destinationY = LocateEndpoint(context, destinationTile, destination)
     if not destinationTile then
         return nil, "NO_PATH", format("no walkable terrain within %d yd of the destination", ENDPOINT_SNAP_RADIUS)
     end
@@ -2631,43 +4098,19 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     if destinationX ~= destination.worldX or destinationY ~= destination.worldY then
         destination = { mapID = destination.mapID, worldX = destinationX, worldY = destinationY }
     end
-
-    local tiles = compiledTilesByIndex[origin.mapID]
-    local originLeafKey = (tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX) * TILE_TRIANGLE_SLOTS + originTriangleID
-    local destinationLeafKey = (destinationTile.tileY * WORLD_TILES_PER_AXIS + destinationTile.tileX) * TILE_TRIANGLE_SLOTS + destinationTriangleID
-    --- @type LibNavMesh.SearchContext
-    local context = {
-        mapTiles = mapTiles,
-        tiles = tiles,
-        leaves = {},
-        portalX = {},
-        portalY = {},
-        portalB = {},
-        portalList = {},
-        portalListSide = {},
-        portalListCount = 0,
-        entranceClusterA = {},
-        entranceClusterB = {},
-        endpoints = {
-            [FIND_PATH_ORIGIN] = { worldX = origin.worldX, worldY = origin.worldY, leafKey = originLeafKey },
-            [FIND_PATH_DESTINATION] = { worldX = destination.worldX, worldY = destination.worldY, leafKey = destinationLeafKey },
-        },
-        destination = destination,
-        expanded = 0,
-        sliced = sliced,
-        reportProgress = reportProgress,
-    }
+    context.destination = destination
+    context.endpoints[FIND_PATH_ORIGIN] = { worldX = origin.worldX, worldY = origin.worldY, leafKey = originLeafKey }
+    context.endpoints[FIND_PATH_DESTINATION] = { worldX = destination.worldX, worldY = destination.worldY, leafKey = destinationLeafKey }
     local originLeaf = GetSearchLeaf(context, originLeafKey)
     local destinationLeaf = GetSearchLeaf(context, destinationLeafKey)
     if not originLeaf or not destinationLeaf then
         return nil, "NO_PATH", "an endpoint triangle is absent or does not name a leaf"
     end
 
-    -- Inside one leaf, walk straight unless that climbs a steep triangle; a route may still leave the leaf and descend back into it.
+    -- Inside one leaf, walk straight, or around a piece's gaps, unless that climbs a steep triangle; a route may still leave the leaf and descend back into it.
     local direct = false
     if originLeafKey == destinationLeafKey then
-        local uphill = destinationLeaf[3] * (destination.worldY - origin.worldY) + destinationLeaf[4] * (destination.worldX - origin.worldX)
-        direct = not destinationLeaf[2] or uphill <= 0
+        direct = not destinationLeaf[2] or Surface.IsLeafHopWalkable(context, originLeafKey, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
     end
 
     -- Cheaply reject a destination that no neighboring leaf may walk into, such as a steep peak.
@@ -2676,11 +4119,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         local enterable = false
         local first = destinationLeaf[5] --[[@as integer]]
         for index = first, first + destinationLeaf[6] - 1 do
-            local portalKey = context.portalList[index]
-            local deltaX = destination.worldX - context.portalX[portalKey]
-            local deltaY = destination.worldY - context.portalY[portalKey]
-            local uphill = destinationLeaf[3] * deltaY + destinationLeaf[4] * deltaX
-            if not destinationLeaf[2] or uphill <= 0 then
+            if not destinationLeaf[2] or Surface.IsLeafHopWalkable(context, destinationLeafKey, context.portalList[index], FIND_PATH_DESTINATION) then
                 enterable = true
                 break
             end
@@ -2691,6 +4130,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     end
 
     local nodes --- @type integer[]?
+    local directHops = {} --- @type table<integer, boolean> Hops walked straight on the ground, by the index of their first node.
     if direct then
         nodes = { FIND_PATH_ORIGIN, FIND_PATH_DESTINATION }
     elseif hierarchicalMaps[origin.mapID] then
@@ -2735,23 +4175,21 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         if not hops or not hopClusters then
             return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
         end
-        -- Walk each hop in a straight line when that is allowed, otherwise with a portal search inside its cluster.
-        local endpoints, portalX, portalY = context.endpoints, context.portalX, context.portalY
+        -- Walk each hop in a straight line on the ground when that is allowed, otherwise with a portal search inside its cluster.
+        local endpoints = context.endpoints
         nodes = { FIND_PATH_ORIGIN }
         for index = 2, #hops do
             local from, to = hops[index - 1], hops[index]
-            local fromEndpoint, toEndpoint = endpoints[from], endpoints[to]
-            if not fromEndpoint then
+            if not endpoints[from] then
                 EnsureSearchPortal(context, from)
             end
-            if not toEndpoint then
+            if not endpoints[to] then
                 EnsureSearchPortal(context, to)
             end
-            local fromX = fromEndpoint and fromEndpoint.worldX or portalX[from]
-            local fromY = fromEndpoint and fromEndpoint.worldY or portalY[from]
-            local toX = toEndpoint and toEndpoint.worldX or portalX[to]
-            local toY = toEndpoint and toEndpoint.worldY or portalY[to]
-            if IsSegmentWalkable(context, fromX, fromY, toX, toY) then
+            local fromX, fromY, fromGround = Surface.GetNodePoint(context, from)
+            local toX, toY, toGround = Surface.GetNodePoint(context, to)
+            if fromGround and toGround and IsSegmentWalkable(context, fromX, fromY, toX, toY) then
+                directHops[#nodes] = true
                 nodes[#nodes + 1] = to
             else
                 local _, parent = SearchPortalGraph(context, hopClusters[to], false, from, to)
@@ -2782,29 +4220,22 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             node = parent[node]
         end
         nodes = {}
+        directHops = {}
         for index = #reversed, 1, -1 do
             nodes[#nodes + 1] = reversed[index]
         end
     end
 
-    local path = {}
-    for index = 1, #nodes do
-        local node = nodes[index]
-        local endpoint = context.endpoints[node]
-        path[index] = {
-            mapID = origin.mapID,
-            worldX = endpoint and endpoint.worldX or context.portalX[node],
-            worldY = endpoint and endpoint.worldY or context.portalY[node],
-        }
-    end
-    path = SmoothPath(path, context)
+    local route = SmoothPath(Surface.BuildRoute(context, nodes, directHops), context)
 
-    -- Never return a route that leaves present terrain or climbs a steep triangle.
-    for index = 2, #path do
-        local from, to = path[index - 1], path[index]
-        if not IsSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY) then
+    -- Never return a route that leaves the walkable surfaces or climbs a steep triangle.
+    local path = {} --- @type LibNavMesh.Waypoints
+    for index = 1, #route do
+        local point = route[index]
+        if index > 1 and not Surface.IsRouteSegmentWalkable(context, route[index - 1], point) then
             return nil, "NO_PATH", "the found route failed walkability verification"
         end
+        path[index] = { mapID = origin.mapID, worldX = point.worldX, worldY = point.worldY }
     end
     return CreatePathHandle(path), nil
 end

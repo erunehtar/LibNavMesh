@@ -43,7 +43,7 @@ Compiled routes must suit every race, so the compiler uses the largest values:
 
 The radius was checked in game on 2026-12-13 with a level 1 human female, whose listed radius is 0.3056 yd: walked head-on into the north wall of the Lion's Pride Inn in Goldshire at 11 points between worldY 9.4 and −6.1, she stopped 0.29 to 0.38 yd from the exported wall collision, 0.31 yd at the median, with the reported positions rounded to 0.1 yd. The client therefore collides with the exported collision mesh at the listed radius, and a gap is passable when it is wider than twice the player's radius. The same test with a level 1 gnome male, the widest player at a listed radius of 0.3472 yd, against a straight wall on the lower floor of Anvilmar in Coldridge Valley (worldY 368.5, worldX −6051.1 to −6061.1): at the 7 of 9 points where the floor under him is exported he stopped 0.35 yd from the wall collision; at the other two the floor mesh has an opening and his height is unknown. The compiled 0.6944 yd gap width is therefore the client's.
 
-The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary](glossary.md#terrain-and-tiles)), so a gap the player fits through can be narrower than one triangle. The obstacle pass therefore rasterizes collision at about a quarter of a yard (grid step / 8, 0.26 yd, matching the emulators' 0.2667 yd voxel) before deciding which triangles to block; see [world-features.md](world-features.md#step-1-obstacles).
+The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary](glossary.md#terrain-and-tiles)), so a gap the player fits through can be narrower than one triangle. The obstacle pass therefore rasterizes collision at about a quarter of a yard (grid step / 8, 0.26 yd, matching the emulators' 0.2667 yd voxel) before deciding which triangles to block; see [world-features.md](world-features.md#carving-current-data).
 
 ## Walking
 
@@ -90,7 +90,7 @@ Neither error is safe. A value too high lets routes climb ledges that block in g
 
 ### Headroom
 
-A position is walkable only if the player's cylinder fits above it. The obstacle pass uses the band from step height to player height above the ground: collision inside `(ground + stepHeight, ground + playerHeight]` within the player's radius blocks the ground, collision up to step height counts as ground, and collision entirely below the ground or above the band is ignored. The terrain under a deck lower than the player's height becomes unwalkable, and the deck itself becomes a layered surface (see [world-features.md](world-features.md#step-3-layered-surfaces)).
+A position is walkable only if the player's cylinder fits above it. The obstacle pass uses the band from step height to player height above the ground: collision inside `(ground + stepHeight, ground + playerHeight]` within the player's radius blocks the ground, collision up to step height counts as ground, and collision entirely below the ground or above the band is ignored. The terrain under a deck lower than the player's height becomes unwalkable, and the deck itself becomes a walkable layer once the step 1 heightfield replaces the obstacle pass (see [world-features.md](world-features.md#step-1-walkable-surfaces)).
 
 ### Speeds
 

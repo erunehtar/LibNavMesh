@@ -41,4 +41,4 @@ The formula was checked against the origins of `adt_25_56`, `adt_25_55`, `adt_24
 ## Open Questions
 
 - Cross-map routes need explicit navigation links between map datasets; two endpoints with different `mapID` values are not connected merely because both datasets are loaded.
-- Overlapping walkable surfaces at the same planar position cannot be distinguished by `worldX, worldY` alone. Do not overload `mapID` to represent vertical layers; it must stay the `Map.db2` ID.
+- Overlapping walkable surfaces at the same planar position cannot be distinguished by `worldX, worldY` alone, so a route endpoint takes an optional `worldZ` elevation in yards that picks the floor nearest it (see [path-search.md](path-search.md#query)); returned waypoints stay planar. Do not overload `mapID` to represent vertical layers; it must stay the `Map.db2` ID. Layers are step 1 of [world-features.md](world-features.md#step-1-walkable-surfaces).

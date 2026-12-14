@@ -214,7 +214,7 @@ The running log of path-search performance work, with the benchmark routes, the 
 
 ## World Features
 
-The plan and order for compiling placed objects, liquids, layered surfaces and off-mesh links, with the decisions taken so far, is in [world-features.md](./world-features.md).
+The plan and order for compiling walkable surfaces (placed objects and layers), liquids and off-mesh links, with the decisions taken so far, is in [world-features.md](./world-features.md).
 
 ## Coordinates and Map IDs
 

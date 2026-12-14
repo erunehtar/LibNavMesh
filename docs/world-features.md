@@ -1,62 +1,256 @@
 # World Features
 
-Plan for compiling the parts of the world the navigation data does not yet model: placed objects, liquids, surfaces above or below the terrain, and off-mesh links. The compiler handles terrain only (see [navmesh-compiler.md](navmesh-compiler.md)), so path-search optimization on terrain alone is paused: these features change the graph, its costs and the benchmark routes, and measurements made before them would not carry over (see [Phase Breakdown](path-search-optimization.md#phase-breakdown-2026-12-13)). Terms such as leaf, cell map, portal and cluster are defined in the [glossary](glossary.md).
+Plan for compiling the parts of the world the navigation data does not yet model well: placed objects, surfaces above or below the terrain, liquids and off-mesh links. The compiler handles terrain and carves placed-object collision out of it (see [navmesh-compiler.md](navmesh-compiler.md)); this plan replaces that carving with walkable surfaces. Path-search optimization on the current data is paused: these features change the graph, its costs and the benchmark routes, and measurements made before them would not carry over (see [Phase Breakdown](path-search-optimization.md#phase-breakdown-2026-12-13)). Terms such as leaf, cell map, portal and cluster are defined in the [glossary](glossary.md).
 
 ## Order
 
 Each step is implemented, validated and measured before the next one starts, and each can ship on its own:
 
-1. **Obstacles carved into the terrain.** Placed objects that block the ground mark the terrain triangles under them absent. No schema change.
-2. **Costs in time, and liquids.** The search cost changes from yards to seconds, and liquid triangles get their own classes and movement costs. Schema change.
-3. **Layered surfaces.** Bridges, docks, ramps, building floors and interiors such as Ironforge and the Undercity become extra walkable layers linked to the terrain. Schema change.
-4. **Off-mesh links.** Flight paths first, then portals and the hearthstone. Needs an admissible heuristic that accounts for links, such as landmarks.
+1. **Walkable surfaces.** A column heightfield over the terrain and every placed object's collision, M2, WMO and doodad alike, keeps the surfaces a player can stand on and groups them into layers. It replaces the current carving of obstacles out of the terrain and the separate layered-surfaces step planned before: bridges, docks, ramps, building floors and interiors such as Ironforge and the Undercity become layers in the same pass that walls off obstacles. Schema change.
+2. **Costs in time, and liquids.** The search cost changes from yards to seconds, and liquid surfaces get their own classes and movement costs. Schema change.
+3. **Off-mesh links.** Flight paths first, then portals and the hearthstone. Needs an admissible heuristic that accounts for links, such as landmarks.
 
-[Jumps and drops](#jumps-and-drops) are not a separate step: step 1 keeps what they need, and they are implemented with step 3, whose height data they share.
+[Jumps and drops](#jumps-and-drops) are not a separate step: they build on the obstacle tops and ledge heights the step 1 heightfield produces, once it ships.
 
-Designing the layer schema first, so that steps 1 and 2 land in it directly, would save one schema change but delay every visible result; it was considered and not chosen.
-
-Every step extends fine-mesh validation and, where useful, the [benchmark routes](path-search-optimization.md#benchmark-routes), and records its measured disk and memory cost in the [field budget](navmesh-compiler.md#field-budget). Agents do not bump the schema, LibStub or TOC versions; schema changes are prepared and the user decides on the bump.
+Every step extends fine-mesh validation and, where useful, the [benchmark routes](path-search-optimization.md#benchmark-routes), and records its measured disk and memory cost in the [field budget](navmesh-compiler.md#field-budget). As [AGENTS.md](../AGENTS.md#performance-measurements) requires, every change is measured before and after on all four axes: synchronous search speed on every benchmark route, search memory per query, initial memory footprint with all data loaded, and data size on disk; an axis that worsens says why. Agents do not bump the schema, LibStub or TOC versions; schema changes are prepared and the user decides the format and the bump.
 
 ## Inputs
 
-The export already contains what steps 1 to 3 need; see [README.md](README.md) for the file formats:
+The export already contains what steps 1 and 2 need; see [README.md](README.md) for the file formats:
 
 - `adt_<Y>_<X>_ModelPlacementInformation.csv`: the M2 and WMO instances each tile places, with position, rotation and scale (431 of the 736 Azeroth tiles have one).
 - `.phys.obj` collision meshes beside the model OBJs under `world/` (5,337 in the current snapshot). After the exporter fix, every Azeroth M2 placement has one; an empty one belongs exactly to the models whose metadata gives a zero collision sphere and box (bushes, plants, critters), and only two WMOs (8 placements) have none. Rule: no `.phys.obj` means no collision.
 - `<wmo>_set<sets>_ModelPlacementInformation.csv`: the doodads of a WMO, which its own collision mesh excludes; only map 2991 and one Azeroth WMO have one in the current snapshot.
 - The DB2 CSVs at the version root, from which the compiler reads the player's collision size.
-- `liquid_<Y>_<X>.json`: per chunk, the liquid instances with their liquid type, extent bitmap, height levels and vertex data.
+- `liquid_<Y>_<X>.json`: per chunk, the liquid instances with their liquid type, extent bitmap, height levels and vertex data (step 2).
 
-Step 4 needs data the export lacks: the `TaxiNodes`, `TaxiPath` and `TaxiPathNode` DB2 tables for flight paths.
+Step 3 needs data the export lacks: the `TaxiNodes`, `TaxiPath` and `TaxiPathNode` DB2 tables for flight paths.
 
-## Step 1: Obstacles
+## Step 1: Walkable Surfaces
 
-The compiler places each collision mesh from the placement files, finds where it meets the walkable ground with too little headroom for a player, and marks the terrain triangles there absent. Objects standing beside the terrain without blocking it change nothing.
+### Why Carving Is Replaced
 
-Implemented (2026-12-13); the compiler side is described in [navmesh-compiler.md](navmesh-compiler.md#obstacles) and the runtime's endpoint snapping in [path-search.md](path-search.md#query). Decisions:
+The current data (on main, compiled with `--obstacle-rule medial`) treats the terrain as the only surface and removes from it whole fine triangles, half of a 4.17 yd cell, wherever collision reaches into the headroom band above the ground (see [Carving](#carving-current-data)). That model fails in three ways:
+
+- **Thin corners are cut or gaps closed.** A triangle is either kept or carved, so an object that only clips a triangle leaves its corner walkable: the end of a Goldshire fence near worldX −9474.5, worldY 167 is cut by about 1.25 yd. A stricter rule such as `any` closes real gaps instead (see [Narrow Gaps](#narrow-gaps)). No rule over whole triangles is right on both sides.
+- **Surfaces become obstacles.** Collision is measured only against the terrain under it, so a bridge deck or ramp that passes through the headroom band is carved as an obstacle instead of walked on: the Burning Steppes lavabridge M2 near worldX −8507, worldY −2560, and the Blackrock Mountain ramp (WMO `md_cavetunnel01`) near worldX −7952, worldY −1139, which turns the stormwind-blackrock destination into an island.
+- **Nothing can be added.** Carving only removes terrain, so it cannot connect places that terrain alone does not, such as the Dun Algaz pass or Thandol Span.
+
+M2 and WMO collision must be treated alike: whether a mesh is a model or a world model says nothing about whether it is a floor, a wall or a deck.
+
+### Approach
+
+Decided (2026-12-14): the compiler builds its own column heightfield in `tools/compiler/navmesh_compile.cpp`, rather than using Recast, so that the output can stay in the runtime's grid form and the existing placement and raster code is reused.
+
+- **Rasterize.** Terrain, M2, WMO and WMO doodad collision are rasterized together into columns on the existing 0.26 yd raster (`kRasterStep`, 16 samples per cell side), each column holding the solid spans the meshes occupy. Placement loading (`LoadObstacles`, `ObstacleSet`, `PlacedInstance` and the transforms validated for both row types, see [navmesh-compiler.md](navmesh-compiler.md#obstacles)) and the per-tile raster (`RasterizeObstacles`, `ClippedHeightRange`, `PointTriangleDistanceSquared`, `FineTerrainHeight`) are reused.
+- **Keep walkable tops.** A span's top is walkable when it has at least the player's height of headroom up to the next span above (2.43 yd), its surface slopes under 50°, and no collision within the player's radius (0.347 yd) of the sample reaches the band from step height to player height above it. Radius and height are read per version from the DB2 tables by `ReadPlayerSize`; the 1.15 yd step height and the 50° slope limit stay constants at the top of the compiler (see [player-movement.md](player-movement.md)). Terrain under a low deck loses its headroom and drops out; a deck high enough to walk under leaves the ground below walkable.
+- **Group into layers.** Walkable tops whose neighbors lie within the step height of each other are connected; connected tops form layers. The terrain stays the base layer, and extra layers exist only where objects add surfaces.
+
+Phase 1 settled the details (2026-12-14):
+
+- **Terrain is a surface, not a solid.** The terrain adds a span of zero thickness at each sample's ground, the height carving used, so floors under it, such as caves and buried WMO interiors, keep their headroom up to the terrain above them. Collision spans that overlap merge, so a rock embedded in the ground replaces the ground with its own top.
+- **Merged tops keep the flags of the highest surface,** or of every surface within step height of it, as Recast does, so that a steep edge does not hide the deck or tread it borders, and collision up to step height above a floor stays walkable, as under carving.
+- **The radius is applied by the band test of carving, not by eroding the raster.** Carving's test, collision within the player's radius reaching `(floor + stepHeight, floor + playerHeight]`, is exact per sample; it now runs against every walkable top instead of the ground alone. Eroding by whole samples would move walls by up to one sample. Drops are not eroded: a player can stand at a ledge. Terrain triangles count as collision only for floors away from terrain level, such as a deck against a hillside.
+- **Terrain floors connect as the terrain does.** Two neighboring floors at terrain level are connected whatever their height difference, since the terrain's steep codes already govern its slopes; connecting them only within step height split every cliff into one-sample-wide strips.
+- **Layers are ranks.** A floor's layer is its rank among the walkable floors of its column, from the bottom, so each layer holds one height per sample. A connected surface changes layer where it passes over or under another floor, as a bridge deck does over its gorge; such a change is a link between layers, the counterpart of a portal.
+- **Output.** Still grid-based: cells are named by their position, with no polygons. Finer cells replace whole-triangle carving near objects, so a corner or a gap follows the raster rather than the 2.083 yd terrain grid, and extra layers are stored only where they exist, linked to their neighbors through portals as tile seams are now. The encoding is chosen in phase 2.
+
+### Phases
+
+1. **Compiler prototype (done 2026-12-14, see [Phase 1 Results](#phase-1-results)).** The heightfield and layer grouping, behind a compiler flag, with debug output: an OBJ of the walkable tops per layer and a per-tile bitmap like today's `--obstacle-debug`. It is checked on four places:
+   - Goldshire: the fence end near worldX −9474.5, worldY 167 is walled off to within one raster sample, and the blocked ring of tree model 7549691 at worldX −9463.3, worldY 209.1 still matches the stops measured in game (see [Known Places](#known-places)).
+   - The Burning Steppes lavabridge near worldX −8507, worldY −2560: the deck is a walkable layer joined to the road at both ends, and the doorway on the Redridge road near worldX −8545, worldY −2560 stays open.
+   - The Blackrock Mountain ramp near worldX −7952, worldY −1139: the ramp is a walkable layer joined to the terrain at its foot, and the terrain under it is walkable only where it has headroom.
+   - Thandol Span, the destination of the stratholme-thandol route: the bridge is a layer above the gorge.
+2. **Data format (done 2026-12-14, see [Phase 2 Format](#phase-2-format)).** Choose the encoding of fine cells and layers and size it on all of Azeroth: bytes per tile in the [field budget](navmesh-compiler.md#field-budget), against today's 130.7 MiB on disk and 52.3 MiB in memory. The runtime must read it directly at search time, without decoding into larger tables. The user decides the schema change and its version; see [Phase 2 Format](#phase-2-format).
+3. **Runtime (done 2026-12-14, see [Phase 3 Results](#phase-3-results)).** Layer-aware portal search and segment walks, so that a segment across a bridge is checked against the deck rather than the ground beneath it; smoothing and verification that follow layers through their links; a cluster graph built over layers; and layer-aware endpoints. The client likely provides no player height, so an endpoint's layer is inferred, for example from the surface nearest a supplied height or from the layer of the previous position, and the endpoint snap radius is measured again.
+4. **Regenerate and measure (done 2026-12-14, see [Phase 4 Results](#phase-4-results)).** Regenerate every map, extend fine-mesh validation (`tools/benchmarks/route.lua --obstacles`) to layers, run the benchmark routes, and record the four axes and the field budget.
+
+### Phase 1 Results
+
+The prototype runs with `--surfaces <dir>` (see [navmesh-compiler.md](navmesh-compiler.md#build-and-run)); it leaves the compiled data unchanged, so the four performance axes are unchanged, and with `--obstacle-rule medial` the compiler still writes byte-identical tiles and bitmaps. The tile form writes an OBJ of the walkable floors per layer and a floor dump with each floor's height and component, which the checks below read; the four places were checked on 2026-12-14 against `wowf/1.60.1.71346`:
+
+- **Goldshire.** The fence end near worldX −9474.5, worldY 167 is walled off sample for sample: the terrain-level bitmap differs from carving's exact blocked-sample raster there by one sample, where carving left a 1.25 yd corner of a triangle walkable. The blocked ring of tree model 7549691 at worldX −9463.3, worldY 209.1 matches carving's to within one sample, and the cone above the ring is not a floor. Over the whole tile `adt_31_49`, 140,662 samples are blocked under both, 10,569 only under carving and 1,937 only under the prototype; most of the former lie inside buildings, whose floors sit just above step height over the ground and are now walkable surfaces.
+- **Burning Steppes lavabridge.** The deck, about 2.3 yd above the ground near worldX −8507, worldY −2560, is a walkable floor in the tile's main component, joined to the road at both ends; the ground under it lacks the headroom and drops out. The doorway on the Redridge road near worldX −8545, worldY −2560 (tile `adt_36_48`) stays open, about 10 yd wide, with the gate's arch above it as extra layers.
+- **Blackrock Mountain ramp.** The ramp near worldX −7952, worldY −1139 is a layer above the terrain, joined to it at its foot, and the terrain under it stays walkable only where it has headroom. The stormwind-blackrock destination has two floors, the ground and the ramp 8.3 yd above it, both in the tile's main component, where carving made it an island.
+- **Thandol Span.** The bridge is a layer over the gorge, connected to the terrain at the tile's north end, with two or more floors per column along it; the stratholme-thandol destination is on terrain at the bridge's north end. The span continues into the next tile, and components are counted within tiles only, so crossing it end to end waits for the runtime's cross-tile links.
+
+Azeroth, compiled with `--obstacle-rule none --surfaces` on a 24-thread desktop: the tiles took 10 min 52 s, against about 13 min for carving, and the whole run 12 min 43 s. Of 3.09 billion raster samples:
+
+| Walkable floors in a column | Samples | Share |
+| --- | --- | --- |
+| None | 11.5 M | 0.4% |
+| One | 2,980 M | 96.5% |
+| Two | 44.1 M | 1.4% |
+| Three | 36.5 M | 1.2% |
+| Four or more | 14.9 M | 0.5% |
+
+- 406 of the 736 tiles hold a column with more than one floor. The most floors in one column is 19, in Karazhan near worldX −11071, worldY −1977; the Blackrock Mountain tile reaches 13.
+- 172 M floors lie above another floor in their column, 5.6% of the 3.25 billion floors; 188 M floors are away from terrain level, and 25.4 M samples have ground but no walkable floor within step height of it.
+- 26.2 M neighbor connections change layer. Within tiles there are 449,415 components, 364,403 never at terrain level and 392,357 smaller than a cell (256 samples): roofs, crates and the tops of other objects no route can reach. Phase 2 should drop components that touch neither terrain level nor a larger surface, as Recast drops regions below a minimum area.
+- The terrain-level bitmaps take 203 MB.
+
+### Phase 2 Format
+
+Decided by the user (2026-12-14):
+
+- **Exact masks on the ground.** A cell that objects only partly block stores which of its 16×16 raster samples a player can stand on, 32 bytes, so walls follow the prototype sample for sample. Measured on the Azeroth bitmaps: 437,730 such cells (3,623 more are blocked whole), about 13.4 MiB, 26% over today's 52.3 MiB in memory; 8×8 masks would have cost 3.3 MiB but blocked 6.7 M more samples (26%), and 4×4 masks 0.8 MiB and 19.4 M more samples (76%).
+- **Unreachable surfaces are dropped.** Components are joined across tile seams, and every surface no path from open ground reaches is dropped; interiors reached through doors or stairs, such as Karazhan and the Undercity, stay. Since phase 3 this covers the ground too: terrain sealed inside models is culled (see [Sealed Ground](#sealed-ground)).
+- **Endpoints take an optional height.** With it, the runtime picks the floor nearest the height; without it, the terrain-level floor or the column's only floor. Each extra layer therefore stores its height.
+- **The schema stays at version 1:** nothing has been released, so the format changes in place.
+
+Measured before choosing the nodes: of the 1.15 M ground triangles that objects partly block on Azeroth, 493,181 hold more than one walkable piece, usually a wall or fence through the triangle, and the pieces other than the largest hold 3.0 M samples; 242,460 masked cells hold more than one piece. A triangle therefore cannot be one node whose whole walkable part is reachable, and per-piece masks would have tripled the cost. The format keeps one node per triangle and makes the graph conservative instead:
+
+- **The mask is the truth for standing; the graph uses each triangle's largest piece.** A cell's ground mask keeps every walkable sample, so segment walks, smoothing and verification accept every sample a player can stand on. The search reaches a triangle only through its largest walkable piece: the compiler opens a side between two triangles only where their largest pieces touch, so every graph path is a real path. A sample in a smaller piece is walkable but is not a node; an endpoint there snaps to a node, as an endpoint in a carved triangle does today.
+- **A sample belongs to the triangle containing its center,** and a sample on a diagonal to the lower triangle type of the two.
+- **Layer pieces are cell-sized nodes.** In each cell, the floors away from terrain level that connect within the cell form a piece; it has its own mask, its height range, and explicit links. Ground and layers stay separate: a floor within step height of the terrain is ground, and the triangles' steep codes still apply to it; a layer floor is walkable by its slope, so a piece carries no codes.
+- **Links are explicit and stored in both cells.** Every connection that involves a layer piece, to another piece or to a ground triangle, in the same cell, a neighboring cell or the neighboring tile, is a link with the sample where it crosses, which the runtime uses as the portal point.
+
+Encoding, all little-endian, in schema 1:
+
+- **Record order.** `fineTriangles` holds first the records of extended groups, the 2-by-2 groups with a cell that has a ground mask, layer pieces or links, in cell-map order, then the other records in cell-map order. Extended groups always have a record, even over a terrain hole, and never merge; neither do cells with a carved triangle. The runtime tells an extended record by its index: it is below `#groupExtras / 16`.
+- **`groupExtras`:** 16 bytes per extended record: for its four cells in quadrant order (`cellZ % 2 * 2 + cellX % 2`), a uint16 ground mask number, then a uint16 layer cell number; 0 means none, otherwise the 1-based record number in `groundMasks` or `layerCells`.
+- **`groundMasks`:** 33 bytes per distinct mask of the tile: 32 bytes with one bit per sample, bit `sampleX % 8` of byte `sampleZ * 2 + sampleX / 8`, set where a player can stand at terrain level; then one byte of open sides: bit `t` when triangle `t`'s outer side (type 0 faces +X, 1 +Z, 2 −X, 3 −Z) connects to the neighboring cell's facing triangle, and bit `4 + t` when triangle `t` connects to triangle `t + 1` (mod 4) of the same cell. A triangle with no walkable sample is coded absent. In a cell without a mask every present triangle is walkable throughout.
+- **`layerCells`:** 10 bytes per cell with layer pieces or links, numbered in the order the extended groups name them: uint16 cell (`cellZ * 128 + cellX`), so the runtime can find a link record's cell from its index; uint16 first piece (0-based in `layerPieces`), uint8 piece count, uint24 first link (0-based in `layerLinks`), uint16 link count.
+- **`layerPieces`:** 6 bytes per piece, bottom up within its cell: uint16 mask number (0 for every sample of the cell, else 1-based in `layerMasks`), then int16 lowest and highest floor height in eighths of a yard.
+- **`layerMasks`:** 32 bytes per distinct partial piece mask, laid out as a ground mask.
+- **`layerLinks`:** 4 bytes per link, grouped by cell and sorted: uint8 source node, uint16 holding the direction in its low 3 bits (0 same cell, 1 +X, 2 +Z, 3 −X, 4 −Z) and the target node above them, uint8 crossing sample (`sampleZ * 16 + sampleX` in the source cell). A cell's nodes are its ground triangles 0 to 3 and its layer pieces as 4 and up, so a cell holds at most 252 pieces. A link to the neighboring tile names the node in the neighbor's cell. A ground triangle's link crosses inside the triangle: half a sample from its sample's center toward the neighbor lies in the triangle's closed region, so a cell's corner sample, which belongs to one of the two triangles meeting there, never links across the other one's side (since phase 4; see [Steep Exceptions](#steep-exceptions)).
+- **`steepExceptions`:** the portal pairs of steep triangles whose walkability differs from the steep rule (see [Steep Exceptions](#steep-exceptions)): a uint16 count of triangles, then per triangle in increasing ID order a uint16 canonical triangle ID and a uint16 byte offset of its pairs within the field; at that offset a uint8 pair count, then per pair a uint8 from slot, plus 128 when the pair is walkable, and a uint8 to slot. A slot names a portal of the triangle: 1 to 3 its sides, as the runtime numbers them, and 4 + k the link in the k-th record of its cell's layer links. Tiles without exceptions omit the field.
+
+Tiles without surface data omit the fields. Under `--obstacle-rule surfaces` the compiler writes this encoding, and since phase 3 builds the cluster graph over triangles, layer pieces and links, which the runtime reads as described in [Walkable Surfaces](path-search.md#walkable-surfaces).
+
+Measured on Azeroth on 2026-12-14 (`--obstacle-rule surfaces`, 755,524 ms for the whole run; every tile passes `tests/validate_tile.lua`, and on the four phase 1 tiles every ground mask matches the phase 1 bitmap sample for sample):
+
+- 437,724 masked cells (414,055 distinct masks within their tiles), 31,144 triangles carved whole, 237,986 extended groups.
+- 568,494 of 1,916,787 layer pieces are reached from terrain level; the rest are dropped. The Undercity's floors, from −66 to −43 yd under the ruins, are kept, so a walkable path reaches them.
+- 1,899,042 links in 383,921 layer cells.
+
+| Field | Bytes on Azeroth |
+| --- | --- |
+| `fineTriangles` | 33,567,712 (28,030,000 under `medial`: cells with surface data stay fine) |
+| `groupExtras` | 3,807,776 |
+| `groundMasks` | 13,663,815 |
+| `layerCells` | 3,071,368 (3,839,210 since phase 3 added the cell) |
+| `layerPieces` | 3,410,964 |
+| `layerMasks` | 12,372,416 |
+| `layerLinks` | 7,596,168 |
+
+Initial footprint with all of Azeroth loaded: 95.3 MiB, against 52.3 MiB under `medial` (+82%); disk 252.1 MiB against 130.7 MiB (+93%), as the masks are dense binary and most of their bytes are written as escapes. The ground masks cost what was expected; the layers, about 26 MB, were not priced before. The user accepted the cost as measured (2026-12-14), keeping exact masks on layers rather than 8×8 masks, which would have saved about 9 MiB. Search time and memory per query are not measured, since the runtime ignores the new fields until phase 3.
+
+### Phase 3 Results
+
+The runtime reads the surfaces in place, as described in [Walkable Surfaces](path-search.md#walkable-surfaces); the main choices:
+
+- **Search over the graph, cross where the masks allow.** The portal search and cluster graph keep midpoints; route assembly then picks crossings on masked sides and at links, and walks a hop that a straight line cannot over the samples of its leaf.
+- **One surface per segment.** Every route point carries the surface on each side; ground segments use the triangle walk plus the masks, layer segments the pieces and their links, and smoothing and verification never join points across a change of surface.
+- **Layer pieces and link portals get their own keys** below 2^31, so they fit the uint32 cluster entrance keys; `layerCells` gained a uint16 cell, so a cluster graph's link key leads back to its record.
+- **Endpoints take an optional `worldZ`.** It picks the floor nearest it within 1 yd; without it, an endpoint takes the ground.
+
+Measured on Azeroth compiled with `--obstacle-rule surfaces`, against the `medial` data and runtime on main, with `tools/benchmarks/measure.lua` (median of 11 warm runs, desktop Lua 5.1). "Runtime" is the phase 3 runtime alone (719 s compile, largest cluster 313 entrances); "culled" adds [Sealed Ground](#sealed-ground) (1,075 s compile, largest cluster 263). All 736 tiles pass `tests/validate_tile.lua` in both.
+
+| Axis | `medial` | Runtime | Culled |
+| --- | --- | --- | --- |
+| stormwind-blackrock | 11 ms, 1.54 MiB, `NO_PATH` | 19 ms, 1.79 MiB, `NO_PATH` | 253 ms, 19.57 MiB, 66 points |
+| stratholme-thandol | 212 ms, 15.81 MiB, 97 points | 362 ms, 25.18 MiB, 128 points | 336 ms, 25.36 MiB, 127 points |
+| plaguelands-stranglethorn | 26 ms, 3.08 MiB, `NO_PATH` | 1,750 ms, 95.63 MiB, 302 points | 1,646 ms, 95.80 MiB, 294 points |
+| Initial footprint | 52.3 MiB | 97.8 MiB | 92.8 MiB |
+| Disk, Azeroth | 130.7 MiB | 258.2 MiB | 241.6 MiB |
+
+- Against `medial`, every axis is worse. The graph has more leaves and portals, the layer pieces and their links, and route assembly and the walks read the masks; the footprint and disk add phase 2's accepted cost plus the cell in `layerCells` and the larger cluster graphs. Culling recovers 5% of the footprint and 6% of the disk.
+- **stormwind-blackrock** routes once sealed ground is culled: 5,469 yd in 66 points, ending on the Blackrock Mountain ramp. Its time and memory are not comparable with the `NO_PATH` columns, which stop early. Before culling, the destination took the ground sealed under the ramp, and routed only with `worldZ` on the ramp (176.3 or 177.1 yd); to the ramp's foot (−7959.9, −1157.7), `tools/benchmarks/route.lua` took 298 ms for 5,441 yd in 64 points, against 165 ms for 5,429 yd in 49 points under `medial`.
+- **plaguelands-stranglethorn** now crosses from the north of the Eastern Kingdoms to the south, which terrain alone could not; the abstract search expands about 130,000 nodes.
+- **Validation.** `route.lua` now accepts a sample off the ground rules when a layer piece holds it; the three routes pass with 0 violations, with 132 to 2,311 samples on layers. 200 random queries up to 600 yd apart (seed 7) gave 122 routes under `medial`, 123 with the runtime and 124 culled, no verification failure, and 2,121, 2,567 and 2,459 ms in all. That sample was too small: phase 4's 2,000 queries per map found about 1.4% of found routes failing verification, fixed as described in [Steep Exceptions](#steep-exceptions).
+- Kalimdor and map 2991 are not measured, and `data/` is not regenerated; both are phase 4.
+
+### Sealed Ground
+
+The terrain heightmap runs on under placed models, so a model with walls and a deck, such as the Blackrock Mountain ramp, encloses terrain with headroom that every per-sample test accepts. Under the ramp at the stormwind-blackrock destination the deck is 8.3 yd above the ground and the ramp's side walls reach into the terrain along its whole edge, but phase 1 counted the pocket in the main component: it joined any two neighboring terrain-level floors whatever their height difference, and the pocket's ground met open ground only up a buried cliff rising 3 to 7 yd per raster sample, from 146 to 245 yd. Decided by the user (2026-12-14), the compiler now culls such ground:
+
+- **Floors join within step height only,** terrain-level floors included; slopes up to about 77° at the raster's 0.26 yd stay joined. Across a seam, two terrain-level floors still open the side between their triangles, whose steep codes rule on the slope, but join components only within step height.
+- **Open ground seeds reachability:** the ground of a column without collision at any height. Ground and layer pieces that no step-height path joins to open ground, across tile seams, are dropped; a culled sample is blocked in its ground mask and in the `--surfaces` bitmaps.
+- **Two passes.** Masks are encoded per tile, before tiles are joined, so a tile culls its unseeded components that stay inside it; after the join, the tiles holding a border component that no tile's open ground reaches are compiled again with those components named, which the deterministic component numbering allows. On Azeroth the second pass adds about 6 minutes.
+
+On Azeroth, 36.7 M samples are culled, beside 25.4 M blocked by the headroom rules; 585,418 triangles are carved whole, against 31,144. The largest culls lie under rock models on mountain ridges, such as along the Burning Steppes' east edge (tile 39_46, where 722,000 of 936,000 samples without terrain-level ground have a walkable floor at least 2.43 yd above), and inside walled structures such as Karazhan (tile 35_52). Kept layer pieces fall from 568,494 to 491,997 under the stricter joining; the Undercity keeps all 10,237 of its pieces below −30 yd. A roofed pocket that a player could only drop into from a cliff is culled too, since no walk leads back out. The compiler counts, within tiles, the culled pockets beside a kept floor more than step height above them with room to fall: 15,721 on Azeroth (5.5 M samples, 35,084 of them right below a ledge), 56,477 on Kalimdor (8.6 M samples, 105,725) and 2,143 on map 2991 (0.7 M samples, 6,636). The largest on Azeroth holds 2.2 M samples near worldX 0, worldY 198, entered from 39 samples; others lie behind the walls west of Stormwind and behind the Greymane Wall. Routes that drop into them wait for [Jumps and Drops](#jumps-and-drops).
+
+### Steep Exceptions
+
+Phase 4's sweeps of 2,000 random queries per map found about 1.4% of found routes failing verification: route assembly could not walk a hop the search had chosen. All of them crossed a steep triangle or reached a layer link at a tile seam:
+
+- **The search's steep rule is a stand-in.** The portal search and the cluster graph allow a move across a steep triangle between two portals when the line between the portals' midpoints does not climb. Route assembly crosses at the portals' actual crossings, which move off the midpoint wherever the triangle's cell or its neighbor has a ground mask, and must stay on the mask; a notch in the mask can leave no walk that never climbs, and a moved crossing can turn the line uphill.
+- **Layer links on a tile seam.** A link's crossing computed in one tile can lie a hair inside the neighboring tile's raster, as tile origins are up to 0.0013 yd off the grid; the layer walk now ignores the first and last 0.003 yd of a segment, as the ground walk already did at seams.
+- **Links a ground triangle cannot reach.** A cell's corner sample belongs to one of the two triangles meeting there, and the compiler linked it to a layer floor across the other triangle's side, where no walk inside its own triangle reaches the crossing. The compiler now keeps a ground link only when its crossing lies in the triangle.
+
+Fixes, decided by the user (2026-12-14) to favor exactness over size, with nothing loosened:
+
+- **Route assembly walks a hop as far as the rules allow.** A hop a straight segment cannot walk goes from its start to any sample of the leaf within one sample of the crossing that it reaches in a straight walkable segment, over neighboring samples, then straight to its end; every segment of the walk passes the same test verification applies, and a step that fails it is banned and the walk sought again.
+- **Steep exceptions make the search exact.** `tools/compiler/steep_exceptions.lua` runs the runtime's own hop test (`Surface.IsLeafHopWalkable`) on every directed pair of portals of every steep fine triangle whose cell or outer neighbor has a ground mask, or whose cell has layer links, and writes each pair where it differs from the steep rule, in either direction. The map is then compiled a second time with `--steep-exceptions`: the cluster graph follows them, and tiles store them in `steepExceptions`, which the portal search reads for steep leaves. The tool also checks compiled data: it reports every pair whose effective rule still differs from the walk, and must report none.
+- **Endpoints are tested exactly.** A move between an endpoint and a portal of a steep leaf, and an origin and destination in one steep leaf, use the same hop test at query time.
+
+### Phase 4 Results
+
+Every map in `data/` is regenerated with `--obstacle-rule surfaces` and steep exceptions, in two passes per map as `compile_all_tiles.ps1` now runs them: compile, find the exceptions, compile again. Every tile passes `tests/validate_tile.lua`, and the exceptions tool reports 0 pairs that differ from the walk on every map.
+
+| Map | Compile, pass 1 + exceptions + pass 2 | Steep exceptions | Ground links dropped | Largest cluster | Most floors in a column |
+| --- | --- | --- | --- | --- | --- |
+| Azeroth | 1,103 + 131 + 1,119 s | 95,924 pairs on 46,807 triangles, 417 KiB | 55,585 | 263 | 19, in 406 of 736 tiles with more than one |
+| Kalimdor | 1,405 + 261 + 1,417 s | 178,023 pairs on 87,107 triangles, 774 KiB | 69,254 | 446 | 13, in 560 of 988 tiles |
+| 2991 | 47 + 7 + 45 s | 3,640 pairs on 1,730 triangles, 16 KiB | 2,515 | 173 | 12, in 27 of 30 tiles |
+
+The four axes, desktop Lua 5.1, `tools/benchmarks/measure.lua` (median of 11 warm sync runs), against the `medial` data on main and the first surfaces compile without the [Steep Exceptions](#steep-exceptions) fixes ("culled" in [Phase 3 Results](#phase-3-results)):
+
+| Axis | `medial` | Culled | Phase 4 |
+| --- | --- | --- | --- |
+| stormwind-blackrock | 11 ms, 1.54 MiB, `NO_PATH` | 253 ms, 19.57 MiB, 66 points | 239 ms, 22.79 MiB, 70 points |
+| stratholme-thandol | 212 ms, 15.81 MiB, 97 points | 336 ms, 25.36 MiB, 127 points | 331 ms, 26.17 MiB, 129 points |
+| plaguelands-stranglethorn | 26 ms, 3.08 MiB, `NO_PATH` | 1,646 ms, 95.80 MiB, 294 points | 1,533 ms, 96.60 MiB, 305 points |
+| Initial footprint, Azeroth | 52.3 MiB | 92.8 MiB | 93.3 MiB |
+| Initial footprint, Kalimdor | 71.3 MiB | 122.0 MiB | 122.6 MiB |
+| Initial footprint, 2991 | 2.8 MiB | 4.8 MiB | 4.8 MiB |
+| Disk, Azeroth | 130.7 MiB | 241.6 MiB | 242.3 MiB |
+| Disk, Kalimdor | 178.1 MiB | 314.3 MiB | 315.8 MiB |
+| Disk, 2991 | 6.6 MiB | 11.7 MiB | 11.8 MiB |
+| Disk, all data | 315.4 MiB | 567.6 MiB | 569.9 MiB |
+
+- Against `medial`, every axis is worse, as accepted in phases 2 and 3; the user decided (2026-12-14) that correctness comes first and search speed is tuned afterward. Against the culled compile, the exceptions and the dropped ground links cost 0.5 to 0.6 MiB of footprint and 0.7 to 1.5 MiB of disk per large map; search time is within run-to-run noise or better, and memory per query rises by up to 3.2 MiB on stormwind-blackrock, where route assembly walks hops over leaf samples.
+- **Correctness.** `tools/benchmarks/sweep.lua` ran 2,000 random queries per map up to 600 yd apart (seed 11) and 10,000 more (seed 23). The culled compile failed verification on 20, 17 and 9 of 1,405, 1,371 and 638 found routes on Azeroth, Kalimdor and 2991; phase 4 has none in 36,000 queries and 20,739 found routes: 1,404, 1,370 and 637 at seed 11, and 7,039, 6,975 and 3,314 at seed 23.
+- **In game** (WoW Forever, sync mode, warm average): stratholme-thandol 580 ms and plaguelands-stranglethorn 2,680 ms, about 1.75 times the desktop medians; stormwind-blackrock to a nearby destination on the Blackrock Mountain approach (worldX −8013.1, worldY −1201.1) took 380 ms. stratholme-thandol now runs through a tunnel that the terrain alone did not hold, and stormwind-blackrock crosses Lake Everstill on its bed, under the Redridge docks, until [liquids](#step-2-costs-in-time-and-liquids) are modeled.
+
+### Measuring Step 1
+
+The baseline is the current `medial` data in [Measurements](#measurements). Phase 4 measures, before and after, on Azeroth with `tools/benchmarks/measure.lua`: search time and memory per query on every benchmark route, the initial footprint with all data loaded, and disk size, for Azeroth and for all generated data. Routes that should change:
+
+- stormwind-blackrock, `NO_PATH` under `medial`, should reach the ramp.
+- plaguelands-stranglethorn, unreachable on terrain, should cross Dun Algaz if the pass is a layer.
+- stratholme-thandol should end on Thandol Span.
+
+Finer cells near objects and extra layers will cost disk and memory; the field budget entry must say how much and what it buys.
+
+### Open Questions
+
+- How many layers a position holds in practice, and how many tiles hold any: answered for Azeroth in [Phase 1 Results](#phase-1-results). 96.5% of samples hold one floor and 3.1% more, in 406 of 736 tiles, up to 19 in Karazhan; on Kalimdor up to 13, in 560 of 988 tiles, and on map 2991 up to 12, in 27 of 30 (see [Phase 4 Results](#phase-4-results)).
+- Whether the cluster graph's limit of 512 entrances per cluster holds once layers add portals: it holds on every map, at most 263 on Azeroth, 446 on Kalimdor and 173 on map 2991 (see [Phase 4 Results](#phase-4-results)). Kalimdor is within 15% of the limit.
+- Whether endpoints need a height argument in the public API to pick a layer: they take an optional `worldZ` (see [Phase 2 Format](#phase-2-format)). Once sealed ground is culled, the stormwind-blackrock destination on the ramp no longer needs it.
+
+### Carving (Current Data)
+
+The data on main carves obstacles out of the terrain; the compiler side is described in [navmesh-compiler.md](navmesh-compiler.md#obstacles) and the runtime's endpoint snapping in [path-search.md](path-search.md#query). It is superseded by the approach above and kept as the baseline. Decisions (2026-12-13):
 
 - **Band.** Collision blocks a sample of the 0.26 yd raster when, within the player's radius, it reaches into `(ground + stepHeight, ground + playerHeight]`. Collision up to step height is ground, so floors and paving at ground level stay walkable; a deck or roof above the player's height is walked under. Radius and height are read per version from the DB2 tables (0.3472 and 2.4274 yd here); the step height is 1.15 yd, inside the 1.134 to 1.169 yd range measured in game; gnomes step up only to their own height and jump the rare ledge between that and 1.15 yd (see [player-movement.md](player-movement.md#step-height)).
 - **Inputs.** No `.phys.obj` means no collision; empty ones are skipped. Placements repeated across tile files are kept once. WMO doodads are placed wherever their CSV exists.
 - **Merging.** A cell holding any blocked sample stays fine, so merged leaves stay entirely free and the runtime needs no change beyond snapping.
 - **Jump data.** The compiler keeps each blocked sample's obstacle top above the ground and reports it: of Azeroth's 32.8 million blocked samples, 14% are under 1 yd, 14% 1 to 1.5 yd, 14% 1.5 to 2 yd, 25% 2 to 3 yd, 20% 3 to 5 yd and 13% higher.
 - **Endpoint snap radius.** Over Azeroth's carved triangles, the distance from a carved centroid to the nearest present triangle has a median of 1.0 yd, a 99.9th percentile of 10 to 12 yd and a maximum of 26 to 29 yd depending on the rule, so the runtime searches 40 yd.
-- **Rule.** `medial`, chosen on 2026-12-13 once the step height was measured (see [Narrow Gaps](#narrow-gaps) and [Measurements](#measurements)).
+- **Rule.** `medial`, chosen once the step height was measured (see [Narrow Gaps](#narrow-gaps) and [Measurements](#measurements)).
 
 ### Narrow Gaps
 
-The terrain grid is 2.083 yd, so doorways and the gaps between trees can be only one or two triangles wide, and the rule that decides when an object blocks a triangle decides whether such gaps stay open. Candidates to try and compare on real places:
+The terrain grid is 2.083 yd, so doorways and the gaps between trees can be only one or two triangles wide, and the rule that decides when an object blocks a triangle decides whether such gaps stay open. The compiler implements three rules over the raster (`--obstacle-rule`): `any` carves a triangle holding any blocked sample; `medial` one holding a blocked sample in its medial triangle, where raw routes run; `centroid` one whose sample nearest its centroid is blocked.
 
-- Block every triangle the object's footprint touches. Safe, but may close real gaps.
-- Block a triangle when a point that matters, such as its centroid, lies within a player's collision radius of the object. Follows how the player actually collides, and a gap stays open when it is wider than the player.
-- Keep a finer grid only around objects. Most precise, at a data cost.
-
-A rule based on the share of the triangle the object covers is not the first choice: the share says little about whether a player fits through.
-
-The compiler implements three rules over the raster (`--obstacle-rule`): `any` carves a triangle holding any blocked sample; `medial` one holding a blocked sample in its medial triangle, where raw routes run; `centroid` one whose sample nearest its centroid is blocked. With the provisional 0.56 yd step height, `any` and `medial` kept routes off obstacles but carved shut the doorway on the main road between Redridge and Burning Steppes, near worldX −8545, worldY −2560, which every race walks through, and sent routes from Elwynn to Burning Steppes on a detour of about 2,000 yd; `centroid` kept it open but its routes crossed blocked samples in runs up to 2.25 yd. The low rubble on that road was the cause: with the measured 1.15 yd step height it counts as ground, the doorway is about 10 yd wide in the blocked-sample raster, and `medial` keeps it open while its routes cross at most 0.25 yd of blocked samples, a single sample. `centroid` still crosses runs up to 2.75 yd, so `medial` was chosen.
+With the provisional 0.56 yd step height, `any` and `medial` kept routes off obstacles but carved shut the doorway on the main road between Redridge and Burning Steppes, near worldX −8545, worldY −2560, which every race walks through, and sent routes from Elwynn to Burning Steppes on a detour of about 2,000 yd; `centroid` kept it open but its routes crossed blocked samples in runs up to 2.25 yd. The low rubble on that road was the cause: with the measured 1.15 yd step height it counts as ground, the doorway is about 10 yd wide in the blocked-sample raster, and `medial` keeps it open while its routes cross at most 0.25 yd of blocked samples, a single sample. `centroid` still crosses runs up to 2.75 yd, so `medial` was chosen. Every rule trades cut corners against closed gaps; the finer cells of the walkable-surfaces step remove the trade.
 
 ### Measurements
 
-Objects break merged leaves into fine cells around them, which adds fine records, portals and cluster entrances, so measure disk, memory and query time against the terrain-only data.
+Objects break merged leaves into fine cells around them, which adds fine records, portals and cluster entrances, so carving was measured against the terrain-only data. These figures are the baseline for step 1.
 
 Azeroth, `wowf/1.60.1.71346`, desktop Lua 5.1, sync, median of 11 warm runs (`tools/benchmarks/measure.lua`), step height 1.15 yd; `none` is the same compiler with obstacles off, identical to the previous data. Obstacle runs are stretches of a route's validation samples that fall on blocked raster samples (`tools/benchmarks/route.lua --obstacles`):
 
@@ -77,33 +271,27 @@ Azeroth, `wowf/1.60.1.71346`, desktop Lua 5.1, sync, median of 11 warm runs (`to
 
 Every axis worsens, as expected: the data now models obstacles, and routes that walked through trees, fences and buildings go around them. Memory and disk grow by about 8% and 7%; query time grows by 26 to 46% on the reachable routes, with the longer, more winding routes and the extra fine leaves around objects. Fine-mesh validation found no violations under either rule. With every map regenerated under `medial`, the whole data grows from 296.9 to 315.5 MiB on disk (6%) and from 117 to 126.4 MiB in memory once loaded (8%). With the 0.56 yd step height `any` closed the same gaps as `medial` and carved 1.35 M triangles; it was not recompiled.
 
-Known places:
+### Known Places
 
-- **Blackrock Mountain.** The stormwind-blackrock destination lies on the ramp down into the mountain (WMO `md_cavetunnel01`), where the ramp passes through ground level. The ramp's sides and its part inside the headroom band wall off the terrain under it, so the destination is an island under `medial` and the route fails; under `centroid` it stays connected through a crossed corner. The ramp is a layered surface for step 3; until then the benchmark also measures the route to the ramp's foot.
-- **Dun Algaz.** plaguelands-stranglethorn stays unreachable under every rule. Carving only removes triangles, so step 1 cannot connect anything that terrain alone did not; the pass needs layered surfaces (step 3).
+- **Blackrock Mountain.** The stormwind-blackrock destination lies on the ramp down into the mountain (WMO `md_cavetunnel01`), where the ramp passes through ground level. The ramp's sides and its part inside the headroom band wall off the terrain under it, so the destination is an island under `medial` and the route fails; under `centroid` it stays connected through a crossed corner. The ramp becomes a layer in step 1; until then the benchmark also measures the route to the ramp's foot.
+- **Burning Steppes lavabridge.** The bridge M2 near worldX −8507, worldY −2560 reaches into the headroom band and is carved as an obstacle; it becomes a layer in step 1.
+- **Dun Algaz.** plaguelands-stranglethorn stays unreachable under every rule. Carving only removes triangles, so it cannot connect anything that terrain alone did not; the pass needs walkable surfaces (step 1).
 - **Redridge.** See [Narrow Gaps](#narrow-gaps).
+- **Goldshire fence.** Under `medial`, the fence end near worldX −9474.5, worldY 167 is cut by about 1.25 yd: the corner of a triangle the fence only clips stays walkable.
 - **Elwynn forests.** Model 7549691, common in Elwynn's forests, has a cone-shaped collision hull about 26 yd across at the ground, so each placement blocks a ring that wide. Confirmed in game on 2026-12-13 at the placement at worldX −9463.3, worldY 209.1, west of Goldshire: walking at the trunk from the four sides stopped the player 10.6 to 14.9 yd from it, each stop 0.1 to 0.5 yd short of the compiled blocked area, so the trees do block that far out and the compiled edge is at most about half a yard optimistic there.
-- **Stormwind gate, Goldshire, farms and the Brackwell fence:** to check in game with `/libnavmesh path`, together with the step height and the gap width.
+- **Stormwind gate, farms and the Brackwell fence:** to check in game with `/libnavmesh path`, together with the step height and the gap width.
 
 ## Step 2: Costs in Time, and Liquids
 
 Water and later flight paths need costs in seconds rather than yards: the cluster graph's edge costs, the portal search's costs and the heuristic all change units. The straight-line heuristic divided by the fastest movement speed stays admissible.
 
-Liquid triangles use the triangle codes 2 to 63 reserved for terrain classes. A lake is large and flat, so merged leaves need a liquid class too, using the cell map values reserved for merged-leaf classes; otherwise liquids would stay at full resolution and multiply the fine records. Swimming costs more time than walking; measure the speed ratio in game rather than assuming one. Deep water, where fatigue applies, is likely blocked.
+Liquid triangles use the triangle codes 2 to 63 reserved for terrain classes. A lake is large and flat, so merged leaves need a liquid class too, using the cell map values reserved for merged-leaf classes; otherwise liquids would stay at full resolution and multiply the fine records. Swimming costs more time than walking; measure the speed ratio in game rather than assuming one. Deep water, where fatigue applies, is likely blocked. Liquids land in the step 1 layer format: a liquid surface can be rasterized into the heightfield as spans with their own class, which also handles water under a bridge or a dock.
 
 ### Lava and Slime
 
 Whether lava and slime are passable could be a runtime choice. Storing them as their own classes costs no disk or memory, since the codes are reserved, and reading a per-query flag where a triangle's class is a liquid costs almost no CPU. The cluster graph is the obstacle: its edge costs and hub masks are computed offline under one assumption. If it is compiled with lava blocked, the abstract search cannot find routes that need lava even when lava is allowed; if it is compiled with lava passable, blocking lava at runtime makes the abstract routes fail during refinement and fall back to the slow flat search. Supporting both would need a second set of edges and hub masks for clusters that contain lava or slime.
 
 Decision (2026-12-13): lava and slime are compiled as blocking for now, with their own classes, so that a runtime choice can be added later if the share of clusters it affects makes the second edge set affordable.
-
-## Step 3: Layered Surfaces
-
-A surface above or below the terrain at the same planar position cannot be represented today: a triangle is named by its grid position, so a tile holds one surface. See the open question in [coordinates.md](coordinates.md#open-questions).
-
-The likely approach is a voxel pass in the compiler over the terrain and the collision meshes: columns of stacked spans, keeping the spans with enough headroom for a player, grouped into walkable layers. The terrain stays the compact base layer, extra layers are stored only where objects add surfaces, and their edges link to terrain leaves as portals, as tile seams do now. Terrain under a low deck becomes unwalkable through the headroom check.
-
-The runtime then needs layer-aware segment walks, so that a segment across a bridge is checked against the deck rather than the ground beneath it, and smoothing and verification follow layers through their links. An endpoint also needs a layer, and the client likely provides no player height, so the layer must be inferred, for example from the nearest surface or the layer of the previous position. Thandol Span, the destination of the stratholme-thandol route, is the first test case.
 
 ## Jumps and Drops
 
@@ -116,9 +304,9 @@ The rules have the same shape as the steep rule, which lets a move go downhill b
 - **Drop:** a rise above the jump height is passable only downward, and only up to a safe fall height unless fall damage is allowed.
 - **Jump over:** an obstacle whose top is below the jump height above the ground on both sides, and whose depth along the move fits within a jump's horizontal reach, is passable in both directions.
 
-The search already handles one-way moves: steep triangles are directional, and the cluster graph's edges and hub masks are directed. A jumpable obstacle could be a triangle class that a segment may cross only if its length through such triangles fits in a jump; a ledge or drop is directional between neighboring leaves, like a steep code's uphill direction. Jumps and drops should cost more time than walking the same distance, so that routes do not use them for trivial gains.
+The search already handles one-way moves: steep triangles are directional, and the cluster graph's edges and hub masks are directed. A jumpable obstacle could be a cell class that a segment may cross only if its length through such cells fits in a jump; a ledge or drop is directional between neighboring leaves or layers, like a steep code's uphill direction. Jumps and drops should cost more time than walking the same distance, so that routes do not use them for trivial gains.
 
-Step 1 marks obstacles blocking but should keep, inside the compiler, each blocked area's height above the ground on either side, so that the jump-over rule can later reclassify low obstacles without redoing the obstacle pass. Ledges, stairs and drops need the surface heights the step 3 voxel pass produces, which is why they are implemented with it. Route consumers may also want jump and drop waypoints marked, so that a guide can tell the player to jump.
+The step 1 heightfield holds what these rules need: the obstacle tops above the walkable surface on either side for jump-over, and the height difference between neighboring walkable tops, within or across layers, for ledges, stairs and drops. The rules can then reclassify those places without redoing the heightfield. Route consumers may also want jump and drop waypoints marked, so that a guide can tell the player to jump.
 
 Jump height, jump reach, step height and the safe fall height must be measured in game rather than assumed. Known references so far:
 
@@ -138,7 +326,7 @@ Because the perks shift both thresholds by the same 17 yd, a few height buckets 
 
 Drops up to 13 yd are safe for every character and can be compiled as plain one-way moves. Storing a bucket per drop, about 2 bits, would let a query choose its limit at runtime, from the character's perks and whether fall damage is acceptable. Jumps that rely on movement exploits, such as climbing steep slopes by repeated jumping, are out of scope.
 
-## Step 4: Off-Mesh Links
+## Step 3: Off-Mesh Links
 
 Each flight master becomes a link between the leaves at its position, with an edge per `TaxiPath` route. Flight time is not stored in the data and speed varies along a flight; a model fitted from logged flights, for example a fixed takeoff and landing overhead plus the flown length from `TaxiPathNode` over a cruise speed, or a cost per path segment if speed follows segment length, may avoid measuring every route. Which flight paths a character knows is only visible in game while the flight map is open, so the runtime needs the caller or a recorder to supply the usable nodes. Faction comes from the node data.
 
