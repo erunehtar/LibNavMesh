@@ -19,6 +19,17 @@ tools\lua51\bin\lua51.exe tools\benchmarks\route.lua data\wowf\1.60.1.71346\azer
 
 The benchmark runs the production `FindPathCore` in sliced mode, reports the smoothed route length, point count, expansions and query time, and validates the route against the fine mesh.
 
+Every change is measured on four axes, before and after (see [AGENTS.md](../AGENTS.md#performance-measurements)). `tools\benchmarks\measure.lua` takes the first three for one map, and the size of its data:
+
+```powershell
+tools\lua51\bin\lua51.exe tools\benchmarks\measure.lua data\wowf\1.60.1.71346\azeroth
+```
+
+- **Search speed**: synchronous query time on every benchmark route, as the median of several warm runs (11 by default; the first query, which decodes and keeps the cluster blocks it touches, is not counted). `route.lua` or `compare_libraries.lua` in sync mode give single-run times.
+- **Search memory**: the `collectgarbage("count")` difference over one query with the collector stopped, as the median of the same runs.
+- **Initial footprint**: `collectgarbage("count")` after loading the library and every tile of the map, less the count before; in game, `GetAddOnMemoryUsage` before any search.
+- **Disk**: the total size of `data/`, for example `(Get-ChildItem data -Recurse -File | Measure-Object Length -Sum).Sum / 1MB`; `measure.lua` also prints the size of the map it loads.
+
 In game, the reference measurement is this macro, with debugging enabled locally:
 
 ```text
@@ -47,8 +58,8 @@ Optional `originX originY goalX goalY` arguments follow the profiling argument. 
 
 | Name | Origin (worldX, worldY) | Destination (worldX, worldY) | Class | Notes |
 | --- | --- | --- | --- | --- |
-| stormwind-blackrock | -9143.166, 376.158 | -7952.633, -1139.558 | medium | Stormwind front entrance (Elwynn Forest) to the south entrance of Blackrock Mountain (Burning Steppes); tiles `adt_31_49` to `adt_34_46`. The default benchmark route. |
-| plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | unreachable | North of Eastern Plaguelands to the south of Stranglethorn Vale; tiles `adt_38_25` to `adt_31_58`. Unreachable on terrain alone, most likely because the Dun Algaz pass runs through placed objects. |
+| stormwind-blackrock | -9143.166, 376.158 | -7952.633, -1139.558 | medium | Stormwind front entrance (Elwynn Forest) to the south entrance of Blackrock Mountain (Burning Steppes); tiles `adt_31_49` to `adt_34_46`. The default benchmark route. The destination lies on a ramp that the obstacle rules `any` and `medial` wall off, so with obstacles the route is also measured to the ramp's foot, -7959.9, -1157.7. |
+| plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | unreachable | North of Eastern Plaguelands to the south of Stranglethorn Vale; tiles `adt_38_25` to `adt_31_58`. Unreachable on terrain alone and with obstacles carved: carving only removes terrain, so the Dun Algaz pass needs layered surfaces. |
 | stratholme-thandol | 3278.867, -3379.094 | -2238.133, -2454.267 | long | North of Eastern Plaguelands to Thandol Span (Wetlands); tiles `adt_38_25` to `adt_36_36`. A reachable long route. |
 
 More routes (short, long, cross-tile, unreachable) will be added when needed.
@@ -440,6 +451,25 @@ A throwaway harness loaded the library and Azeroth tiles through `tests/support.
 | Remainder (setup, hub linking, path build) | 0.5 ms | 0.8 ms | 0.2 ms |
 
 stormwind-blackrock has 58 hops, of which 38 pass the straight-line check and 18 need a portal search; stratholme-thandol has 84 hops and 29 searches. No hop search other than the first and last runs inside the origin or destination cluster, so reusing the endpoint floods would save at most 0.9 ms (0.6%) on the long route and nothing on the medium one. The cluster search is the largest phase on reachable routes, at about 6 µs per expansion, followed by the middle-hop portal searches; the exhaustive smoothing pass matters only on long routes. An unreachable query is almost entirely the two endpoint floods.
+
+### Obstacles Carved into the Terrain (2026-12-13)
+
+Step 1 of [world-features.md](world-features.md#step-1-obstacles) carves placed-object collision out of the terrain and snaps endpoints that land off it. The four axes, measured on Azeroth with `tools/benchmarks/measure.lua` (median of 11 warm sync runs), before (obstacles off) and after with the default `medial` rule and the measured 1.15 yd step height:
+
+| Axis | Before | After (`medial`) |
+| --- | --- | --- |
+| stormwind-blackrock | 88 ms, 9.96 MiB per query | `NO_PATH` in 10 ms, 1.54 MiB: the destination is walled off on a ramp |
+| stormwind to the ramp's foot | 91 ms, 9.95 MiB | 133 ms, 13.20 MiB |
+| stormwind to the ramp's foot, in game (sync) | about 152 ms on average, to the original stormwind-blackrock destination | about 225 ms on average, to Burning Steppes 31.9, 50.3 near the ramp's foot |
+| stratholme-thandol | 154 ms, 15.79 MiB | 194 ms, 15.81 MiB |
+| stratholme-thandol, in game (sync) | about 270 ms on average | about 335 ms on average, 365 ms on the first query; the same 97-point, 7,489.1 yd route as on the desktop |
+| plaguelands-stranglethorn (unreachable) | 20 ms, 2.84 MiB | 23 ms, 3.08 MiB |
+| Initial footprint, Azeroth | 48.3 MiB | 52.3 MiB |
+| Disk, Azeroth | 122.4 MiB | 130.7 MiB |
+| Initial footprint, all three maps | 117 MiB | 126.4 MiB |
+| Disk, all three maps | 296.9 MiB | 315.5 MiB |
+
+Every axis worsens, because the data now models obstacles: about 12% more leaves stay fine around them, and routes that walked through trees, fences and buildings go around them. The `centroid` rule and the known places are compared in [world-features.md](world-features.md#measurements). Endpoint snapping runs once per endpoint and only when it lands off present terrain, so it costs nothing on these routes.
 
 ## Idea Backlog
 

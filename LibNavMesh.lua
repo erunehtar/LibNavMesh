@@ -141,6 +141,8 @@ end
 local TILE_ENDPOINT_GRID_TOLERANCE = 0.002 -- Grid units a route endpoint may lie outside its tile grid; covers seam gaps from tile origins up to 0.0013 yd off the tile grid.
 local PARALLEL_EPSILON = 0.000000000001 -- Below this, a denominator or slope difference counts as zero.
 local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floating-point rounding.
+local ENDPOINT_SNAP_RADIUS = 40 -- Yards searched for present terrain around an endpoint that is not on it, such as one inside a placed object.
+local ENDPOINT_SNAP_INSET = 0.01 -- Yards a snapped endpoint is moved from the nearest triangle's edge toward its centroid.
 
 -- Leaf triangle geometry
 -- Vertices of each triangle type as {x, z}, in units of half its leaf side.
@@ -1279,6 +1281,118 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
         return nil
     end
     return selectedTriangleID
+end
+
+--- Return the point of a triangle nearest to a point, all in one plane.
+--- @param x number Point X.
+--- @param z number Point Z.
+--- @param ax number First vertex X.
+--- @param az number First vertex Z.
+--- @param bx number Second vertex X.
+--- @param bz number Second vertex Z.
+--- @param cx number Third vertex X.
+--- @param cz number Third vertex Z.
+--- @return number nearestX Nearest point X.
+--- @return number nearestZ Nearest point Z.
+local function GetNearestTrianglePoint(x, z, ax, az, bx, bz, cx, cz)
+    local area = (bx - ax) * (cz - az) - (cx - ax) * (bz - az)
+    local d1 = (bx - ax) * (z - az) - (x - ax) * (bz - az)
+    local d2 = (cx - bx) * (z - bz) - (x - bx) * (cz - bz)
+    local d3 = (ax - cx) * (z - cz) - (x - cx) * (az - cz)
+    if (area > 0 and d1 >= 0 and d2 >= 0 and d3 >= 0) or (area < 0 and d1 <= 0 and d2 <= 0 and d3 <= 0) then
+        return x, z
+    end
+
+    local bestX, bestZ, bestDistance = ax, az, huge
+    local vertices = { ax, az, bx, bz, cx, cz, ax, az }
+    for index = 1, 5, 2 do
+        local startX, startZ, endX, endZ = vertices[index], vertices[index + 1], vertices[index + 2], vertices[index + 3]
+        local deltaX, deltaZ = endX - startX, endZ - startZ
+        local t = ((x - startX) * deltaX + (z - startZ) * deltaZ) / (deltaX * deltaX + deltaZ * deltaZ)
+        t = max(0, min(1, t))
+        local nearX, nearZ = startX + deltaX * t, startZ + deltaZ * t
+        local distance = (nearX - x) * (nearX - x) + (nearZ - z) * (nearZ - z)
+        if distance < bestDistance then
+            bestX, bestZ, bestDistance = nearX, nearZ, distance
+        end
+    end
+    return bestX, bestZ
+end
+
+--- Locate an endpoint's present triangle, or move the endpoint to the nearest present triangle within ENDPOINT_SNAP_RADIUS.
+--- Placed-object collision carves terrain triangles, so an endpoint inside a building or against a tree may lie on none.
+--- @param mapTiles table<string, LibNavMesh.CompiledTile> Compiled tiles of the endpoint's map, by "tileY_tileX".
+--- @param tile LibNavMesh.CompiledTile Compiled tile containing the endpoint.
+--- @param worldPosition LibNavMesh.WorldPosition Endpoint to locate.
+--- @return LibNavMesh.CompiledTile? tile Tile of the located triangle, or nil when no present terrain is in range.
+--- @return integer? triangleID Located triangle.
+--- @return number? worldX Endpoint worldX, moved onto the triangle when it was snapped.
+--- @return number? worldY Endpoint worldY, moved onto the triangle when it was snapped.
+local function LocateEndpoint(mapTiles, tile, worldPosition)
+    local worldX, worldY = worldPosition.worldX, worldPosition.worldY
+    local triangleID = FindContainingTerrainTriangle(tile, worldPosition)
+    if triangleID then
+        return tile, triangleID, worldX, worldY
+    end
+
+    -- Search square rings of cells outward; a ring is at least its index minus one cell sides from the endpoint.
+    local cellSide = TILE_GRID_STEP * 2
+    local cellX = floor((worldY - tile.originX) / cellSide)
+    local cellZ = floor((worldX - tile.originZ) / cellSide)
+    local bestTile, bestTriangleID, bestX, bestY, bestCenterX, bestCenterY
+    local bestDistance = ENDPOINT_SNAP_RADIUS * ENDPOINT_SNAP_RADIUS
+    for radius = 0, floor(ENDPOINT_SNAP_RADIUS / cellSide) + 1 do
+        if bestTriangleID and bestDistance <= ((radius - 1) * cellSide) ^ 2 then
+            break
+        end
+        for deltaZ = -radius, radius do
+            for deltaX = -radius, radius do
+                if abs(deltaX) == radius or abs(deltaZ) == radius then
+                    -- Cells past the tile's edge belong to its neighbors; tileY falls as exported X, and so the cell X, grows.
+                    local nearbyX, nearbyZ = cellX + deltaX, cellZ + deltaZ
+                    local nearbyCellX, nearbyCellZ = nearbyX % TILE_CELLS_PER_AXIS, nearbyZ % TILE_CELLS_PER_AXIS
+                    local nearbyTile = mapTiles[(tile.tileY - (nearbyX - nearbyCellX) / TILE_CELLS_PER_AXIS) .. "_"
+                        .. (tile.tileX - (nearbyZ - nearbyCellZ) / TILE_CELLS_PER_AXIS)]
+                    if nearbyTile then
+                        local _, leafX, leafZ, size = GetAdaptiveCell(nearbyTile, nearbyCellX, nearbyCellZ)
+                        local gridX = (worldY - nearbyTile.originX) / TILE_GRID_STEP
+                        local gridZ = (worldX - nearbyTile.originZ) / TILE_GRID_STEP
+                        for triangleType = 0, 3 do
+                            local nearbyTriangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
+                            local code = GetLeafCode(nearbyTile, nearbyTriangleID)
+                            if code and (code == TRIANGLE_WALKABLE or code >= TRIANGLE_STEEP_BASE) then
+                                local pattern = FIND_PATH_PATTERNS[triangleType + 1]
+                                local a, b, c = pattern[1], pattern[2], pattern[3]
+                                local originX, originZ = leafX * 2, leafZ * 2
+                                local nearX, nearZ = GetNearestTrianglePoint(gridX, gridZ, originX + a[1] * size, originZ + a[2] * size,
+                                    originX + b[1] * size, originZ + b[2] * size, originX + c[1] * size, originZ + c[2] * size)
+                                local distance = ((nearX - gridX) ^ 2 + (nearZ - gridZ) ^ 2) * TILE_GRID_STEP * TILE_GRID_STEP
+                                if distance < bestDistance or (distance == bestDistance and not bestTriangleID) then
+                                    bestTile, bestTriangleID, bestDistance = nearbyTile, nearbyTriangleID, distance
+                                    bestX = nearbyTile.originZ + nearZ * TILE_GRID_STEP
+                                    bestY = nearbyTile.originX + nearX * TILE_GRID_STEP
+                                    bestCenterX = nearbyTile.originZ + (originZ + FIND_PATH_CENTROID_Z_SUM[triangleType + 1] / 3 * size) * TILE_GRID_STEP
+                                    bestCenterY = nearbyTile.originX + (originX + FIND_PATH_CENTROID_X_SUM[triangleType + 1] / 3 * size) * TILE_GRID_STEP
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if not bestTriangleID then
+        return nil
+    end
+
+    -- Move the point off the triangle's edge, so the search and verification see it inside the triangle.
+    local towardX, towardY = bestCenterX - bestX, bestCenterY - bestY
+    local length = sqrt(towardX * towardX + towardY * towardY)
+    if length > 0 then
+        local step = min(ENDPOINT_SNAP_INSET, length / 2) / length
+        bestX, bestY = bestX + towardX * step, bestY + towardY * step
+    end
+    return bestTile, bestTriangleID, bestX, bestY
 end
 
 -- The A* searches keep a binary min-heap as two parallel arrays, node keys and their scores, plus a size in a local of their own.
@@ -2501,10 +2615,21 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         return nil, "NO_COVERAGE", "compiled terrain for the destination tile is not loaded"
     end
 
-    local originTriangleID = FindContainingTerrainTriangle(tile, origin)
-    local destinationTriangleID = FindContainingTerrainTriangle(destinationTile, destination)
-    if not originTriangleID or not destinationTriangleID then
-        return nil, "NO_PATH", "one or both endpoints are not on present terrain"
+    -- An endpoint off present terrain moves to the nearest present triangle; the route then starts or ends there.
+    local originTriangleID, destinationTriangleID, originX, originY, destinationX, destinationY
+    tile, originTriangleID, originX, originY = LocateEndpoint(mapTiles, tile, origin)
+    if not tile then
+        return nil, "NO_PATH", format("no walkable terrain within %d yd of the origin", ENDPOINT_SNAP_RADIUS)
+    end
+    destinationTile, destinationTriangleID, destinationX, destinationY = LocateEndpoint(mapTiles, destinationTile, destination)
+    if not destinationTile then
+        return nil, "NO_PATH", format("no walkable terrain within %d yd of the destination", ENDPOINT_SNAP_RADIUS)
+    end
+    if originX ~= origin.worldX or originY ~= origin.worldY then
+        origin = { mapID = origin.mapID, worldX = originX, worldY = originY }
+    end
+    if destinationX ~= destination.worldX or destinationY ~= destination.worldY then
+        destination = { mapID = destination.mapID, worldX = destinationX, worldY = destinationY }
     end
 
     local tiles = compiledTilesByIndex[origin.mapID]

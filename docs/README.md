@@ -41,6 +41,7 @@ in a downstream navmesh tool still requires validation for each row type.
 ```text
 export/
 └── <product>/<version>/
+    ├── <Table>-enUS.csv
     ├── maps/<map-directory>/
     │   ├── adt_<tileY>_<tileX>.obj
     │   └── adt_<tileY>_<tileX>_ModelPlacementInformation.csv
@@ -64,6 +65,8 @@ export/
   doodad set is named with a `_set<number>` suffix.
 - `models/unknown/` is used when the exporter cannot resolve a useful asset
   path. Generated names include the CASC `FileDataID`.
+- `<Table>-enUS.csv` files at the version root are DB2 tables exported as semicolon-delimited CSV with a header row; fields may be double-quoted. The compiler reads the player's collision size from `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo` and `CreatureModelData` (see [player-movement.md](player-movement.md#collision-cylinder)).
+- A WMO's doodads are placed by `<wmo>_set<sets>_ModelPlacementInformation.csv` beside the WMO's `<wmo>_set<sets>.obj`, where `<sets>` names the exported doodad sets, for example `20690_set1-2-3-4-5`. Only some WMOs have one in the current snapshot (map 2991 and one Azeroth WMO).
 - A `.phys.obj` is a sibling of its model OBJ when collision geometry is
   available and collision export is enabled. Not every model has one.
 
@@ -153,6 +156,8 @@ placement records rather than normalized into one universal transform format.
 Check the row type and source format before applying a transform; do not assume
 that every `RotationX/Y/Z/W` tuple is a quaternion in the same order.
 
+Per-ADT rows hold Euler angles in degrees, with `RotationW` empty or 0; WMO doodad rows hold a quaternion in `W, X, Y, Z` order in the WMO's frame. The transforms the compiler validated for both are in [navmesh-compiler.md](navmesh-compiler.md#obstacles).
+
 ### Model Metadata JSON (`.json`)
 
 JSON sidecars are descriptive metadata, not geometry:
@@ -214,6 +219,10 @@ The plan and order for compiling placed objects, liquids, layered surfaces and o
 ## Coordinates and Map IDs
 
 The endpoint shape, the `mapID` and world-axis conventions, how to get the player's position in game, and how world coordinates map to exported tile files are documented in [coordinates.md](./coordinates.md).
+
+## Player Movement
+
+The player's collision size, slope and step limits, speeds, jumps and fall heights, with the source or measurement behind each value, are documented in [player-movement.md](./player-movement.md).
 
 ## Navigation Glossary
 

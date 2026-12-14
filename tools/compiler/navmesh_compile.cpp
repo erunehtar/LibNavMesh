@@ -9,8 +9,10 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <regex>
@@ -20,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -59,6 +62,18 @@ constexpr std::uint16_t kTriangleWalkable = 1; // Present and not steep.
 constexpr unsigned int kTriangleSteepBase = 64; // Steep; the code minus this is the uphill direction (see EncodeSteepDirection).
 constexpr int kSteepHalfSide = 8184; // Direction steps per half side of the unit square.
 constexpr int kSteepSide = kSteepHalfSide * 2; // Direction steps per side of the unit square.
+
+// Placed-object obstacles. The player's collision radius and height are read per version from the export's DB2 tables
+// (ReadPlayerSize); the values below are not in client data. Sources are recorded in docs/player-movement.md.
+constexpr double kStepHeight = 1.15; // Yards a player walks up without jumping: between the highest rise walked in game (1.134) and the lowest blocked (1.169).
+constexpr int kRasterPerCell = 16; // Obstacle samples per cell side: kGridStep / 8, about 0.26 yd, as the emulators' voxel.
+constexpr int kRasterSide = kCellsPerAxis * kRasterPerCell; // Obstacle samples per tile side.
+constexpr double kRasterStep = kTileSize / kRasterSide; // Yards between obstacle samples.
+constexpr double kPlacementOffset = 17066.666666666666; // Placement PositionX and PositionZ are this minus terrain X and Z.
+constexpr double kSnapSearchLimit = 512.0; // Yards searched for a present triangle when reporting the endpoint snap radius.
+constexpr int kSnapWorstSites = 10; // Farthest carved triangles listed by the snap report.
+const char* const kPlayerRaceFlags = "0x600000"; // ChrRaces.Flags bits set exactly on the playable races (see ReadPlayerSize).
+constexpr unsigned long kPlayerRaceFlagMask = 0x600000;
 
 using Point2 = std::pair<int, int>;
 using FaceShape = std::array<Point2, 3>;
@@ -106,6 +121,8 @@ struct Options
     int mapID = -1;
     std::string sourceProduct;
     std::string sourceBuild;
+    std::string obstacleRule = "medial"; // none, any, medial or centroid; see docs/navmesh-compiler.md#obstacles.
+    fs::path obstacleDebug;
 };
 
 const std::array<Pattern, kTriangleTypeCount> kPatterns = {{
@@ -154,10 +171,17 @@ std::string Usage()
         "                  --source-product <product> --source-build <build>\n"
         "  navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id>\n"
         "                  --source-product <product> --source-build <build>\n"
+        "Options for both forms:\n"
+        "  --obstacle-rule none|any|medial|centroid   how placed-object collision carves\n"
+        "                  fine triangles (default medial; none compiles terrain only)\n"
+        "  --obstacle-debug <dir>   write each tile's blocked-sample bitmap, and in the\n"
+        "                  tile form an OBJ of its placed collision and carved triangles\n"
         "\n"
         "The map form compiles every adt_<Y>_<X>.obj in the directory and adds the\n"
         "hierarchical search graph, which needs all tiles of the map at once.\n"
-        "Every tile records the source product and build it was compiled from.\n";
+        "Every tile records the source product and build it was compiled from.\n"
+        "The player's collision size is read from the DB2 CSVs at the version root,\n"
+        "two folders above the map directory.\n";
 }
 
 Options ParseArguments(int argc, char** argv)
@@ -211,6 +235,18 @@ Options ParseArguments(int argc, char** argv)
             else if (argument == "--source-build")
             {
                 options.sourceBuild = value;
+            }
+            else if (argument == "--obstacle-rule")
+            {
+                if (value != "none" && value != "any" && value != "medial" && value != "centroid")
+                {
+                    Fail("--obstacle-rule must be none, any, medial or centroid");
+                }
+                options.obstacleRule = value;
+            }
+            else if (argument == "--obstacle-debug")
+            {
+                options.obstacleDebug = value;
             }
             else
             {
@@ -285,7 +321,8 @@ std::size_t ParseFaceIndex(const std::string& token, std::size_t vertexCount)
 void ReadOBJ(
     const fs::path& inputPath,
     std::vector<Vec3>& vertices,
-    std::vector<Face>& faces)
+    std::vector<Face>& faces,
+    bool allowEmpty = false)
 {
     std::ifstream input(inputPath);
     if (!input)
@@ -307,7 +344,7 @@ void ReadOBJ(
             if (!(record >> vertex.x >> vertex.y >> vertex.z)
                 || !IsFinite(vertex.x) || !IsFinite(vertex.y) || !IsFinite(vertex.z))
             {
-                Fail("invalid vertex at line " + std::to_string(lineNumber));
+                Fail("invalid vertex at line " + std::to_string(lineNumber) + " of " + inputPath.string());
             }
             vertices.push_back(vertex);
         }
@@ -345,7 +382,7 @@ void ReadOBJ(
     {
         Fail("error reading input OBJ: " + inputPath.string());
     }
-    if (vertices.empty() || faces.empty())
+    if (!allowEmpty && (vertices.empty() || faces.empty()))
     {
         Fail("input OBJ contains no vertices or no triangle faces");
     }
@@ -557,6 +594,7 @@ std::string FormatNumber(double value)
 
 std::vector<std::uint8_t> BuildAdaptiveLevelMap(
     const std::vector<bool>& occupiedSlots,
+    const std::vector<bool>& blockedCells,
     const std::vector<std::uint8_t>& heightBytes,
     double heightMinimum,
     double heightScale)
@@ -570,8 +608,13 @@ std::vector<std::uint8_t> BuildAdaptiveLevelMap(
     const double maxGradientSquared = std::pow(std::tan(50.0 * std::acos(-1.0) / 180.0), 2) * kAdaptiveSlopeMargin;
     std::array<std::vector<bool>, kAdaptiveMaxLevel + 1> flat;
 
+    // A cell holding a blocked obstacle sample never merges, so merged leaves stay entirely free.
     const auto blockIsFlat = [&](int cellX, int cellZ, int size)
     {
+        if (size == 1 && !blockedCells.empty() && blockedCells[cellZ * kCellsPerAxis + cellX])
+        {
+            return false;
+        }
         for (int type = 0; type < kTriangleTypeCount; ++type)
         {
             if (size == 1 && !occupiedSlots[type * kTrianglesPerType + cellZ * kCellsPerAxis + cellX])
@@ -663,6 +706,1137 @@ std::vector<std::uint8_t> BuildAdaptiveLevelMap(
     return levels;
 }
 
+constexpr std::chrono::seconds kProgressInterval{10}; // Least time between two progress lines of one phase.
+
+// Format a duration in seconds as "45s", "3m 05s" or "1h 02m".
+std::string FormatDuration(double seconds)
+{
+    const long long total = static_cast<long long>(std::llround(std::max(0.0, seconds)));
+    std::ostringstream text;
+    if (total >= 3600)
+    {
+        text << total / 3600 << "h " << std::setw(2) << std::setfill('0') << total % 3600 / 60 << 'm';
+    }
+    else if (total >= 60)
+    {
+        text << total / 60 << "m " << std::setw(2) << std::setfill('0') << total % 60 << 's';
+    }
+    else
+    {
+        text << total << 's';
+    }
+    return text.str();
+}
+
+// Thread-safe progress of a phase over a known number of items, printed at most every kProgressInterval with an estimate
+// of the remaining time from the average time per finished item.
+class Progress
+{
+public:
+    Progress(std::string label, std::size_t total) : label_(std::move(label)), total_(total), start_(Clock::now()), lastReport_(start_)
+    {
+        std::cout << label_ << ": " << total_ << " items\n" << std::flush;
+    }
+
+    void Advance()
+    {
+        const std::size_t done = ++done_;
+        const Clock::time_point now = Clock::now();
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (done >= total_ || now - lastReport_ < kProgressInterval)
+        {
+            return;
+        }
+        lastReport_ = now;
+        const double elapsed = Seconds(now);
+        std::cout << "  " << label_ << ": " << done << '/' << total_ << " (" << done * 100 / total_ << "%), "
+            << FormatDuration(elapsed) << " elapsed, ";
+        // Parallel workers finish their first items together, so wait for a full round and a few percent before estimating.
+        if (done >= std::max<std::size_t>(std::thread::hardware_concurrency(), 1) && done * 20 >= total_)
+        {
+            const double remaining = elapsed / static_cast<double>(done) * static_cast<double>(total_ - done);
+            std::cout << "about " << FormatDuration(remaining) << " left\n" << std::flush;
+        }
+        else
+        {
+            std::cout << "estimating time left\n" << std::flush;
+        }
+    }
+
+    void Finish()
+    {
+        std::cout << "  " << label_ << ": done in " << FormatDuration(Seconds(Clock::now())) << '\n' << std::flush;
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    double Seconds(Clock::time_point now) const
+    {
+        return std::chrono::duration<double>(now - start_).count();
+    }
+
+    std::string label_;
+    std::size_t total_;
+    std::atomic<std::size_t> done_{0};
+    Clock::time_point start_;
+    Clock::time_point lastReport_;
+    std::mutex mutex_;
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Placed-object obstacles.
+//
+// Every collision mesh placed by the map's placement CSVs is transformed into the exported terrain frame (X, height, Z).
+// Each tile is sampled on a kRasterStep raster: a sample is blocked when collision within the player's radius of it rises
+// into the headroom band (ground + step height, ground + player height]. Blocked samples then carve fine triangles under
+// the chosen rule; carved triangles are coded absent, so the data format does not change.
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A semicolon-delimited export CSV. Fields may be double-quoted, with "" for a quote.
+struct CsvTable
+{
+    fs::path path;
+    std::vector<std::string> header;
+    std::vector<std::vector<std::string>> rows;
+
+    std::size_t Column(const std::string& name) const
+    {
+        for (std::size_t index = 0; index < header.size(); ++index)
+        {
+            if (header[index] == name)
+            {
+                return index;
+            }
+        }
+        Fail("column " + name + " missing from " + path.string());
+    }
+};
+
+CsvTable ReadCsv(const fs::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+    {
+        Fail("unable to open " + path.string());
+    }
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    CsvTable table;
+    table.path = path;
+    std::vector<std::string> row;
+    std::string field;
+    bool quoted = false;
+    const auto endRow = [&]()
+    {
+        row.push_back(std::move(field));
+        field.clear();
+        if (row.size() > 1 || !row[0].empty())
+        {
+            if (table.header.empty())
+            {
+                table.header = std::move(row);
+            }
+            else
+            {
+                table.rows.push_back(std::move(row));
+            }
+        }
+        row.clear();
+    };
+    std::size_t index = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+    for (; index < text.size(); ++index)
+    {
+        const char character = text[index];
+        if (quoted)
+        {
+            if (character != '"')
+            {
+                field += character;
+            }
+            else if (index + 1 < text.size() && text[index + 1] == '"')
+            {
+                field += '"';
+                ++index;
+            }
+            else
+            {
+                quoted = false;
+            }
+        }
+        else if (character == '"')
+        {
+            quoted = true;
+        }
+        else if (character == ';')
+        {
+            row.push_back(std::move(field));
+            field.clear();
+        }
+        else if (character == '\n')
+        {
+            endRow();
+        }
+        else if (character != '\r')
+        {
+            field += character;
+        }
+    }
+    if (!field.empty() || !row.empty())
+    {
+        endRow();
+    }
+    if (table.header.empty())
+    {
+        Fail("CSV has no header: " + path.string());
+    }
+    for (const std::vector<std::string>& values : table.rows)
+    {
+        if (values.size() != table.header.size())
+        {
+            Fail("CSV row has " + std::to_string(values.size()) + " fields instead of " + std::to_string(table.header.size())
+                + ": " + path.string());
+        }
+    }
+    return table;
+}
+
+double ParseCsvNumber(const CsvTable& table, const std::vector<std::string>& row, std::size_t column)
+{
+    const std::string& text = row[column];
+    std::size_t consumed = 0;
+    double value = 0.0;
+    try
+    {
+        value = std::stod(text, &consumed);
+    }
+    catch (const std::exception&)
+    {
+        consumed = 0;
+    }
+    if (text.empty() || consumed != text.size() || !IsFinite(value))
+    {
+        Fail("invalid number \"" + text + "\" in column " + table.header[column] + " of " + table.path.string());
+    }
+    return value;
+}
+
+/// Map each row's ID column to its row index.
+std::unordered_map<long long, std::size_t> IndexRowsById(const CsvTable& table)
+{
+    const std::size_t column = table.Column("ID");
+    std::unordered_map<long long, std::size_t> index;
+    for (std::size_t row = 0; row < table.rows.size(); ++row)
+    {
+        index[static_cast<long long>(ParseCsvNumber(table, table.rows[row], column))] = row;
+    }
+    return index;
+}
+
+/// The player's collision cylinder, taken from the largest playable race and sex.
+struct PlayerSize
+{
+    double radius = 0.0;
+    double height = 0.0;
+};
+
+// Read the player's collision size from the version's DB2 CSVs: playable races are the ChrRaces rows whose Flags hold
+// kPlayerRaceFlagMask (an inferred rule: in wowf/1.60.1.71346 it selects exactly the playable races), then
+// ChrRaceXChrModel -> ChrModel.DisplayID -> CreatureDisplayInfo.ModelID -> CreatureModelData collision, with both scales.
+PlayerSize ReadPlayerSize(const fs::path& versionRoot)
+{
+    const auto load = [&](const char* name)
+    {
+        return ReadCsv(versionRoot / (std::string(name) + "-enUS.csv"));
+    };
+    const CsvTable races = load("ChrRaces");
+    const CsvTable links = load("ChrRaceXChrModel");
+    const CsvTable models = load("ChrModel");
+    const CsvTable displays = load("CreatureDisplayInfo");
+    const CsvTable modelData = load("CreatureModelData");
+    const std::unordered_map<long long, std::size_t> modelRows = IndexRowsById(models);
+    const std::unordered_map<long long, std::size_t> displayRows = IndexRowsById(displays);
+    const std::unordered_map<long long, std::size_t> modelDataRows = IndexRowsById(modelData);
+    const auto find = [](const std::unordered_map<long long, std::size_t>& rows, const CsvTable& table, double id)
+    {
+        const auto found = rows.find(static_cast<long long>(id));
+        if (found == rows.end())
+        {
+            Fail("ID " + std::to_string(static_cast<long long>(id)) + " missing from " + table.path.string());
+        }
+        return found->second;
+    };
+
+    const std::size_t raceID = races.Column("ID");
+    const std::size_t raceName = races.Column("Name_lang");
+    const std::size_t raceFlags = races.Column("Flags");
+    const std::size_t linkRace = links.Column("ChrRacesID");
+    const std::size_t linkModel = links.Column("ChrModelID");
+    const std::size_t linkSex = links.Column("Sex");
+    const std::size_t modelDisplay = models.Column("DisplayID");
+    const std::size_t displayModel = displays.Column("ModelID");
+    const std::size_t displayScale = displays.Column("CreatureModelScale");
+    const std::size_t dataWidth = modelData.Column("CollisionWidth");
+    const std::size_t dataHeight = modelData.Column("CollisionHeight");
+    const std::size_t dataScale = modelData.Column("ModelScale");
+
+    PlayerSize size;
+    std::string radiusSource;
+    std::string heightSource;
+    std::string names;
+    for (const std::vector<std::string>& race : races.rows)
+    {
+        const auto flags = static_cast<unsigned long>(static_cast<long long>(ParseCsvNumber(races, race, raceFlags)) & 0xFFFFFFFFll);
+        if ((flags & kPlayerRaceFlagMask) != kPlayerRaceFlagMask)
+        {
+            continue;
+        }
+        const double id = ParseCsvNumber(races, race, raceID);
+        names += (names.empty() ? "" : ", ") + race[raceName];
+        bool linked = false;
+        for (const std::vector<std::string>& link : links.rows)
+        {
+            if (ParseCsvNumber(links, link, linkRace) != id)
+            {
+                continue;
+            }
+            linked = true;
+            const std::vector<std::string>& model = models.rows[find(modelRows, models, ParseCsvNumber(links, link, linkModel))];
+            const std::vector<std::string>& display = displays.rows[find(displayRows, displays, ParseCsvNumber(models, model, modelDisplay))];
+            const std::vector<std::string>& data = modelData.rows[find(modelDataRows, modelData, ParseCsvNumber(displays, display, displayModel))];
+            const double scale = ParseCsvNumber(displays, display, displayScale) * ParseCsvNumber(modelData, data, dataScale);
+            if (!(scale > 0.0))
+            {
+                Fail("non-positive model scale for race " + race[raceName]);
+            }
+            const double radius = ParseCsvNumber(modelData, data, dataWidth) * scale / 2.0;
+            const double height = ParseCsvNumber(modelData, data, dataHeight) * scale;
+            const std::string source = race[raceName] + (ParseCsvNumber(links, link, linkSex) == 0.0 ? " male" : " female");
+            if (radius > size.radius)
+            {
+                size.radius = radius;
+                radiusSource = source;
+            }
+            if (height > size.height)
+            {
+                size.height = height;
+                heightSource = source;
+            }
+        }
+        if (!linked)
+        {
+            Fail("playable race " + race[raceName] + " has no ChrRaceXChrModel row in " + links.path.string());
+        }
+    }
+    if (names.empty())
+    {
+        Fail(std::string("no ChrRaces row has Flags ") + kPlayerRaceFlags + " in " + races.path.string()
+            + "; revisit the playable race rule in ReadPlayerSize");
+    }
+    if (!(size.radius > 0.0) || !(size.height > kStepHeight))
+    {
+        Fail("player collision size read from " + versionRoot.string() + " is not usable");
+    }
+    std::cout << "Playable races (ChrRaces.Flags " << kPlayerRaceFlags << "): " << names << '\n'
+        << "Player radius: " << size.radius << " yd (" << radiusSource << "), height: " << size.height << " yd ("
+        << heightSource << ")\n";
+    return size;
+}
+
+using Mat3 = std::array<double, 9>; // Row-major.
+
+Mat3 MatMul(const Mat3& a, const Mat3& b)
+{
+    Mat3 result{};
+    for (int row = 0; row < 3; ++row)
+    {
+        for (int column = 0; column < 3; ++column)
+        {
+            result[row * 3 + column] = a[row * 3] * b[column] + a[row * 3 + 1] * b[3 + column] + a[row * 3 + 2] * b[6 + column];
+        }
+    }
+    return result;
+}
+
+Vec3 MatApply(const Mat3& m, const Vec3& v)
+{
+    return {m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z, m[6] * v.x + m[7] * v.y + m[8] * v.z};
+}
+
+Mat3 Rotation(int axis, double degrees)
+{
+    const double radians = degrees * (3.14159265358979323846 / 180.0);
+    const double c = std::cos(radians);
+    const double s = std::sin(radians);
+    switch (axis)
+    {
+    case 0:
+        return {1, 0, 0, 0, c, -s, 0, s, c};
+    case 1:
+        return {c, 0, s, 0, 1, 0, -s, 0, c};
+    default:
+        return {c, -s, 0, s, c, 0, 0, 0, 1};
+    }
+}
+
+Mat3 Scaled(Mat3 m, double scale)
+{
+    for (double& value : m)
+    {
+        value *= scale;
+    }
+    return m;
+}
+
+// Model OBJ vertices are (x, z, -y) of the native Z-up model frame; the terrain frame is (x, z, -y) of the Z-up world frame.
+const Mat3 kObjToNative = {1, 0, 0, 0, 0, -1, 0, 1, 0};
+const Mat3 kWorldToTerrain = {1, 0, 0, 0, 0, 1, 0, -1, 0};
+
+/// A collision mesh, loaded once and shared by every placement of it.
+struct CollisionMesh
+{
+    std::vector<Vec3> vertices;
+    std::vector<Face> faces;
+};
+
+/// One placed collision mesh: terrain = transform * OBJ vertex + offset.
+struct PlacedInstance
+{
+    const CollisionMesh* mesh = nullptr;
+    Mat3 transform{};
+    Vec3 offset{};
+    double minX = 0.0;
+    double maxX = 0.0;
+    double minY = 0.0;
+    double minZ = 0.0;
+    double maxZ = 0.0;
+    bool m2 = false; // An ADT M2 row, used by the transform calibration statistic.
+};
+
+/// Every placed collision mesh of a map, bucketed by the tiles whose raster they can reach.
+class ObstacleSet
+{
+public:
+    PlayerSize player;
+    std::string rule;
+    fs::path debugDirectory;
+    bool debugMeshes = false;
+    std::vector<PlacedInstance> instances;
+    std::unordered_map<int, std::vector<std::uint32_t>> tileInstances; // tileY * 64 + tileX to instance indices.
+
+    void Load(const std::vector<fs::path>& placementFiles)
+    {
+        struct Pending
+        {
+            fs::path physics;
+            Mat3 transform;
+            Vec3 offset;
+            bool m2;
+        };
+        std::vector<Pending> pending;
+        std::unordered_set<std::string> seen;
+        std::unordered_map<std::string, bool> exists;
+        std::size_t rows = 0;
+        std::size_t duplicates = 0;
+        std::size_t noCollision = 0;
+        std::size_t doodadRows = 0;
+        std::size_t doodadNoCollision = 0;
+        std::size_t expandedWMOs = 0;
+        const auto fileExists = [&](const fs::path& path)
+        {
+            const auto found = exists.find(path.string());
+            if (found != exists.end())
+            {
+                return found->second;
+            }
+            const bool result = fs::exists(path);
+            exists.emplace(path.string(), result);
+            return result;
+        };
+        const auto resolve = [](const fs::path& csv, const std::string& modelFile)
+        {
+            std::string relative = modelFile;
+            std::replace(relative.begin(), relative.end(), '\\', '/');
+            return (csv.parent_path() / relative).lexically_normal();
+        };
+        const auto withSuffix = [](const fs::path& model, const std::string& suffix)
+        {
+            std::string text = model.string();
+            if (text.size() < 4 || text.compare(text.size() - 4, 4, ".obj") != 0)
+            {
+                Fail("placement model is not an .obj file: " + text);
+            }
+            return fs::path(text.substr(0, text.size() - 4) + suffix);
+        };
+
+        for (const fs::path& file : placementFiles)
+        {
+            const CsvTable table = ReadCsv(file);
+            const std::size_t modelColumn = table.Column("ModelFile");
+            const std::size_t xColumn = table.Column("PositionX");
+            const std::size_t yColumn = table.Column("PositionY");
+            const std::size_t zColumn = table.Column("PositionZ");
+            const std::size_t rotationX = table.Column("RotationX");
+            const std::size_t rotationY = table.Column("RotationY");
+            const std::size_t rotationZ = table.Column("RotationZ");
+            const std::size_t scaleColumn = table.Column("ScaleFactor");
+            const std::size_t idColumn = table.Column("ModelId");
+            const std::size_t typeColumn = table.Column("Type");
+            for (const std::vector<std::string>& row : table.rows)
+            {
+                ++rows;
+                if (!seen.insert(row[typeColumn] + ":" + row[idColumn]).second)
+                {
+                    ++duplicates;
+                    continue;
+                }
+                // wow.export's Blender convention: scale, then Euler (RotationZ, RotationX, RotationY + 90) in XYZ order.
+                const Mat3 rotation = MatMul(Rotation(2, ParseCsvNumber(table, row, rotationY) + 90.0),
+                    MatMul(Rotation(1, ParseCsvNumber(table, row, rotationX)), Rotation(0, ParseCsvNumber(table, row, rotationZ))));
+                const Mat3 world = Scaled(rotation, ParseCsvNumber(table, row, scaleColumn));
+                const Vec3 location{kPlacementOffset - ParseCsvNumber(table, row, xColumn),
+                    -(kPlacementOffset - ParseCsvNumber(table, row, zColumn)), ParseCsvNumber(table, row, yColumn)};
+                const fs::path model = resolve(file, row[modelColumn]);
+                const fs::path physics = withSuffix(model, ".phys.obj");
+                if (fileExists(physics))
+                {
+                    pending.push_back({physics, MatMul(kWorldToTerrain, MatMul(world, kObjToNative)),
+                        MatApply(kWorldToTerrain, location), row[typeColumn] == "m2"});
+                }
+                else
+                {
+                    ++noCollision;
+                }
+                if (row[typeColumn] != "wmo")
+                {
+                    continue;
+                }
+
+                // A WMO's collision mesh excludes its doodads; place them from the set's CSV when one was exported.
+                const fs::path doodads = withSuffix(model, "_ModelPlacementInformation.csv");
+                if (!fileExists(doodads))
+                {
+                    continue;
+                }
+                ++expandedWMOs;
+                const CsvTable doodadTable = ReadCsv(doodads);
+                const std::size_t doodadModel = doodadTable.Column("ModelFile");
+                const std::array<std::size_t, 3> doodadPosition = {doodadTable.Column("PositionX"), doodadTable.Column("PositionY"),
+                    doodadTable.Column("PositionZ")};
+                const std::array<std::size_t, 4> doodadRotation = {doodadTable.Column("RotationW"), doodadTable.Column("RotationX"),
+                    doodadTable.Column("RotationY"), doodadTable.Column("RotationZ")};
+                const std::size_t doodadScale = doodadTable.Column("ScaleFactor");
+                for (const std::vector<std::string>& doodad : doodadTable.rows)
+                {
+                    ++doodadRows;
+                    const fs::path doodadPhysics = withSuffix(resolve(doodads, doodad[doodadModel]), ".phys.obj");
+                    if (!fileExists(doodadPhysics))
+                    {
+                        ++doodadNoCollision;
+                        continue;
+                    }
+                    const double w = ParseCsvNumber(doodadTable, doodad, doodadRotation[0]);
+                    const double x = ParseCsvNumber(doodadTable, doodad, doodadRotation[1]);
+                    const double y = ParseCsvNumber(doodadTable, doodad, doodadRotation[2]);
+                    const double z = ParseCsvNumber(doodadTable, doodad, doodadRotation[3]);
+                    const Mat3 quaternion = {
+                        1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+                        2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+                        2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
+                    };
+                    const Vec3 position{ParseCsvNumber(doodadTable, doodad, doodadPosition[0]),
+                        ParseCsvNumber(doodadTable, doodad, doodadPosition[1]), ParseCsvNumber(doodadTable, doodad, doodadPosition[2])};
+                    const Vec3 placed = MatApply(world, position);
+                    const Vec3 doodadLocation{placed.x + location.x, placed.y + location.y, placed.z + location.z};
+                    const Mat3 local = Scaled(quaternion, ParseCsvNumber(doodadTable, doodad, doodadScale));
+                    pending.push_back({doodadPhysics, MatMul(kWorldToTerrain, MatMul(world, MatMul(local, kObjToNative))),
+                        MatApply(kWorldToTerrain, doodadLocation), false});
+                }
+            }
+        }
+
+        LoadMeshes(pending);
+        std::size_t empty = 0;
+        std::size_t triangles = 0;
+        for (const Pending& entry : pending)
+        {
+            const CollisionMesh* mesh = meshes_.at(entry.physics.string()).get();
+            if (mesh->faces.empty())
+            {
+                ++empty;
+                continue;
+            }
+            PlacedInstance instance;
+            instance.mesh = mesh;
+            instance.transform = entry.transform;
+            instance.offset = entry.offset;
+            instance.m2 = entry.m2;
+            instance.minX = instance.minY = instance.minZ = std::numeric_limits<double>::infinity();
+            instance.maxX = instance.maxZ = -std::numeric_limits<double>::infinity();
+            for (const Vec3& vertex : mesh->vertices)
+            {
+                const Vec3 point = Place(instance, vertex);
+                instance.minX = std::min(instance.minX, point.x);
+                instance.maxX = std::max(instance.maxX, point.x);
+                instance.minY = std::min(instance.minY, point.y);
+                instance.minZ = std::min(instance.minZ, point.z);
+                instance.maxZ = std::max(instance.maxZ, point.z);
+            }
+            triangles += mesh->faces.size();
+            const auto index = static_cast<std::uint32_t>(instances.size());
+            instances.push_back(instance);
+
+            // A tile's raster reaches up to the player radius past its edge.
+            const double reach = player.radius + kRasterStep;
+            const int firstTileY = std::max(0, 31 - static_cast<int>(std::floor((instance.maxX + reach) / kTileSize)));
+            const int lastTileY = std::min(63, 31 - static_cast<int>(std::floor((instance.minX - reach) / kTileSize)));
+            const int firstTileX = std::max(0, 31 - static_cast<int>(std::floor((instance.maxZ + reach) / kTileSize)));
+            const int lastTileX = std::min(63, 31 - static_cast<int>(std::floor((instance.minZ - reach) / kTileSize)));
+            for (int tileY = firstTileY; tileY <= lastTileY; ++tileY)
+            {
+                for (int tileX = firstTileX; tileX <= lastTileX; ++tileX)
+                {
+                    tileInstances[tileY * 64 + tileX].push_back(index);
+                }
+            }
+        }
+        std::cout << "Placements: " << rows << " rows, " << duplicates << " duplicates, " << noCollision
+            << " without a collision mesh; " << expandedWMOs << " WMOs expanded into " << doodadRows << " doodads ("
+            << doodadNoCollision << " without a collision mesh); " << instances.size() << " placed collision meshes ("
+            << empty << " empty skipped), " << triangles << " triangles, " << meshes_.size() << " distinct meshes\n";
+    }
+
+    static Vec3 Place(const PlacedInstance& instance, const Vec3& vertex)
+    {
+        const Vec3 point = MatApply(instance.transform, vertex);
+        return {point.x + instance.offset.x, point.y + instance.offset.y, point.z + instance.offset.z};
+    }
+
+private:
+    std::unordered_map<std::string, std::unique_ptr<CollisionMesh>> meshes_;
+
+    template <typename PendingList>
+    void LoadMeshes(const PendingList& pending)
+    {
+        std::vector<std::string> paths;
+        for (const auto& entry : pending)
+        {
+            if (meshes_.emplace(entry.physics.string(), nullptr).second)
+            {
+                paths.push_back(entry.physics.string());
+            }
+        }
+        std::vector<std::unique_ptr<CollisionMesh>> loaded(paths.size());
+        std::vector<std::string> errors(paths.size());
+        std::atomic<std::size_t> next{0};
+        Progress progress("Loading collision meshes", paths.size());
+        const auto worker = [&]()
+        {
+            for (std::size_t index = next++; index < paths.size(); index = next++)
+            {
+                try
+                {
+                    auto mesh = std::make_unique<CollisionMesh>();
+                    ReadOBJ(paths[index], mesh->vertices, mesh->faces, true);
+                    loaded[index] = std::move(mesh);
+                }
+                catch (const std::exception& exception)
+                {
+                    errors[index] = exception.what();
+                }
+                progress.Advance();
+            }
+        };
+        std::vector<std::thread> threads;
+        for (unsigned int index = 0; index < std::max(1u, std::thread::hardware_concurrency()); ++index)
+        {
+            threads.emplace_back(worker);
+        }
+        for (std::thread& thread : threads)
+        {
+            thread.join();
+        }
+        progress.Finish();
+        for (std::size_t index = 0; index < paths.size(); ++index)
+        {
+            if (!errors[index].empty())
+            {
+                Fail(errors[index]);
+            }
+            meshes_[paths[index]] = std::move(loaded[index]);
+        }
+    }
+};
+
+// Version root of an export map directory (<root>/maps/<map>).
+fs::path VersionRootOfMap(const fs::path& mapDirectory)
+{
+    fs::path path = fs::absolute(mapDirectory).lexically_normal();
+    if (path.filename().empty())
+    {
+        path = path.parent_path();
+    }
+    return path.parent_path().parent_path();
+}
+
+// Load the player size and the placements for an obstacle pass, or return nothing when the rule is none.
+std::unique_ptr<ObstacleSet> LoadObstacles(const Options& options, const fs::path& mapDirectory, const std::vector<fs::path>& placementFiles)
+{
+    if (options.obstacleRule == "none")
+    {
+        std::cout << "Obstacles: none (terrain only)\n";
+        return nullptr;
+    }
+    auto obstacles = std::make_unique<ObstacleSet>();
+    obstacles->rule = options.obstacleRule;
+    obstacles->debugDirectory = options.obstacleDebug;
+    obstacles->player = ReadPlayerSize(VersionRootOfMap(mapDirectory));
+    std::cout << "Obstacle rule: " << obstacles->rule << ", step height " << kStepHeight << " yd, raster step " << kRasterStep << " yd\n";
+    obstacles->Load(placementFiles);
+    if (!options.obstacleDebug.empty())
+    {
+        fs::create_directories(options.obstacleDebug);
+    }
+    return obstacles;
+}
+
+double PointSegmentDistanceSquared(double px, double pz, double ax, double az, double bx, double bz)
+{
+    const double dx = bx - ax;
+    const double dz = bz - az;
+    const double lengthSquared = dx * dx + dz * dz;
+    double t = lengthSquared > 0.0 ? ((px - ax) * dx + (pz - az) * dz) / lengthSquared : 0.0;
+    t = std::clamp(t, 0.0, 1.0);
+    const double ox = ax + dx * t - px;
+    const double oz = az + dz * t - pz;
+    return ox * ox + oz * oz;
+}
+
+// Horizontal squared distance from a point to a triangle; vertical triangles are handled as their projected segments.
+double PointTriangleDistanceSquared(double px, double pz, const Vec3& a, const Vec3& b, const Vec3& c)
+{
+    const double area = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+    if (std::abs(area) > 1e-9)
+    {
+        const double d1 = (b.x - a.x) * (pz - a.z) - (px - a.x) * (b.z - a.z);
+        const double d2 = (c.x - b.x) * (pz - b.z) - (px - b.x) * (c.z - b.z);
+        const double d3 = (a.x - c.x) * (pz - c.z) - (px - c.x) * (a.z - c.z);
+        if ((d1 >= 0 && d2 >= 0 && d3 >= 0) || (d1 <= 0 && d2 <= 0 && d3 <= 0))
+        {
+            return 0.0;
+        }
+    }
+    return std::min({PointSegmentDistanceSquared(px, pz, a.x, a.z, b.x, b.z), PointSegmentDistanceSquared(px, pz, b.x, b.z, c.x, c.z),
+        PointSegmentDistanceSquared(px, pz, c.x, c.z, a.x, a.z)});
+}
+
+// Height range of the part of a triangle over an axis-aligned square; false when they do not overlap.
+bool ClippedHeightRange(const Vec3& a, const Vec3& b, const Vec3& c, double minX, double maxX, double minZ, double maxZ,
+    double& low, double& high)
+{
+    std::array<Vec3, 12> polygon{a, b, c};
+    std::array<Vec3, 12> clipped{};
+    std::size_t count = 3;
+    const auto clip = [&](bool useX, double limit, bool keepAbove)
+    {
+        std::size_t kept = 0;
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            const Vec3& current = polygon[index];
+            const Vec3& previous = polygon[(index + count - 1) % count];
+            const double currentValue = useX ? current.x : current.z;
+            const double previousValue = useX ? previous.x : previous.z;
+            const bool currentInside = keepAbove ? currentValue >= limit : currentValue <= limit;
+            const bool previousInside = keepAbove ? previousValue >= limit : previousValue <= limit;
+            if (currentInside != previousInside)
+            {
+                const double t = (limit - previousValue) / (currentValue - previousValue);
+                clipped[kept++] = {previous.x + (current.x - previous.x) * t, previous.y + (current.y - previous.y) * t,
+                    previous.z + (current.z - previous.z) * t};
+            }
+            if (currentInside)
+            {
+                clipped[kept++] = current;
+            }
+        }
+        polygon = clipped;
+        count = kept;
+    };
+    clip(true, minX, true);
+    clip(true, maxX, false);
+    clip(false, minZ, true);
+    clip(false, maxZ, false);
+    if (count == 0)
+    {
+        return false;
+    }
+    low = std::numeric_limits<double>::infinity();
+    high = -std::numeric_limits<double>::infinity();
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        low = std::min(low, polygon[index].y);
+        high = std::max(high, polygon[index].y);
+    }
+    return true;
+}
+
+/// Which fine triangles of a cell each of its raster samples counts for, one bit per triangle type, under each rule.
+struct RasterCellMasks
+{
+    std::array<std::uint8_t, kRasterPerCell * kRasterPerCell> triangle{}; // Inside the triangle (any).
+    std::array<std::uint8_t, kRasterPerCell * kRasterPerCell> medial{}; // Inside the triangle joining its edge midpoints.
+    std::array<std::uint8_t, kRasterPerCell * kRasterPerCell> centroid{}; // Within half a sample of its centroid.
+};
+
+const RasterCellMasks& GetRasterCellMasks()
+{
+    static const RasterCellMasks masks = []()
+    {
+        RasterCellMasks result;
+        constexpr double kEpsilon = 1e-9;
+        const auto inside = [](double px, double pz, const std::array<std::array<double, 2>, 3>& points)
+        {
+            double sign = 0.0;
+            for (int edge = 0; edge < 3; ++edge)
+            {
+                const auto& a = points[edge];
+                const auto& b = points[(edge + 1) % 3];
+                const double cross = (b[0] - a[0]) * (pz - a[1]) - (px - a[0]) * (b[1] - a[1]);
+                if (std::abs(cross) <= kEpsilon)
+                {
+                    continue;
+                }
+                if (sign != 0.0 && (cross > 0.0) != (sign > 0.0))
+                {
+                    return false;
+                }
+                sign = cross;
+            }
+            return true;
+        };
+        const double samplesPerHalfCell = kRasterPerCell / 2.0;
+        for (int sampleZ = 0; sampleZ < kRasterPerCell; ++sampleZ)
+        {
+            for (int sampleX = 0; sampleX < kRasterPerCell; ++sampleX)
+            {
+                const double u = (sampleX + 0.5) / samplesPerHalfCell;
+                const double v = (sampleZ + 0.5) / samplesPerHalfCell;
+                const int sample = sampleZ * kRasterPerCell + sampleX;
+                for (int type = 0; type < kTriangleTypeCount; ++type)
+                {
+                    std::array<std::array<double, 2>, 3> points{};
+                    std::array<std::array<double, 2>, 3> midpoints{};
+                    double centerU = 0.0;
+                    double centerV = 0.0;
+                    for (int vertex = 0; vertex < 3; ++vertex)
+                    {
+                        points[vertex] = {static_cast<double>(kRuntimePatterns[type][vertex][0]),
+                            static_cast<double>(kRuntimePatterns[type][vertex][1])};
+                        centerU += points[vertex][0] / 3.0;
+                        centerV += points[vertex][1] / 3.0;
+                    }
+                    for (int vertex = 0; vertex < 3; ++vertex)
+                    {
+                        const auto& next = points[(vertex + 1) % 3];
+                        midpoints[vertex] = {(points[vertex][0] + next[0]) / 2.0, (points[vertex][1] + next[1]) / 2.0};
+                    }
+                    const std::uint8_t bit = static_cast<std::uint8_t>(1u << type);
+                    if (inside(u, v, points))
+                    {
+                        result.triangle[sample] |= bit;
+                    }
+                    if (inside(u, v, midpoints))
+                    {
+                        result.medial[sample] |= bit;
+                    }
+                    if (std::abs(u - centerU) * samplesPerHalfCell <= 0.5 + kEpsilon
+                        && std::abs(v - centerV) * samplesPerHalfCell <= 0.5 + kEpsilon)
+                    {
+                        result.centroid[sample] |= bit;
+                    }
+                }
+            }
+        }
+        return result;
+    }();
+    return masks;
+}
+
+// Height of a fine triangle's plane at (u, v), in half-cell units from the cell's corner; NaN when the triangle is absent.
+double FineTerrainHeight(const std::vector<bool>& occupiedSlots, const std::vector<std::uint8_t>& heightBytes, double heightMinimum,
+    double heightScale, int cellX, int cellZ, double u, double v)
+{
+    const double du = u - 1.0;
+    const double dv = v - 1.0;
+    int type = 3;
+    if (du >= std::abs(dv))
+    {
+        type = 0;
+    }
+    else if (dv >= std::abs(du))
+    {
+        type = 1;
+    }
+    else if (-du >= std::abs(dv))
+    {
+        type = 2;
+    }
+    if (!occupiedSlots[type * kTrianglesPerType + cellZ * kCellsPerAxis + cellX])
+    {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    std::array<double, 3> heights{};
+    for (int vertex = 0; vertex < 3; ++vertex)
+    {
+        const std::size_t offset = HeightSampleIndex(cellX * 2 + kRuntimePatterns[type][vertex][0], cellZ * 2 + kRuntimePatterns[type][vertex][1]) * 2;
+        const unsigned int encoded = heightBytes[offset] + static_cast<unsigned int>(heightBytes[offset + 1]) * 256;
+        if (encoded == kMissingHeight)
+        {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        heights[vertex] = heightMinimum + encoded * heightScale;
+    }
+    const int* a = kRuntimePatterns[type][0];
+    const int* b = kRuntimePatterns[type][1];
+    const int* c = kRuntimePatterns[type][2];
+    const double determinant = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+    const double weightB = ((u - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (v - a[1])) / determinant;
+    const double weightC = ((b[0] - a[0]) * (v - a[1]) - (u - a[0]) * (b[1] - a[1])) / determinant;
+    return heights[0] + (heights[1] - heights[0]) * weightB + (heights[2] - heights[0]) * weightC;
+}
+
+constexpr std::array<double, 5> kObstacleTopBuckets = {1.0, 1.5, 2.0, 3.0, 5.0}; // Upper bounds, yards above the ground.
+
+/// Obstacle pass result for one tile.
+struct TileObstacles
+{
+    std::vector<bool> blockedCells; // Cells holding a blocked sample; they never merge.
+    std::vector<bool> carvedSlots; // Triangle slots the rule carves.
+    std::size_t instanceCount = 0;
+    std::size_t blockedSamples = 0;
+    std::array<std::size_t, kObstacleTopBuckets.size() + 1> topHistogram{}; // Blocked samples by obstacle top above ground.
+    std::vector<float> calibrationOffsets; // M2 lowest collision vertex minus the ground at its origin.
+};
+
+// Rasterize the placed collision reaching a tile and carve its fine triangles under the obstacle rule.
+TileObstacles RasterizeObstacles(const ObstacleSet& obstacles, int tileY, int tileX, double originX, double originZ,
+    const std::vector<bool>& occupiedSlots, const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale)
+{
+    TileObstacles result;
+    const auto found = obstacles.tileInstances.find(tileY * 64 + tileX);
+    if (found == obstacles.tileInstances.end())
+    {
+        return result;
+    }
+    const std::vector<std::uint32_t>& instanceIndices = found->second;
+    result.instanceCount = instanceIndices.size();
+
+    // Ground under every sample, from the quantized heights the runtime sees.
+    std::vector<float> ground(static_cast<std::size_t>(kRasterSide) * kRasterSide);
+    for (int sampleZ = 0; sampleZ < kRasterSide; ++sampleZ)
+    {
+        for (int sampleX = 0; sampleX < kRasterSide; ++sampleX)
+        {
+            const int cellX = sampleX / kRasterPerCell;
+            const int cellZ = sampleZ / kRasterPerCell;
+            const double u = (sampleX % kRasterPerCell + 0.5) * 2.0 / kRasterPerCell;
+            const double v = (sampleZ % kRasterPerCell + 0.5) * 2.0 / kRasterPerCell;
+            ground[static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX] = static_cast<float>(
+                FineTerrainHeight(occupiedSlots, heightBytes, heightMinimum, heightScale, cellX, cellZ, u, v));
+        }
+    }
+
+    const double radius = obstacles.player.radius;
+    const double radiusSquared = radius * radius;
+    const double headroom = obstacles.player.height;
+    const double step = kStepHeight;
+    std::vector<float> top(ground.size(), -1.0f); // Highest blocking collision above the ground; negative when free.
+    std::vector<Vec3> placed;
+    std::ofstream debugMesh;
+    std::size_t debugVertices = 0;
+    if (obstacles.debugMeshes && !obstacles.debugDirectory.empty())
+    {
+        debugMesh.open(obstacles.debugDirectory / ("obstacles_" + std::to_string(tileY) + "_" + std::to_string(tileX) + ".obj"));
+        debugMesh << "o collision\n";
+    }
+    for (const std::uint32_t instanceIndex : instanceIndices)
+    {
+        const PlacedInstance& instance = obstacles.instances[instanceIndex];
+        placed.clear();
+        for (const Vec3& vertex : instance.mesh->vertices)
+        {
+            placed.push_back(ObstacleSet::Place(instance, vertex));
+        }
+
+        // Calibration statistic: the instance origin's ground against the mesh's lowest point.
+        if (instance.m2)
+        {
+            const double gx = (instance.offset.x - originX) / kRasterStep - 0.5;
+            const double gz = (instance.offset.z - originZ) / kRasterStep - 0.5;
+            const long sampleX = std::lround(gx);
+            const long sampleZ = std::lround(gz);
+            if (sampleX >= 0 && sampleX < kRasterSide && sampleZ >= 0 && sampleZ < kRasterSide)
+            {
+                const float height = ground[static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX];
+                if (!std::isnan(height))
+                {
+                    result.calibrationOffsets.push_back(static_cast<float>(instance.minY - height));
+                }
+            }
+        }
+
+        for (const Face& face : instance.mesh->faces)
+        {
+            const Vec3& a = placed[face.indices[0]];
+            const Vec3& b = placed[face.indices[1]];
+            const Vec3& c = placed[face.indices[2]];
+            const double minX = std::min({a.x, b.x, c.x});
+            const double maxX = std::max({a.x, b.x, c.x});
+            const double minZ = std::min({a.z, b.z, c.z});
+            const double maxZ = std::max({a.z, b.z, c.z});
+            const int firstX = std::max(0, static_cast<int>(std::ceil((minX - radius - originX) / kRasterStep - 0.5)));
+            const int lastX = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxX + radius - originX) / kRasterStep - 0.5)));
+            const int firstZ = std::max(0, static_cast<int>(std::ceil((minZ - radius - originZ) / kRasterStep - 0.5)));
+            const int lastZ = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxZ + radius - originZ) / kRasterStep - 0.5)));
+            if (firstX > lastX || firstZ > lastZ)
+            {
+                continue;
+            }
+            if (debugMesh.is_open())
+            {
+                debugMesh << "v " << a.x << ' ' << a.y << ' ' << a.z << "\nv " << b.x << ' ' << b.y << ' ' << b.z << "\nv " << c.x
+                    << ' ' << c.y << ' ' << c.z << "\nf " << debugVertices + 1 << ' ' << debugVertices + 2 << ' ' << debugVertices + 3 << '\n';
+                debugVertices += 3;
+            }
+            const double lowest = std::min({a.y, b.y, c.y});
+            const double highest = std::max({a.y, b.y, c.y});
+            for (int sampleZ = firstZ; sampleZ <= lastZ; ++sampleZ)
+            {
+                const double z = originZ + (sampleZ + 0.5) * kRasterStep;
+                for (int sampleX = firstX; sampleX <= lastX; ++sampleX)
+                {
+                    const std::size_t sample = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
+                    const double height = ground[sample];
+                    if (std::isnan(height) || highest <= height + step || lowest > height + headroom)
+                    {
+                        continue;
+                    }
+                    const double x = originX + (sampleX + 0.5) * kRasterStep;
+                    if (PointTriangleDistanceSquared(x, z, a, b, c) > radiusSquared)
+                    {
+                        continue;
+                    }
+                    double obstacleTop = highest;
+                    if (lowest <= height + step || highest > height + headroom)
+                    {
+                        // The triangle crosses a band limit: use only its part near the sample.
+                        double low = 0.0;
+                        double high = 0.0;
+                        if (!ClippedHeightRange(a, b, c, x - radius, x + radius, z - radius, z + radius, low, high)
+                            || high <= height + step || low > height + headroom)
+                        {
+                            continue;
+                        }
+                        obstacleTop = high;
+                    }
+                    top[sample] = std::max(top[sample], static_cast<float>(obstacleTop - height));
+                }
+            }
+        }
+    }
+
+    // Carve the fine triangles under the rule.
+    const RasterCellMasks& masks = GetRasterCellMasks();
+    const std::array<std::uint8_t, kRasterPerCell * kRasterPerCell>& ruleMask =
+        obstacles.rule == "medial" ? masks.medial : obstacles.rule == "centroid" ? masks.centroid : masks.triangle;
+    result.blockedCells.assign(kTrianglesPerType, false);
+    result.carvedSlots.assign(kTriangleSlotCount, false);
+    for (int cellZ = 0; cellZ < kCellsPerAxis; ++cellZ)
+    {
+        for (int cellX = 0; cellX < kCellsPerAxis; ++cellX)
+        {
+            std::uint8_t carved = 0;
+            bool blocked = false;
+            for (int sampleZ = 0; sampleZ < kRasterPerCell; ++sampleZ)
+            {
+                for (int sampleX = 0; sampleX < kRasterPerCell; ++sampleX)
+                {
+                    const float value = top[static_cast<std::size_t>(cellZ * kRasterPerCell + sampleZ) * kRasterSide
+                        + cellX * kRasterPerCell + sampleX];
+                    if (value < 0.0f)
+                    {
+                        continue;
+                    }
+                    blocked = true;
+                    carved |= ruleMask[sampleZ * kRasterPerCell + sampleX];
+                    ++result.blockedSamples;
+                    std::size_t bucket = 0;
+                    while (bucket < kObstacleTopBuckets.size() && value > kObstacleTopBuckets[bucket])
+                    {
+                        ++bucket;
+                    }
+                    ++result.topHistogram[bucket];
+                }
+            }
+            result.blockedCells[cellZ * kCellsPerAxis + cellX] = blocked;
+            for (int type = 0; type < kTriangleTypeCount; ++type)
+            {
+                const int triangle = type * kTrianglesPerType + cellZ * kCellsPerAxis + cellX;
+                result.carvedSlots[triangle] = (carved & (1u << type)) != 0 && occupiedSlots[triangle];
+            }
+        }
+    }
+
+    if (debugMesh.is_open())
+    {
+        debugMesh << "o carved\n";
+        for (int triangle = 0; triangle < kTriangleSlotCount; ++triangle)
+        {
+            if (!result.carvedSlots[triangle])
+            {
+                continue;
+            }
+            const int type = triangle / kTrianglesPerType;
+            const int cellZ = triangle % kTrianglesPerType / kCellsPerAxis;
+            const int cellX = triangle % kCellsPerAxis;
+            for (int vertex = 0; vertex < 3; ++vertex)
+            {
+                const int gridX = cellX * 2 + kRuntimePatterns[type][vertex][0];
+                const int gridZ = cellZ * 2 + kRuntimePatterns[type][vertex][1];
+                const std::size_t offset = HeightSampleIndex(gridX, gridZ) * 2;
+                const unsigned int encoded = heightBytes[offset] + static_cast<unsigned int>(heightBytes[offset + 1]) * 256;
+                debugMesh << "v " << originX + gridX * kGridStep << ' ' << heightMinimum + encoded * heightScale + 0.05 << ' '
+                    << originZ + gridZ * kGridStep << '\n';
+            }
+            debugMesh << "f " << debugVertices + 1 << ' ' << debugVertices + 2 << ' ' << debugVertices + 3 << '\n';
+            debugVertices += 3;
+        }
+    }
+
+    // The blocked-sample bitmap the route benchmark checks routes against: a text header line, then one bit per sample,
+    // row-major by Z then X, least significant bit first.
+    if (!obstacles.debugDirectory.empty() && result.blockedSamples > 0)
+    {
+        std::vector<std::uint8_t> bits(top.size() / 8, 0);
+        for (std::size_t sample = 0; sample < top.size(); ++sample)
+        {
+            if (top[sample] >= 0.0f)
+            {
+                bits[sample / 8] |= static_cast<std::uint8_t>(1u << (sample % 8));
+            }
+        }
+        std::ofstream bitmap(obstacles.debugDirectory / ("blocked_" + std::to_string(tileY) + "_" + std::to_string(tileX) + ".bin"),
+            std::ios::binary);
+        bitmap << "LNMBLOCKED 1 " << FormatNumber(originX) << ' ' << FormatNumber(originZ) << ' ' << FormatNumber(kRasterStep) << ' '
+            << kRasterSide << '\n';
+        bitmap.write(reinterpret_cast<const char*>(bits.data()), static_cast<std::streamsize>(bits.size()));
+        if (!bitmap)
+        {
+            Fail("error writing obstacle bitmap for tile " + std::to_string(tileY) + "_" + std::to_string(tileX));
+        }
+    }
+    return result;
+}
+
 /// Terrain data of one compiled tile, before it is written as Lua.
 struct CompiledTile
 {
@@ -679,6 +1853,9 @@ struct CompiledTile
     std::size_t steepCount = 0; // Fine triangles coded steep.
     std::size_t walkableCount = 0; // Fine triangles coded walkable.
     std::size_t incompleteCount = 0; // Present fine triangles coded absent for a missing height.
+    std::size_t carvedCount = 0; // Present fine triangles coded absent because placed collision blocks them.
+    std::vector<int> carvedTriangles; // Slots of the carved triangles.
+    TileObstacles obstacles; // Obstacle pass statistics; its slot and cell vectors are released after use.
     std::vector<std::uint8_t> levels; // Adaptive level of every cell, row-major.
     std::vector<std::uint16_t> fineCodes; // Code of every canonical triangle slot of a fine cell; unused under merged leaves.
     std::vector<std::uint8_t> cellMap;
@@ -718,8 +1895,8 @@ bool TriangleGradient(const std::vector<std::uint8_t>& heightBytes, double heigh
 }
 
 // Code every fine triangle and pack the cell map and the fine triangle records.
-void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, const std::vector<std::uint8_t>& heightBytes,
-    double heightMinimum, double heightScale)
+void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, const std::vector<bool>& carvedSlots,
+    const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale)
 {
     // Same expression and evaluation order as the runtime's former tan(rad(50)) ^ 2.
     const double maxGradientSquared = std::pow(std::tan(50.0 * (3.14159265358979323846 / 180.0)), 2.0);
@@ -762,6 +1939,11 @@ void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, c
                         else if (!TriangleGradient(heightBytes, heightMinimum, heightScale, x, z, 1, type, gradientX, gradientZ))
                         {
                             ++tile.incompleteCount;
+                        }
+                        else if (!carvedSlots.empty() && carvedSlots[triangle])
+                        {
+                            ++tile.carvedCount;
+                            tile.carvedTriangles.push_back(triangle);
                         }
                         else if (gradientX * gradientX + gradientZ * gradientZ > maxGradientSquared)
                         {
@@ -844,7 +2026,7 @@ void WriteLuaFile(const fs::path& outputPath, const Options& options, const Comp
     }
 }
 
-CompiledTile CompileTile(const fs::path& inputPath)
+CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet* obstacles)
 {
     CompiledTile tile;
     tile.source = inputPath;
@@ -1038,8 +2220,22 @@ CompiledTile CompileTile(const fs::path& inputPath)
         }
     }
 
-    tile.levels = BuildAdaptiveLevelMap(occupiedSlots, heightBytes, minimumHeight, heightScale);
-    BuildFineData(tile, occupiedSlots, heightBytes, minimumHeight, heightScale);
+    if (obstacles != nullptr)
+    {
+        tile.obstacles = RasterizeObstacles(*obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, occupiedSlots, heightBytes,
+            minimumHeight, heightScale);
+    }
+    tile.levels = BuildAdaptiveLevelMap(occupiedSlots, tile.obstacles.blockedCells, heightBytes, minimumHeight, heightScale);
+    for (std::size_t cell = 0; cell < tile.obstacles.blockedCells.size(); ++cell)
+    {
+        if (tile.obstacles.blockedCells[cell] && tile.levels[cell] != 0)
+        {
+            Fail("a merged leaf covers a cell holding a blocked obstacle sample");
+        }
+    }
+    BuildFineData(tile, occupiedSlots, tile.obstacles.carvedSlots, heightBytes, minimumHeight, heightScale);
+    tile.obstacles.blockedCells = {};
+    tile.obstacles.carvedSlots = {};
     tile.originX = minimumX;
     tile.originZ = minimumZ;
     tile.maximumGridError = maximumGridError;
@@ -1061,7 +2257,9 @@ void PrintTileReport(const Options& options, const CompiledTile& tile, const fs:
         << "Vertices: " << tile.vertexCount << " (height samples: " << tile.sampleCount << '/' << kHeightSampleCount << ")\n"
         << "Triangles: " << tile.faceCount << " (missing slots: " << kTriangleSlotCount - tile.faceCount << ")\n"
         << "Fine triangles: " << tile.walkableCount << " walkable, " << tile.steepCount << " steep, "
-            << tile.incompleteCount << " absent for a missing height\n"
+            << tile.incompleteCount << " absent for a missing height, " << tile.carvedCount << " carved\n"
+        << "Obstacles: " << tile.obstacles.instanceCount << " placed collision meshes, " << tile.obstacles.blockedSamples
+            << " blocked samples\n"
         << "Maximum height quantization error: " << tile.maximumHeightError << '\n'
         << "Maximum horizontal grid reconstruction error: " << tile.maximumGridError << '\n'
         << "Packed payload bytes: " << tile.cellMap.size() + tile.fineTriangles.size() + tile.clusterGraph.size()
@@ -1153,84 +2351,6 @@ struct GraphTileView
     CompiledTile* tile = nullptr;
     std::vector<std::uint8_t> levels;
     std::vector<int> leafIndex; // Canonical triangle ID to leaf index, or -1.
-};
-
-constexpr std::chrono::seconds kProgressInterval{10}; // Least time between two progress lines of one phase.
-
-// Format a duration in seconds as "45s", "3m 05s" or "1h 02m".
-std::string FormatDuration(double seconds)
-{
-    const long long total = static_cast<long long>(std::llround(std::max(0.0, seconds)));
-    std::ostringstream text;
-    if (total >= 3600)
-    {
-        text << total / 3600 << "h " << std::setw(2) << std::setfill('0') << total % 3600 / 60 << 'm';
-    }
-    else if (total >= 60)
-    {
-        text << total / 60 << "m " << std::setw(2) << std::setfill('0') << total % 60 << 's';
-    }
-    else
-    {
-        text << total << 's';
-    }
-    return text.str();
-}
-
-// Thread-safe progress of a phase over a known number of items, printed at most every kProgressInterval with an estimate
-// of the remaining time from the average time per finished item.
-class Progress
-{
-public:
-    Progress(std::string label, std::size_t total) : label_(std::move(label)), total_(total), start_(Clock::now()), lastReport_(start_)
-    {
-        std::cout << label_ << ": " << total_ << " items\n" << std::flush;
-    }
-
-    void Advance()
-    {
-        const std::size_t done = ++done_;
-        const Clock::time_point now = Clock::now();
-        const std::lock_guard<std::mutex> lock(mutex_);
-        if (done >= total_ || now - lastReport_ < kProgressInterval)
-        {
-            return;
-        }
-        lastReport_ = now;
-        const double elapsed = Seconds(now);
-        std::cout << "  " << label_ << ": " << done << '/' << total_ << " (" << done * 100 / total_ << "%), "
-            << FormatDuration(elapsed) << " elapsed, ";
-        // Parallel workers finish their first items together, so wait for a full round and a few percent before estimating.
-        if (done >= std::max<std::size_t>(std::thread::hardware_concurrency(), 1) && done * 20 >= total_)
-        {
-            const double remaining = elapsed / static_cast<double>(done) * static_cast<double>(total_ - done);
-            std::cout << "about " << FormatDuration(remaining) << " left\n" << std::flush;
-        }
-        else
-        {
-            std::cout << "estimating time left\n" << std::flush;
-        }
-    }
-
-    void Finish()
-    {
-        std::cout << "  " << label_ << ": done in " << FormatDuration(Seconds(Clock::now())) << '\n' << std::flush;
-    }
-
-private:
-    using Clock = std::chrono::steady_clock;
-
-    double Seconds(Clock::time_point now) const
-    {
-        return std::chrono::duration<double>(now - start_).count();
-    }
-
-    std::string label_;
-    std::size_t total_;
-    std::atomic<std::size_t> done_{0};
-    Clock::time_point start_;
-    Clock::time_point lastReport_;
-    std::mutex mutex_;
 };
 
 // Run one step of the map graph build, reporting how long it took.
@@ -2092,30 +3212,255 @@ bool IsEmptyGeometryError(const std::exception& exception)
     return std::string(exception.what()) == "input OBJ contains no vertices or no triangle faces";
 }
 
+double Percentile(std::vector<double> values, double fraction)
+{
+    if (values.empty())
+    {
+        return 0.0;
+    }
+    const std::size_t index = std::min(values.size() - 1, static_cast<std::size_t>(fraction * static_cast<double>(values.size())));
+    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(index), values.end());
+    return values[index];
+}
+
+// Print the obstacle pass totals: carved triangles, blocked samples by obstacle top, and the transform calibration statistic.
+void PrintObstacleSummary(const std::vector<CompiledTile>& tiles)
+{
+    std::size_t carved = 0;
+    std::size_t blocked = 0;
+    std::array<std::size_t, kObstacleTopBuckets.size() + 1> histogram{};
+    std::vector<double> offsets;
+    for (const CompiledTile& tile : tiles)
+    {
+        carved += tile.carvedCount;
+        blocked += tile.obstacles.blockedSamples;
+        for (std::size_t bucket = 0; bucket < histogram.size(); ++bucket)
+        {
+            histogram[bucket] += tile.obstacles.topHistogram[bucket];
+        }
+        offsets.insert(offsets.end(), tile.obstacles.calibrationOffsets.begin(), tile.obstacles.calibrationOffsets.end());
+    }
+    std::cout << "Carved triangles: " << carved << "\nBlocked samples: " << blocked << " (obstacle top above ground:";
+    for (std::size_t bucket = 0; bucket < histogram.size(); ++bucket)
+    {
+        std::cout << (bucket == 0 ? " " : ", ");
+        if (bucket < kObstacleTopBuckets.size())
+        {
+            std::cout << "<= " << kObstacleTopBuckets[bucket];
+        }
+        else
+        {
+            std::cout << "> " << kObstacleTopBuckets.back();
+        }
+        std::cout << " yd " << histogram[bucket];
+    }
+    std::cout << ")\n";
+    std::cout << std::fixed << std::setprecision(2) << "Transform calibration: " << offsets.size()
+        << " M2 placements, lowest collision vertex minus ground at the origin: median " << Percentile(offsets, 0.5) << ", 10th percentile "
+        << Percentile(offsets, 0.1) << ", 90th percentile " << Percentile(offsets, 0.9) << " yd\n" << std::defaultfloat << std::setprecision(6);
+}
+
+// Report how far each carved triangle's centroid lies from the nearest present triangle, which sets the runtime's endpoint
+// snap radius. Distances are horizontal, to the closest point of the present triangle.
+void PrintSnapReport(const Options& options, const std::vector<CompiledTile>& tiles)
+{
+    std::unordered_map<int, const CompiledTile*> byTile;
+    std::vector<std::pair<const CompiledTile*, int>> carved;
+    for (const CompiledTile& tile : tiles)
+    {
+        byTile[tile.tileY * 64 + tile.tileX] = &tile;
+        for (const int triangle : tile.carvedTriangles)
+        {
+            carved.emplace_back(&tile, triangle);
+        }
+    }
+    if (carved.empty())
+    {
+        return;
+    }
+
+    // Global cell coordinates grow with terrain X and Z: (31 - tileY) * kCellsPerAxis + cellX.
+    const auto present = [&](int globalX, int globalZ, int type, double& originX, double& originZ, int& cellX, int& cellZ)
+    {
+        const int tileY = 31 - (globalX >= 0 ? globalX / kCellsPerAxis : -((-globalX - 1) / kCellsPerAxis) - 1);
+        const int tileX = 31 - (globalZ >= 0 ? globalZ / kCellsPerAxis : -((-globalZ - 1) / kCellsPerAxis) - 1);
+        const auto found = byTile.find(tileY * 64 + tileX);
+        if (tileY < 0 || tileY >= 64 || tileX < 0 || tileX >= 64 || found == byTile.end())
+        {
+            return false;
+        }
+        const CompiledTile& tile = *found->second;
+        cellX = globalX - (31 - tileY) * kCellsPerAxis;
+        cellZ = globalZ - (31 - tileX) * kCellsPerAxis;
+        originX = tile.originX;
+        originZ = tile.originZ;
+        const int triangle = type * kTrianglesPerType + cellZ * kCellsPerAxis + cellX;
+        return tile.levels[cellZ * kCellsPerAxis + cellX] > 0 || tile.fineCodes[triangle] != kTriangleAbsent;
+    };
+    const double cellSize = kGridStep * 2.0;
+    const int maximumRing = static_cast<int>(std::ceil(kSnapSearchLimit / cellSize));
+    std::vector<double> distances(carved.size());
+    std::atomic<std::size_t> next{0};
+    const auto worker = [&]()
+    {
+        for (std::size_t index = next++; index < carved.size(); index = next++)
+        {
+            const CompiledTile& tile = *carved[index].first;
+            const int triangle = carved[index].second;
+            const int type = triangle / kTrianglesPerType;
+            const int cellZ = triangle % kTrianglesPerType / kCellsPerAxis;
+            const int cellX = triangle % kCellsPerAxis;
+            double centerX = 0.0;
+            double centerZ = 0.0;
+            for (int vertex = 0; vertex < 3; ++vertex)
+            {
+                centerX += (cellX * 2 + kRuntimePatterns[type][vertex][0]) * kGridStep / 3.0;
+                centerZ += (cellZ * 2 + kRuntimePatterns[type][vertex][1]) * kGridStep / 3.0;
+            }
+            centerX += tile.originX;
+            centerZ += tile.originZ;
+            const int globalX = (31 - tile.tileY) * kCellsPerAxis + cellX;
+            const int globalZ = (31 - tile.tileX) * kCellsPerAxis + cellZ;
+            double best = std::numeric_limits<double>::infinity();
+            for (int ring = 0; ring <= maximumRing && !(best <= (ring - 1) * cellSize); ++ring)
+            {
+                for (int dz = -ring; dz <= ring; ++dz)
+                {
+                    for (int dx = -ring; dx <= ring; ++dx)
+                    {
+                        if (std::max(std::abs(dx), std::abs(dz)) != ring)
+                        {
+                            continue;
+                        }
+                        for (int neighborType = 0; neighborType < kTriangleTypeCount; ++neighborType)
+                        {
+                            double originX = 0.0;
+                            double originZ = 0.0;
+                            int neighborX = 0;
+                            int neighborZ = 0;
+                            if (!present(globalX + dx, globalZ + dz, neighborType, originX, originZ, neighborX, neighborZ))
+                            {
+                                continue;
+                            }
+                            std::array<Vec3, 3> points{};
+                            for (int vertex = 0; vertex < 3; ++vertex)
+                            {
+                                points[vertex] = {originX + (neighborX * 2 + kRuntimePatterns[neighborType][vertex][0]) * kGridStep, 0.0,
+                                    originZ + (neighborZ * 2 + kRuntimePatterns[neighborType][vertex][1]) * kGridStep};
+                            }
+                            best = std::min(best, std::sqrt(PointTriangleDistanceSquared(centerX, centerZ, points[0], points[1], points[2])));
+                        }
+                    }
+                }
+            }
+            distances[index] = best;
+        }
+    };
+    std::vector<std::thread> threads;
+    for (unsigned int index = 0; index < std::max(1u, std::thread::hardware_concurrency()); ++index)
+    {
+        threads.emplace_back(worker);
+    }
+    for (std::thread& thread : threads)
+    {
+        thread.join();
+    }
+
+    std::vector<std::size_t> order(carved.size());
+    for (std::size_t index = 0; index < order.size(); ++index)
+    {
+        order[index] = index;
+    }
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return distances[a] > distances[b]; });
+    std::vector<double> finite;
+    std::size_t unresolved = 0;
+    for (const double distance : distances)
+    {
+        if (std::isinf(distance))
+        {
+            ++unresolved;
+        }
+        else
+        {
+            finite.push_back(distance);
+        }
+    }
+    std::cout << std::fixed << std::setprecision(1) << "Endpoint snap: carved centroid to the nearest present triangle: median "
+        << Percentile(finite, 0.5) << ", 99th percentile " << Percentile(finite, 0.99) << ", 99.9th percentile " << Percentile(finite, 0.999)
+        << ", largest " << (finite.empty() ? 0.0 : *std::max_element(finite.begin(), finite.end())) << " yd; " << unresolved
+        << " beyond " << kSnapSearchLimit << " yd\n";
+    std::cout << "Farthest carved triangles (map " << options.mapID << ", worldX, worldY, yards):\n";
+    for (std::size_t rank = 0; rank < std::min<std::size_t>(kSnapWorstSites, order.size()); ++rank)
+    {
+        const CompiledTile& tile = *carved[order[rank]].first;
+        const int triangle = carved[order[rank]].second;
+        const int cellZ = triangle % kTrianglesPerType / kCellsPerAxis;
+        const int cellX = triangle % kCellsPerAxis;
+        // Terrain X is worldY and terrain Z is worldX.
+        std::cout << "  " << tile.originZ + (cellZ * 2 + 1) * kGridStep << ", " << tile.originX + (cellX * 2 + 1) * kGridStep << ": "
+            << distances[order[rank]] << '\n';
+    }
+    std::cout << std::defaultfloat << std::setprecision(6);
+}
+
 void CompileSingleTile(const Options& options)
 {
-    const CompiledTile tile = CompileTile(options.input);
-    WriteLuaFile(options.output, options, tile);
-    PrintTileReport(options, tile, options.output);
+    // Placements of the tile and its eight neighbors, so objects across a seam carve it too.
+    const int tileY = ParseTileCoordinate(options.input, true);
+    const int tileX = ParseTileCoordinate(options.input, false);
+    std::vector<fs::path> placementFiles;
+    for (int y = tileY - 1; y <= tileY + 1; ++y)
+    {
+        for (int x = tileX - 1; x <= tileX + 1; ++x)
+        {
+            const fs::path file = options.input.parent_path()
+                / ("adt_" + std::to_string(y) + "_" + std::to_string(x) + "_ModelPlacementInformation.csv");
+            if (fs::exists(file))
+            {
+                placementFiles.push_back(file);
+            }
+        }
+    }
+    std::unique_ptr<ObstacleSet> obstacles = LoadObstacles(options, options.input.parent_path(), placementFiles);
+    if (obstacles)
+    {
+        obstacles->debugMeshes = true;
+    }
+    std::vector<CompiledTile> tiles;
+    tiles.push_back(CompileTile(options.input, obstacles.get()));
+    WriteLuaFile(options.output, options, tiles[0]);
+    PrintTileReport(options, tiles[0], options.output);
+    if (obstacles)
+    {
+        PrintObstacleSummary(tiles);
+        PrintSnapReport(options, tiles);
+    }
 }
 
 void CompileMap(const Options& options)
 {
     static const std::regex filenamePattern(R"(^adt_([0-9]+)_([0-9]+)\.obj$)");
+    static const std::regex placementPattern(R"(^adt_([0-9]+)_([0-9]+)_ModelPlacementInformation\.csv$)");
     std::vector<fs::path> inputs;
+    std::vector<fs::path> placementFiles;
     for (const fs::directory_entry& entry : fs::directory_iterator(options.mapInput))
     {
         if (entry.is_regular_file() && std::regex_match(entry.path().filename().string(), filenamePattern))
         {
             inputs.push_back(entry.path());
         }
+        else if (entry.is_regular_file() && std::regex_match(entry.path().filename().string(), placementPattern))
+        {
+            placementFiles.push_back(entry.path());
+        }
     }
     std::sort(inputs.begin(), inputs.end());
+    std::sort(placementFiles.begin(), placementFiles.end());
     if (inputs.empty())
     {
         Fail("no adt_<tileY>_<tileX>.obj files found in " + options.mapInput.string());
     }
-
+    const std::unique_ptr<ObstacleSet> obstacles = LoadObstacles(options, options.mapInput, placementFiles);
     std::vector<CompiledTile> tiles(inputs.size());
     std::vector<std::string> errors(inputs.size());
     std::vector<char> empty(inputs.size(), 0);
@@ -2127,7 +3472,7 @@ void CompileMap(const Options& options)
         {
             try
             {
-                tiles[index] = CompileTile(inputs[index]);
+                tiles[index] = CompileTile(inputs[index], obstacles.get());
                 progress.Advance();
             }
             catch (const std::exception& exception)
@@ -2175,6 +3520,11 @@ void CompileMap(const Options& options)
         }
     }
 
+    if (obstacles)
+    {
+        PrintObstacleSummary(compiled);
+        PrintSnapReport(options, compiled);
+    }
     MapGraphBuilder(compiled).Build();
 
     Progress writing("Writing tiles", compiled.size());

@@ -1,6 +1,8 @@
 -- Benchmark LibNavMesh's production pathfinder on compiled tiles and validate the route against the fine mesh.
--- usage: lua tools\benchmarks\route.lua <data-dir> <adaptive|flat> [originX originY goalX goalY]
+-- usage: lua tools\benchmarks\route.lua <data-dir> <adaptive|flat> [originX originY goalX goalY] [--obstacles <debug-dir>]
 -- adaptive uses the compiled cluster graph; flat drops it to measure the whole-map portal search fallback.
+-- --obstacles names a navmesh_compile --obstacle-debug directory; each validation sample is then also checked against the
+-- compiler's blocked-sample bitmaps, and samples a player could not stand on are reported as obstacle violations.
 local abs = math.abs
 local assert = assert
 local byte = string.byte
@@ -17,6 +19,7 @@ local huge = math.huge
 local ipairs = ipairs
 local lines = io.lines
 local loadfile = loadfile
+local open = io.open
 local max = math.max
 local min = math.min
 local pairs = pairs
@@ -27,15 +30,28 @@ local status = coroutine.status
 local tonumber = tonumber
 local tostring = tostring
 
-local dataDirectory = assert(arg[1], "usage: route.lua <data-dir> <adaptive|flat> [coordinates]")
-local mode = assert(arg[2], "expected adaptive or flat mode")
+local arguments, obstacleDirectory = {}, nil
+do
+    local index = 1
+    while arg[index] do
+        if arg[index] == "--obstacles" then
+            obstacleDirectory = assert(arg[index + 1], "--obstacles expects a directory")
+            index = index + 2
+        else
+            arguments[#arguments + 1] = arg[index]
+            index = index + 1
+        end
+    end
+end
+local dataDirectory = assert(arguments[1], "usage: route.lua <data-dir> <adaptive|flat> [coordinates] [--obstacles <debug-dir>]")
+local mode = assert(arguments[2], "expected adaptive or flat mode")
 assert(mode == "adaptive" or mode == "flat", "mode must be adaptive or flat")
 local coordinateStart = 3
-local origin = { mapID = 0, worldX = tonumber(arg[coordinateStart]) or -9143.166, worldY = tonumber(arg[coordinateStart + 1]) or 376.158 }
+local origin = { mapID = 0, worldX = tonumber(arguments[coordinateStart]) or -9143.166, worldY = tonumber(arguments[coordinateStart + 1]) or 376.158 }
 local destination = {
     mapID = 0,
-    worldX = tonumber(arg[coordinateStart + 2]) or -7952.633,
-    worldY = tonumber(arg[coordinateStart + 3]) or -1139.558,
+    worldX = tonumber(arguments[coordinateStart + 2]) or -7952.633,
+    worldY = tonumber(arguments[coordinateStart + 3]) or -1139.558,
 }
 local FINE_VALIDATION_STEP = 0.25
 local SEAM_NUDGES = { { 0.005, 0.005 }, { 0.005, -0.005 }, { -0.005, 0.005 }, { -0.005, -0.005 } } -- Diagonal offsets that clear any seam gap or corner on every side.
@@ -101,7 +117,7 @@ print(format("  tiles %.3f s / %.1f MiB; query retained +%.1f MiB; sampled peak 
     loadSeconds, registeredMemory / 1024, (retainedMemory - initialMemory) / 1024, (peakMemory - initialMemory) / 1024))
 
 do
-    local findContainingTerrainTriangle = upvalue(core, "FindContainingTerrainTriangle")
+    local findContainingTerrainTriangle = upvalue(upvalue(core, "LocateEndpoint"), "FindContainingTerrainTriangle")
     local getAdaptiveCell = upvalue(findContainingTerrainTriangle, "GetAdaptiveCell")
     local getLeafCode = upvalue(findContainingTerrainTriangle, "GetLeafCode")
     local decodeSteepDirection = upvalue(upvalue(core, "GetSearchLeaf"), "DecodeSteepDirection")
@@ -138,7 +154,37 @@ do
     local function tileAt(position)
         return compiledTiles[origin.mapID][floor(32 - position.worldY / (533 + 1 / 3)) .. "_" .. floor(32 - position.worldX / (533 + 1 / 3))]
     end
-    local checked, violations, uncovered = 0, 0, 0
+    -- Blocked-sample bitmaps by tile key, false when a tile has none: a header line, then one bit per sample, row-major by Z.
+    local bitmaps = {}
+    local function isBlocked(position)
+        local key = floor(32 - position.worldY / (533 + 1 / 3)) .. "_" .. floor(32 - position.worldX / (533 + 1 / 3))
+        local bitmap = bitmaps[key]
+        if bitmap == nil then
+            bitmap = false
+            local file = open(obstacleDirectory .. "\\blocked_" .. key .. ".bin", "rb")
+            if file then
+                local header = file:read("*l")
+                local originX, originZ, step, side = header:match("^LNMBLOCKED 1 (%S+) (%S+) (%S+) (%d+)$")
+                bitmap = { originX = tonumber(originX), originZ = tonumber(originZ), step = tonumber(step), side = tonumber(side), bits = file:read("*a") }
+                file:close()
+            end
+            bitmaps[key] = bitmap
+        end
+        if not bitmap then
+            return false
+        end
+        local sampleX = floor((position.worldY - bitmap.originX) / bitmap.step)
+        local sampleZ = floor((position.worldX - bitmap.originZ) / bitmap.step)
+        if sampleX < 0 or sampleX >= bitmap.side or sampleZ < 0 or sampleZ >= bitmap.side then
+            return false
+        end
+        local sample = sampleZ * bitmap.side + sampleX
+        local value = byte(bitmap.bits, floor(sample / 8) + 1)
+        return floor(value / 2 ^ (sample % 8)) % 2 == 1
+    end
+
+    local checked, violations, uncovered, blocked = 0, 0, 0, 0
+    local blockedRuns, blockedRun, longestBlockedRun = 0, 0, 0 -- Runs of consecutive blocked samples: one per obstacle crossed or grazed.
     for index = 2, #points do
         local from, to = points[index - 1], points[index]
         local dx, dy = to.worldX - from.worldX, to.worldY - from.worldY
@@ -153,6 +199,19 @@ do
                 allowed, triangleID, level = fineTriangleAllows(tile, position, dx, dy)
             end
             checked = checked + 1
+            if obstacleDirectory and isBlocked(position) then
+                blocked = blocked + 1
+                blockedRun = blockedRun + 1
+                if blockedRun == 1 then
+                    blockedRuns = blockedRuns + 1
+                end
+                longestBlockedRun = max(longestBlockedRun, blockedRun)
+                if blocked == 1 then
+                    print(format("  first obstacle violation at worldX=%.3f worldY=%.3f, segment %d", position.worldX, position.worldY, index))
+                end
+            else
+                blockedRun = 0
+            end
             if tile and allowed == nil and triangleID == nil then
                 -- Off this tile's grid, handled below; or on a diagonal, which is ambiguous.
                 local gridX = (position.worldY - tile.originX) / gridStep
@@ -192,6 +251,10 @@ do
     end
     print(format("  fine-mesh validation: %d samples; %d blocked-direction violations; %d uncovered",
         checked, violations, uncovered))
+    if obstacleDirectory then
+        print(format("  obstacle validation: %d of %d samples blocked (%.2f yd) in %d runs, longest %.2f yd", blocked, checked,
+            blocked * FINE_VALIDATION_STEP, blockedRuns, longestBlockedRun * FINE_VALIDATION_STEP))
+    end
     assert(violations == 0 and uncovered == 0, "adaptive route failed fine-mesh validation")
 end
 

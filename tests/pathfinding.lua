@@ -71,7 +71,6 @@ expectPath(point(7, 5 / 3, 1), point(7, 1 / 3, 1), true)
 
 assert(library.RegisterTile(makeTile(3, 0, { 0, 32768 })))
 expectPath(point(3, 1 / 3, 1), point(3, 5 / 3, 1), false)
-expectPath(point(3, 1 / 3, 1), point(3, 1, 5 / 3), false)
 
 local function openCells(mapID, wallX, wallLastZ)
     local triangles = {}
@@ -137,7 +136,7 @@ end
 -- A triangle with a missing height is absent.
 assert(library.RegisterTile(makeTile(4, 0, { 32768 }, true)))
 local path, code, message = library.FindPath(point(4, 0.3, 0.9), point(4, 0.4, 1))
-assert(path == nil and code == "NO_PATH" and message:find("present terrain", 1, true))
+assert(path == nil and code == "NO_PATH" and message:find("no walkable terrain within", 1, true) and message:find("origin", 1, true))
 
 local function peak(gridX, gridZ)
     if gridX == 1 and gridZ == 1 then
@@ -330,8 +329,11 @@ assert(library.RegisterTile(descending))
 expectPath(point(22, 1.2, 1), point(22, 1.6, 1.8), true)
 
 assert(library.RegisterTile(makeTile(23, 0, allTriangles, true)))
-local missingPath, missingCode, missingMessage = library.FindPath(point(23, 1.6, 1), point(23, 0.3, 0.9))
-assert(missingPath == nil and missingCode == "NO_PATH" and missingMessage:find("present terrain", 1, true))
+-- A destination on a triangle absent for a missing height moves to the nearest present triangle.
+local missingWaypoints = assert(library.GetPathWaypoints(assert(library.FindPath(point(23, 1.6, 1), point(23, 0.3, 0.9)))))
+local missingEnd = missingWaypoints[#missingWaypoints]
+assert(missingEnd.worldY ~= 0.3 * gridStep or missingEnd.worldX ~= 0.9 * gridStep)
+assert(math.abs(missingEnd.worldY - 0.3 * gridStep) < gridStep and math.abs(missingEnd.worldX - 0.9 * gridStep) < gridStep)
 
 local failureCode, failureMessage
 local brokenOrigin = setmetatable({}, { __index = function() error("forced async failure") end })
@@ -434,6 +436,49 @@ assert(#assert(library.GetPathWaypoints(detour)) > 2)
 assert(library.FindPath(cliffDestination, cliffOrigin))
 -- From the cliff's foot every way out of the triangle climbs it, so no route exists.
 expectPath(point(82, 21.2, 21), cliffDestination, false)
+
+-- An endpoint off present terrain, as inside carved triangles, snaps to the nearest present triangle within range.
+local function holeTile(mapID, tileY, firstCellX, lastCellX, firstCellZ, lastCellZ)
+    local triangles = {}
+    for cellZ = 0, 127 do
+        for cellX = 0, 127 do
+            if not (cellX >= firstCellX and cellX <= lastCellX and cellZ >= firstCellZ and cellZ <= lastCellZ) then
+                for triangleType = 0, 3 do
+                    triangles[#triangles + 1] = triangleType * 16384 + cellZ * 128 + cellX
+                end
+            end
+        end
+    end
+    local tile = makeTile(mapID, 0, triangles)
+    tile.tileY, tile.tileX = tileY, 31
+    tile.originX = (31 - tileY) * (533 + 1 / 3)
+    return tile
+end
+local snapRadius = upvalue(core, "LocateEndpoint")
+snapRadius = upvalue(snapRadius, "ENDPOINT_SNAP_RADIUS")
+assert(library.RegisterTile(holeTile(90, 31, 10, 14, 10, 14)))
+local hollow = point(90, 23, 25) -- Cells 10 to 14 are absent; the nearest present edge is grid X 20, 3 grid steps away.
+local snapped = assert(library.GetPathWaypoints(assert(library.FindPath(hollow, point(90, 60, 25)))))
+assert(math.abs(snapped[1].worldY - 20 * gridStep) < 0.02 and snapped[1].worldY < 20 * gridStep)
+assert(math.abs(snapped[1].worldX - 25 * gridStep) < 0.02)
+local reversed = assert(library.GetPathWaypoints(assert(library.FindPath(point(90, 60, 25), hollow))))
+assert(math.abs(reversed[#reversed].worldY - 20 * gridStep) < 0.02)
+
+-- Beyond the snap radius, the search fails and names the endpoint.
+local holeCells = math.ceil(snapRadius / (2 * gridStep)) + 2
+assert(library.RegisterTile(holeTile(91, 31, 20, 20 + 2 * holeCells, 20, 20 + 2 * holeCells)))
+local deep = point(91, 2 * (20 + holeCells) + 1, 2 * (20 + holeCells) + 1)
+local deepPath, deepCode, deepMessage = library.FindPath(point(91, 5, 5), deep)
+assert(deepPath == nil and deepCode == "NO_PATH" and deepMessage:find("within " .. snapRadius .. " yd of the destination", 1, true))
+deepPath, deepCode, deepMessage = library.FindPath(deep, point(91, 5, 5))
+assert(deepPath == nil and deepCode == "NO_PATH" and deepMessage:find("of the origin", 1, true))
+
+-- The nearest present triangle may lie in the neighboring tile across a seam.
+assert(library.RegisterTile(holeTile(92, 31, 115, 127, 0, 127)))
+assert(library.RegisterTile(holeTile(92, 30, 1, 0, 1, 0)))
+local nearSeam = point(92, 253, 100)
+local across = assert(library.GetPathWaypoints(assert(library.FindPath(nearSeam, point(92, 270, 100)))))
+assert(across[1].worldY > 256 * gridStep and across[1].worldY < 256 * gridStep + 0.02)
 
 -- The tile beyond the gap is not loaded.
 local uncovered, uncoveredCode = library.FindPath(crossPoint(100, 100), crossPoint(100, 2 * tileSpan + 10))

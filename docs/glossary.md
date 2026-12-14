@@ -11,7 +11,10 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Cell**: a square of 2 by 2 grid steps (about 4.17 yd); a tile has 128 by 128 cells. Its two diagonals split it into four triangles that meet at its center.
 - **Triangle type**: which of a cell's four triangles is meant, 0 to 3, one per cell side.
 - **Canonical triangle ID**: a triangle's number within its tile, `type * 16,384 + cellZ * 128 + cellX`, from 0 to 65,535. Each ID is a triangle slot, whether or not terrain is there.
-- **Absent triangle**: a slot with no usable terrain, such as a terrain hole or a triangle missing a height. It cannot be entered.
+- **Absent triangle**: a slot with no usable terrain, such as a terrain hole, a triangle missing a height, or a carved triangle. It cannot be entered.
+- **Carved triangle**: a terrain triangle the compiler codes absent because placed-object collision blocks a player standing on it.
+- **Headroom band**: the heights above the ground, from the step height up to the player's height, where collision blocks a player standing on the ground. Collision below the band counts as ground; collision above it is walked under.
+- **Blocked sample**: a point of the compiler's 0.26 yd obstacle raster where collision within the player's radius reaches into the headroom band. The obstacle rule turns blocked samples into carved triangles.
 - **Steep triangle**: a triangle sloped more than 50 degrees. It may be crossed or walked down, but any move with an uphill component is blocked; the stored uphill direction decides which moves those are.
 - **Walkable triangle**: a present triangle that is not steep; every direction is allowed.
 
@@ -46,6 +49,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 ## Query Phases
 
 - **Endpoint location**: finding the leaf under the origin and the destination.
+- **Endpoint snap**: moving an endpoint that lies on no present triangle to the nearest point of one within the snap radius, so a route can start inside a building or against a tree.
 - **Endpoint flood**: a portal search inside the origin's cluster (forward) and the destination's cluster (backward) that connects each endpoint to the entrances it can use.
 - **Abstract search**: A\* over the cluster graph from the origin's entrances to the destination's entrances.
 - **Refinement**: turning each abstract hop into real portals, by a portal search limited to that hop's cluster.
