@@ -89,7 +89,10 @@ local GetBestMapForUnit = C_Map.GetBestMapForUnit
 local GetMapPosFromWorldPos = C_Map.GetMapPosFromWorldPos
 local GetPlayerMapPosition = C_Map.GetPlayerMapPosition
 local GetWorldPosFromMapPos = C_Map.GetWorldPosFromMapPos
+local GetUnitSpeed = _G.GetUnitSpeed
 local HookSecureFunc = _G.hooksecurefunc
+local IsSwimming = _G.IsSwimming
+local UnitPosition = _G.UnitPosition
 
 ------------------------------------------------------------------------------------------------------------------------
 -- Constants
@@ -4850,10 +4853,93 @@ if LibNavMesh.DEBUG then
         end
     end
 
+    -- Movement measurement (see docs/player-movement.md#swimming)
+    local MEASURE_WINDOW_MS = 2000 -- Milliseconds of one kind of movement per printed speed sample.
+    local MEASURE_MIN_DISTANCE = 0.5 -- Yards a window must cover for its speed to be printed.
+
+    --- Per-frame recorder of the player's position, speed and swimming state, for measuring movement in game.
+    --- @class LibNavMesh.MovementRecorder
+    --- @field frame Frame Frame whose OnUpdate samples the player and whose events report mirror timers.
+    --- @field active boolean Whether the recorder is sampling.
+    --- @field swimming boolean? Swimming state of the previous sample.
+    --- @field lastZ number? Height of the previous sample.
+    --- @field windowStart number? Profile time in milliseconds at which the current window began.
+    --- @field windowX number? World X at the start of the window.
+    --- @field windowY number? World Y at the start of the window.
+    --- @field windowZ number? Height at the start of the window.
+    --- @field windowSpeed number? GetUnitSpeed value throughout the window.
+    local movementRecorder --- @type LibNavMesh.MovementRecorder?
+
+    --- Record one frame of the player's movement and print swimming transitions and window speeds.
+    local function SampleMovement()
+        local recorder = movementRecorder --- @cast recorder -nil
+        local worldX, worldY, worldZ = UnitPosition("player")
+        if not worldX then
+            return
+        end
+
+        local now = DebugProfileStop()
+        local swimming = IsSwimming() and true or false
+        local speed = GetUnitSpeed("player")
+        if recorder.swimming ~= nil and swimming ~= recorder.swimming then
+            print(format("LibNavMesh measure: %s at worldX=%.3f worldY=%.3f z=%.3f; previous z=%.3f", swimming and "swimming starts" or "swimming ends",
+                worldX, worldY, worldZ, recorder.lastZ))
+        end
+
+        -- Restart the window whenever the state or speed changes, so that each printed rate covers one kind of movement.
+        if not recorder.windowStart or swimming ~= recorder.swimming or speed ~= recorder.windowSpeed then
+            recorder.windowStart, recorder.windowX, recorder.windowY, recorder.windowZ, recorder.windowSpeed = now, worldX, worldY, worldZ, speed
+        elseif now - recorder.windowStart >= MEASURE_WINDOW_MS then
+            local elapsed = now - recorder.windowStart
+            local deltaX, deltaY, deltaZ = worldX - recorder.windowX, worldY - recorder.windowY, worldZ - recorder.windowZ
+            local planar = sqrt(deltaX * deltaX + deltaY * deltaY)
+            if planar >= MEASURE_MIN_DISTANCE then
+                print(format("LibNavMesh measure: %s %.3f yd/s planar, %.3f yd/s 3D over %.0f ms (GetUnitSpeed %.3f); z %.3f -> %.3f at worldX=%.1f worldY=%.1f",
+                    swimming and "swim" or "ground", planar * 1000 / elapsed, sqrt(planar * planar + deltaZ * deltaZ) * 1000 / elapsed, elapsed, speed,
+                    recorder.windowZ, worldZ, worldX, worldY))
+            end
+            recorder.windowStart, recorder.windowX, recorder.windowY, recorder.windowZ = now, worldX, worldY, worldZ
+        end
+        recorder.swimming, recorder.lastZ = swimming, worldZ
+    end
+
+    --- Print a mirror timer (breath or fatigue) starting or stopping, with the player's position.
+    --- @param event string MIRROR_TIMER_START or MIRROR_TIMER_STOP.
+    --- @param timerName string Timer name, such as BREATH or EXHAUSTION.
+    local function ReportMirrorTimer(_, event, timerName)
+        local worldX, worldY, worldZ = UnitPosition("player")
+        print(format("LibNavMesh measure: %s %s at worldX=%.3f worldY=%.3f z=%.3f", tostring(timerName), event == "MIRROR_TIMER_START" and "starts" or "stops",
+            worldX or 0, worldY or 0, worldZ or 0))
+    end
+
+    --- Start or stop the movement recorder.
+    local function ToggleMovementRecorder()
+        if not movementRecorder then
+            movementRecorder = { frame = CreateFrame("Frame"), active = false }
+            movementRecorder.frame:SetScript("OnEvent", ReportMirrorTimer)
+        end
+
+        local recorder = movementRecorder
+        recorder.active = not recorder.active
+        recorder.swimming, recorder.lastZ, recorder.windowStart = nil, nil, nil
+        if recorder.active then
+            recorder.frame:RegisterEvent("MIRROR_TIMER_START" --[[@as FrameEvent]])
+            recorder.frame:RegisterEvent("MIRROR_TIMER_STOP" --[[@as FrameEvent]])
+            recorder.frame:SetScript("OnUpdate", SampleMovement)
+            print("LibNavMesh measure: recording. Move in straight lines; /libnavmesh measure again stops.")
+        else
+            recorder.frame:UnregisterAllEvents()
+            recorder.frame:SetScript("OnUpdate", nil)
+            print("LibNavMesh measure: stopped.")
+        end
+    end
+
     --- Run in-game commands for testing coordinates and the path overlay.
     --- @param message string Command text passed by SlashCmdList.
     local function HandleLibNavMeshSlashCommand(message)
-        if message == "path" or match(message, "^path%s") then
+        if message == "measure" then
+            ToggleMovementRecorder()
+        elseif message == "path" or match(message, "^path%s") then
             local arguments = {}
             for token in gmatch(message, "%S+") do
                 arguments[#arguments + 1] = token
@@ -4867,7 +4953,7 @@ if LibNavMesh.DEBUG then
             end
             print("LibNavMesh: path overlay cleared.")
         else
-            print("Usage: /libnavmesh path ... | clear")
+            print("Usage: /libnavmesh path ... | measure | clear")
         end
     end
 

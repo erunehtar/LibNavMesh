@@ -20,11 +20,11 @@ Compile a whole map with its source product and build:
 
 ```powershell
 & "$build\Release\navmesh_compile.exe" `
-  --map-input ".\export\wowf\1.60.1.71346\maps\azeroth" `
-  --map-output ".\data\wowf\1.60.1.71346\azeroth" `
+  --map-input ".\export\wowf\1.60.1.71427\maps\azeroth" `
+  --map-output ".\data\wowf\1.60.1.71427\azeroth" `
   --map-id 0 `
   --source-product wowf `
-  --source-build 1.60.1.71346
+  --source-build 1.60.1.71427
 ```
 
 Map mode compiles every `adt_<Y>_<X>.obj` in the input directory on all CPU cores, builds the map's cluster graph, and writes one Lua file per tile, printing an `Output:` line for each. Tiles without geometry are reported and skipped. Regenerating every map took about 30 minutes on a 24-thread desktop before obstacles and needs about 5 GB of memory for Kalimdor; with obstacles, Azeroth alone takes about 13 minutes, most of it in the per-tile raster.

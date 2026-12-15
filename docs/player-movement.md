@@ -96,11 +96,26 @@ A position is walkable only if the player's cylinder fits above it. The obstacle
 
 Base run speed was measured in game on 2026-12-13 at 7.0 yd/s (6.99 to 7.02 over 2 s intervals), matching `GetUnitSpeed("player")`. Mount and talent bonuses multiply it: a 40% increase gives 9.8 yd/s, 60% gives 11.2 yd/s.
 
+Speeds are not known to be the same in every build, so each measured speed is recorded with the version it was measured on (`wowf/1.60.1.71346` for the values here) and measured again before the runtime's per-project defaults use them for a new version; queries may pass the character's own speeds, and the data holds none (see [world-features.md](world-features.md#step-2-decisions)).
+
 Search costs are planar distances in yards today, so speed does not affect routes yet. Step 2 of [world-features.md](world-features.md#step-2-costs-in-time-and-liquids) changes costs to seconds; the heuristic then divides the straight-line distance by the fastest speed so that it stays admissible.
 
 ### Swimming
 
-The swimming speed has not been measured; measure it in game rather than assume a ratio to the run speed. Deep water, where fatigue applies, is likely blocked. Lava and slime are compiled as blocking for now.
+The swimming speed has not been measured; measure it in game rather than assume a ratio to the run speed. Deep water, where fatigue applies, is swimmable at a time penalty (decided 2026-12-14, see [world-features.md](world-features.md#step-2-decisions)). Lava and slime are compiled as blocking for now.
+
+With `LibNavMesh.DEBUG` on, `/libnavmesh measure` starts and stops a recorder that samples `UnitPosition`, `IsSwimming` and `GetUnitSpeed` every frame and prints:
+
+- `swimming starts` and `swimming ends`, with the position and height there and the height of the frame before, which with the exported terrain and liquid heights give the depth at which a player swims;
+- after every 2 s of one kind of movement at one speed, the planar and 3D rates, `GetUnitSpeed` and the height change, labeled `ground` or `swim`;
+- each breath or fatigue timer (`BREATH`, `EXHAUSTION`) starting or stopping, with the position.
+
+To measure:
+
+1. **Swim speed.** Swim straight at the surface for a few windows, then straight underwater at a constant depth; the planar rate at the surface and the 3D rate underwater are the speeds.
+2. **Swim depth.** Walk slowly from a gently sloping shore into a still lake, such as Crystal Lake in Elwynn Forest, and out again, several times; report each `swimming starts` and `swimming ends` line.
+3. **Wading.** Walk straight through water too shallow to swim; a `ground` rate below 7.0 yd/s means shallow water slows the player.
+4. **Fatigue.** Swim west from the Westfall coast near worldX −10000; report where `EXHAUSTION starts` and stops, out and back, to compare with the `deep` bits there.
 
 ## Jumping
 
@@ -154,6 +169,6 @@ Skyborne have the racial Walk on Air, which acts like a slow fall; its effect on
 
 - Jump height, at the Brackwell fence.
 - Jump reach onto ledges of known height, to check the ballistic model.
-- Swimming speed.
+- Swimming speed, swim depth, wading speed and the fatigue line, with `/libnavmesh measure` (see [Swimming](#swimming)).
 - Safe fall thresholds, with and without the perks, and Walk on Air.
 - The 50° slope limit against the client.

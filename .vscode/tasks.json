@@ -31,7 +31,7 @@
         {
             "id": "activeVersion",
             "type": "promptString",
-            "description": "Version to load from the compiled exports (for example, 1.60.1.71346)"
+            "description": "Version to load from the compiled exports (for example, 1.60.1.71427)"
         }
     ]
 }

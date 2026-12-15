@@ -14,7 +14,7 @@ Running log of the path-search performance work: goals, how to measure, results,
 Benchmarks run with the stock Lua 5.1.5 interpreter described in [navmesh-compiler.md](./navmesh-compiler.md#testing-compiled-tiles). Desktop timings are not in-game timings, but the ratio has been stable enough to compare changes.
 
 ```powershell
-tools\lua51\bin\lua51.exe tools\benchmarks\route.lua data\wowf\1.60.1.71346\azeroth adaptive
+tools\lua51\bin\lua51.exe tools\benchmarks\route.lua data\wowf\1.60.1.71427\azeroth adaptive
 ```
 
 The benchmark runs the production `FindPathCore` in sliced mode, reports the smoothed route length, point count, expansions and query time, and validates the route against the fine mesh.
@@ -22,7 +22,7 @@ The benchmark runs the production `FindPathCore` in sliced mode, reports the smo
 Every change is measured on four axes, before and after (see [AGENTS.md](../AGENTS.md#performance-measurements)). `tools\benchmarks\measure.lua` takes the first three for one map, and the size of its data:
 
 ```powershell
-tools\lua51\bin\lua51.exe tools\benchmarks\measure.lua data\wowf\1.60.1.71346\azeroth
+tools\lua51\bin\lua51.exe tools\benchmarks\measure.lua data\wowf\1.60.1.71427\azeroth
 ```
 
 - **Search speed**: synchronous query time on every benchmark route, as the median of several warm runs (11 by default; the first query, which decodes and keeps the cluster blocks it touches, is not counted). `route.lua` or `compare_libraries.lua` in sync mode give single-run times.
@@ -33,7 +33,7 @@ tools\lua51\bin\lua51.exe tools\benchmarks\measure.lua data\wowf\1.60.1.71346\az
 The benchmark routes are too few to catch rare faults. `tools\benchmarks\sweep.lua` runs many seeded random synchronous queries on one map (2,000 by default, each origin uniform over the registered tiles and each destination at most 600 yd away), counts each outcome and lists every route the search found but assembly could not walk. It exits nonzero if any exist, so the target is 0 on every map:
 
 ```powershell
-tools\lua51\bin\lua51.exe tools\benchmarks\sweep.lua data\wowf\1.60.1.71346\azeroth 0 2000 11 600
+tools\lua51\bin\lua51.exe tools\benchmarks\sweep.lua data\wowf\1.60.1.71427\azeroth 0 2000 11 600
 ```
 
 In game, the reference measurement is this macro, with debugging enabled locally:
@@ -53,8 +53,8 @@ The path mode applies to the next routing: `async` (the default) spreads the sea
 `tools\benchmarks\compare_libraries.lua` checks that a change leaves routes unchanged. It loads the tiles, runs a library file's pathfinder without frame scheduling, prints timing and memory to stderr and every waypoint with 17 significant digits to stdout. Run it on the baseline and modified library with the same runtime, data and endpoints, then compare the outputs:
 
 ```powershell
-tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71346\azeroth planar sync none > before.txt
-tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua LibNavMesh.lua data\wowf\1.60.1.71346\azeroth planar sync none > after.txt
+tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua "C:\path\to\baseline.lua" data\wowf\1.60.1.71427\azeroth planar sync none > before.txt
+tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua LibNavMesh.lua data\wowf\1.60.1.71427\azeroth planar sync none > after.txt
 Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 ```
 

@@ -215,6 +215,23 @@ The four axes, desktop Lua 5.1, `tools/benchmarks/measure.lua` (median of 11 war
 - **Correctness.** `tools/benchmarks/sweep.lua` ran 2,000 random queries per map up to 600 yd apart (seed 11) and 10,000 more (seed 23). The culled compile failed verification on 20, 17 and 9 of 1,405, 1,371 and 638 found routes on Azeroth, Kalimdor and 2991; phase 4 has none in 36,000 queries and 20,739 found routes: 1,404, 1,370 and 637 at seed 11, and 7,039, 6,975 and 3,314 at seed 23.
 - **In game** (WoW Forever, sync mode, warm average): stratholme-thandol 580 ms and plaguelands-stranglethorn 2,680 ms, about 1.75 times the desktop medians; stormwind-blackrock to a nearby destination on the Blackrock Mountain approach (worldX −8013.1, worldY −1201.1) took 380 ms. stratholme-thandol now runs through a tunnel that the terrain alone did not hold, and stormwind-blackrock crosses Lake Everstill on its bed, under the Redridge docks, until [liquids](#step-2-costs-in-time-and-liquids) are modeled.
 
+### Build 71427
+
+`data/` was regenerated for `wowf/1.60.1.71427` on 2026-12-15 with the same compiler and options. Terrain and placements are unchanged from 71346; the difference is 545 WMO doodad files that the earlier export lacked and one collision mesh it had truncated, so more props now block or carry layers. Desktop Lua 5.1, `tools/benchmarks/measure.lua`, both builds measured in the same session:
+
+| Axis | 71346 | 71427 |
+| --- | --- | --- |
+| stormwind-blackrock | 233 ms, 22.79 MiB, 70 points | 235 ms, 22.74 MiB, 66 points |
+| stratholme-thandol | 322 ms, 26.17 MiB, 129 points | 330 ms, 26.51 MiB, 140 points |
+| plaguelands-stranglethorn | 1,515 ms, 96.60 MiB, 305 points | 1,538 ms, 97.12 MiB, 316 points |
+| Initial footprint, Azeroth | 93.3 MiB | 93.8 MiB |
+| Initial footprint, Kalimdor | 122.6 MiB | 123.0 MiB |
+| Initial footprint, 2991 | 4.8 MiB | 4.8 MiB |
+| Disk, all data | 569.9 MiB | 572.7 MiB |
+
+- Footprint and disk rise by at most 0.7% because of the added props. stratholme-thandol is about 3% slower in both of two runs; the other two routes are within run-to-run noise.
+- Every tile passes `tests/validate_tile.lua`, the exceptions tool reports 0 differing pairs, and the sweeps of [Phase 4 Results](#phase-4-results) have no verification failure in 36,000 queries and 20,738 found routes. The largest cluster is unchanged on every map.
+
 ### Overlapping Floors
 
 A map pin has no height, so an endpoint without `worldZ` stood on the ground even where only a floor above it could be reached. Found in game on 2026-12-15: from Stormwind to worldX −7802.3, worldY −1133.7 on the ramp to Blackrock Mountain's doorway failed, because the ground there is a ledge at 179 yd on a cliff too steep to climb, under the ramp at 215 yd. When the first floors have no route, `Surface.SearchOtherFloors` now searches again on the other layer pieces under each endpoint without a height, bottom up, and returns the first route. An endpoint with a height still names one floor. Where the ground and a floor above it are both reachable, a pin means the ground.
@@ -301,7 +318,38 @@ Every axis worsens, as expected: the data now models obstacles, and routes that 
 
 Water and later flight paths need costs in seconds rather than yards: the cluster graph's edge costs, the portal search's costs and the heuristic all change units. The straight-line heuristic divided by the fastest movement speed stays admissible.
 
-Liquid triangles use the triangle codes 2 to 63 reserved for terrain classes. A lake is large and flat, so merged leaves need a liquid class too, using the cell map values reserved for merged-leaf classes; otherwise liquids would stay at full resolution and multiply the fine records. Swimming costs more time than walking; measure the speed ratio in game rather than assuming one. Deep water, where fatigue applies, is likely blocked. Liquids land in the step 1 layer format: a liquid surface can be rasterized into the heightfield as spans with their own class, which also handles water under a bridge or a dock.
+Liquid triangles use the triangle codes 2 to 63 reserved for terrain classes. A lake is large and flat, so merged leaves need a liquid class too, using the cell map values reserved for merged-leaf classes; otherwise liquids would stay at full resolution and multiply the fine records. Swimming costs more time than walking; measure the speed ratio in game rather than assuming one. Liquids land in the step 1 layer format: a liquid surface can be rasterized into the heightfield as spans with their own class, which also handles water under a bridge or a dock.
+
+### Step 2 Decisions
+
+Decided by the user (2026-12-14):
+
+- **Time is the only cost.** `PathCost.PLANAR_DISTANCE` is replaced by a travel-time criterion: every search cost, cluster edge and heuristic is in seconds, and routes report their time. Distance is not kept as a second criterion, which would need a second set of cluster edge costs.
+- **Liquid classes come from the `LiquidType` DB2 table,** exported beside the other DB2 CSVs and read per version, as the player's size is. The liquid files hold only `liquidType` IDs from the client's table (1250 on 95% of Azeroth's liquid instances, 1325, 1240, 1288, 1297 and about 20 more across the maps), so water, magma and slime cannot be told apart without it.
+- **Deep water is swimmable, with its own class and a time penalty,** so routes avoid fatigue unless nothing else reaches the destination.
+- **Measure before building.** Swim speed, the water depth at which a player swims rather than wades, wading speed and the extent of fatigue are measured in game with `/libnavmesh measure` (see [player-movement.md](player-movement.md#swimming)) before the compiler uses them.
+- **Speeds are per query; the data holds no speed** (decided 2026-12-14). Ground and swim speed vary per character and per moment: mounts and many abilities change ground speed, druid aquatic form changes swim speed, and speeds may also differ between versions. `FindPath` therefore takes optional speeds per query (ground, swim, and the deep-water penalty), defaulting to constants in `LibNavMesh.lua` chosen per `WOW_PROJECT_ID`. The compiler stores lengths per class (walking, swimming, deep water) rather than seconds, and the runtime converts them with the query's speeds, so costs are exact for every character and the data stays valid when speeds change. Inside a cluster that holds liquid, the cheapest path between two entrances depends on the ground-to-swim ratio, so the compiler keeps every path that is cheapest at some ratio, usually one or two per entrance pair, and the runtime takes the cheapest at the query's speeds; clusters without liquid keep one edge with one length. The heuristic divides the straight-line distance by the query's fastest speed, ground or swim, so it stays admissible.
+
+### Inputs Found
+
+Checked on `wowf/1.60.1.71346` (2026-12-14):
+
+- `liquid_<Y>_<X>.json` exists for 591 Azeroth tiles. Each chunk holds instances with a `liquidType`, a `liquidObject`, an extent `bitmap` over its 8×8 cells, `minHeightLevel` and `maxHeightLevel`, and 9×9 `height` and `depth` vertex data where heights vary; `terrainChunkPosition` gives the chunk's worldX and worldY.
+- Each chunk's `deep` attribute is a 64-bit mask, one bit per cell. On Azeroth 3,262 ocean chunks (type 1250) hold a partial mask and no other liquid type sets one; the bits form a line offshore, for example off Westfall near worldX −10000, worldY 2433, as a fatigue boundary would. Map 2991 sets none. That the bits mark fatigue is checked in game with the recorder's `EXHAUSTION` timer.
+- WMO liquids, inside world models such as the Undercity's canals, are not exported; only ADT liquid is modeled until they are.
+- `LiquidType` in `wowf/1.60.1.71427` cannot be classed by `SoundBank`, `MaterialID` or a `Flags` bit: the remastered rows give lava (1174, 1177, 1267, 1295), the Un'Goro tar pits (1284) and Felwood's fel liquids (1268, 1269, 1347 to 1349) the same SoundBank 2 and material 13, and no flag bit is set on every lava row and on neither the tar nor the fel rows. Yet the fel liquids are harmless water of another color, and the tar pits slow a player as water does without hurting (both confirmed by the user, 2026-12-14). No row has a `SpellID` except Naxxramas slime. Proposed rule: a type whose `Name` contains `Magma` or `Lava`, or whose `SpellID` is set, is a blocking hazard; every other type is water. The only row with a spell is Naxxramas slime (21, spell 28801), which hurts (user, 2026-12-14); the other slime rows (4, 8, 12, 20) have none and count as water. No terrain liquid on Azeroth, Kalimdor or map 2991 is slime: slime appears only in WMO liquids, which are not exported. The compiler prints each liquid type a map uses with its class, so a new or renamed type shows in the build log, as the playable-race selection does. Whether movement in tar matches the swim speed is measured with `/libnavmesh measure`.
+
+### Step 2 Phases
+
+1. **Measure and export.** In game: swim speed, swim depth, wading speed and the fatigue line against the `deep` bits. Export: `LiquidType` (and `LiquidMaterial` if the client has it) beside the DB2 CSVs.
+2. **Compiler prototype.** Rasterize ADT liquid into the step 1 heightfield: where the liquid is deeper than the swim depth, the liquid surface becomes a swim floor with the liquid's class and the bed below it stops being a floor; shallower liquid leaves the bed walkable at the wading cost. Magma and slime block. Checked on Lake Everstill, which stormwind-blackrock now crosses on its bed, the Westfall fatigue line, a magma field in Searing Gorge or Burning Steppes, and water under the Redridge docks.
+3. **Format and per-class lengths.** Liquid classes in triangle codes, merged-leaf values and layer pieces; cluster edges with a length per class, and extra edges where the cheapest path depends on the speed ratio. Sized on all maps; the user decides the format.
+4. **Runtime.** Per-query speeds with per-project defaults, costs in seconds per class, the heuristic as straight-line distance over the fastest speed, the public cost criterion, and routes that report time.
+5. **Regenerate and measure** all maps on the four axes and the field budget, and extend fine-mesh validation and the sweeps to liquid classes.
+
+### Step 2 Open Questions
+
+- Whether the cost of the extra edges for clusters with liquid, and of per-class lengths, is acceptable; measured in phase 3.
 
 ### Lava and Slime
 

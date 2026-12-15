@@ -4,6 +4,19 @@ C_Map = {
     GetWorldPosFromMapPos = function(_, position) return 0, { x = position.x * 100, y = position.y * 100 } end,
 }
 CreateVector2D = function(x, y) return { x = x, y = y } end
+-- The library aliases these when it loads; the movement recorder samples them each frame.
+local frameScripts, frameEvents = {}, {}
+CreateFrame = function()
+    return {
+        SetScript = function(_, name, handler) frameScripts[name] = handler end,
+        RegisterEvent = function(_, event) frameEvents[event] = true end,
+        UnregisterAllEvents = function() frameEvents = {} end,
+    }
+end
+local playerX, playerY, playerZ, playerSwimming, playerSpeed = 0, 0, 10, false, 7
+UnitPosition = function() return playerX, playerY, playerZ, 0 end
+IsSwimming = function() return playerSwimming end
+GetUnitSpeed = function() return playerSpeed end
 local clock = 0
 debugprofilestop = function() return clock end
 
@@ -169,6 +182,26 @@ assert(#syncPoints >= 2 and #syncPoints == #slicedPoints)
 for index, point in ipairs(syncPoints) do
     assert(point == slicedPoints[index])
 end
+
+-- The movement recorder prints swimming transitions, window speeds and mirror timers.
+command("measure")
+assert(messages[#messages]:find("^LibNavMesh measure: recording"))
+assert(frameEvents.MIRROR_TIMER_START and frameEvents.MIRROR_TIMER_STOP)
+clock = 10000
+frameScripts.OnUpdate()
+playerSwimming, playerSpeed, playerZ = true, 4.72, 8
+clock = 10100
+frameScripts.OnUpdate()
+assert(messages[#messages] == "LibNavMesh measure: swimming starts at worldX=0.000 worldY=0.000 z=8.000; previous z=10.000")
+clock = 12100
+playerX = 9.44
+frameScripts.OnUpdate()
+assert(messages[#messages] == "LibNavMesh measure: swim 4.720 yd/s planar, 4.720 yd/s 3D over 2000 ms (GetUnitSpeed 4.720); z 8.000 -> 8.000 at worldX=9.4 worldY=0.0")
+frameScripts.OnEvent(nil, "MIRROR_TIMER_START", "EXHAUSTION")
+assert(messages[#messages] == "LibNavMesh measure: EXHAUSTION starts at worldX=9.440 worldY=0.000 z=8.000")
+command("measure")
+assert(messages[#messages] == "LibNavMesh measure: stopped." and not frameScripts.OnUpdate and not next(frameEvents))
+clock = 0
 
 print = originalPrint
 print("debug command tests passed")
