@@ -129,6 +129,7 @@ struct Options
     std::string obstacleRule = "medial"; // none, any, medial or centroid; see docs/navmesh-compiler.md#obstacles.
     fs::path obstacleDebug;
     fs::path surfaceDebug; // Build the walkable-surfaces heightfield and write its debug output here.
+    double swimDepth = 0.0; // Least depth of water, in yards, that a player swims in; over 0 runs the liquid prototype.
     fs::path steepExceptions; // Portal pairs of steep triangles whose walkability differs from the steep rule (steep_exceptions.lua).
 };
 
@@ -188,6 +189,11 @@ std::string Usage()
         "                  write each tile's terrain-level blocked bitmap, and in the tile\n"
         "                  form an OBJ of its walkable floors and a floor dump; the\n"
         "                  compiled data is unchanged\n"
+        "  --swim-depth <yards>   also classify terrain liquids (prototype): water at least\n"
+        "                  this deep is swum, shallower water is ground; prints every\n"
+        "                  liquid type used with its class; with --surfaces and an obstacle\n"
+        "                  rule other than surfaces, swum water becomes floors of that\n"
+        "                  heightfield; the compiled data is unchanged\n"
         "Options for the map form under --obstacle-rule surfaces:\n"
         "  --steep-exceptions <file>   portal pairs of steep triangles whose walkability\n"
         "                  differs from the steep rule, as tools\\compiler\\steep_exceptions.lua\n"
@@ -267,6 +273,15 @@ Options ParseArguments(int argc, char** argv)
             else if (argument == "--surfaces")
             {
                 options.surfaceDebug = value;
+            }
+            else if (argument == "--swim-depth")
+            {
+                std::size_t consumed = 0;
+                options.swimDepth = std::stod(value, &consumed);
+                if (consumed != value.size() || !IsFinite(options.swimDepth) || !(options.swimDepth > 0.0))
+                {
+                    Fail("--swim-depth must be a positive number of yards: " + value);
+                }
             }
             else if (argument == "--steep-exceptions")
             {
@@ -2042,6 +2057,15 @@ struct TileSurfaces
     std::size_t blockedSamples = 0; // Samples with ground but no walkable floor within step height of it.
     std::size_t culledSamples = 0; // Of those, samples whose ground floor no step-height path joins to open ground.
     std::vector<DropPocket> dropPockets; // Culled components a player could drop into.
+    std::size_t swimFloors = 0; // Swim floors outside deep water.
+    std::size_t deepFloors = 0; // Swim floors in deep water.
+    std::size_t blockedSwimSamples = 0; // Samples of swum water without a swim floor, under or inside collision.
+    std::size_t diveSamples = 0; // Of those, samples where a player fits under the collision, ignoring its radius.
+    std::size_t shorePairs = 0; // Neighboring samples without collision where swimming starts.
+    std::size_t brokenShorePairs = 0; // Of those, pairs over continuous ground whose floors do not connect.
+    double brokenWorldX = 0.0; // One such pair.
+    double brokenWorldY = 0.0;
+    std::size_t objectLandings = 0; // Connections between swim floors and walkable ones where placed collision is involved.
     std::size_t maskedCells = 0; // Cells whose present triangles are partly blocked.
     std::size_t carvedTriangles = 0; // Present triangles without a walkable sample.
     std::size_t splitTriangles = 0; // Triangles whose walkable samples form more than one piece.
@@ -2102,13 +2126,37 @@ bool IsLinkCrossingReachable(std::uint32_t node, int sample, double offsetX, dou
     }
 }
 
+/// What a raster sample under a liquid surface is.
+enum LiquidClass
+{
+    kLiquidShallow, // Water shallower than the swim depth: ordinary ground, which does not slow the player.
+    kLiquidSwim,
+    kLiquidDeep, // Swimming where the chunk's deep attribute is set.
+    kLiquidHazard, // A hazard of any depth.
+    kLiquidClassCount,
+};
+
+constexpr std::uint8_t kLiquidNone = 255; // The class of a sample without liquid.
+constexpr float kSwimFloorTolerance = 0.01f; // Yards; a floor this close to the swim level is the water itself.
+
+/// The liquid over every raster sample of a tile.
+struct LiquidColumns
+{
+    std::vector<std::uint8_t> classes; // LiquidClass, or kLiquidNone.
+    std::vector<float> surfaces; // Surface height where there is liquid.
+    double swimDepth = 0.0;
+};
+
 // Build a tile's column heightfield, keep its walkable floors, connect them and write the debug output. With an encoding,
 // also derive the tile's ground masks, layer pieces, links and seams (see docs/world-features.md#phase-2-format). Ground
 // that no step-height path joins to open ground is culled, unless it reaches the tile's border; cull names the border
-// components, by number, that the joined map found unreached, for a second compile of the tile.
+// components, by number, that the joined map found unreached, for a second compile of the tile. With liquids, water deep
+// enough to swim replaces the terrain as its column's base floor, at the height of a swimmer's feet: the surface minus the
+// swim depth. It thus meets the bed where the player starts to swim, and the step, headroom and radius rules apply to the
+// swimmer unchanged. Floors under such water, and under a hazard's surface, stop being floors.
 TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, double originX, double originZ,
     const std::vector<bool>& occupiedSlots, const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale,
-    SurfaceEncoding* encoding, const std::vector<std::int32_t>* cull)
+    SurfaceEncoding* encoding, const std::vector<std::int32_t>* cull, const LiquidColumns* liquids)
 {
     TileSurfaces result;
     result.built = true;
@@ -2118,13 +2166,34 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     const double radiusSquared = radius * radius;
     const double headroom = obstacles.player.height;
     const double step = kStepHeight;
+    const auto liquidClass = [&](std::size_t column)
+    {
+        return liquids == nullptr ? kLiquidNone : liquids->classes[column];
+    };
+    const auto isSwum = [&](std::size_t column)
+    {
+        const std::uint8_t kind = liquidClass(column);
+        return kind == kLiquidSwim || kind == kLiquidDeep;
+    };
+    std::vector<float> base = ground; // Each column's base floor: its ground or the feet of a swimmer, NaN where there is none.
+    for (std::size_t column = 0; liquids != nullptr && column < columnCount; ++column)
+    {
+        if (isSwum(column))
+        {
+            base[column] = static_cast<float>(liquids->surfaces[column] - liquids->swimDepth);
+        }
+        else if (liquidClass(column) == kLiquidHazard)
+        {
+            base[column] = std::numeric_limits<float>::quiet_NaN();
+        }
+    }
     const double walkableNormal = std::cos(kWalkableSlopeDegrees * (std::numbers::pi / 180.0));
     std::vector<std::int32_t> head(columnCount, -1);
     std::vector<std::uint8_t> touched(columnCount, 0);
     std::vector<SurfaceSpan> spans;
     std::vector<std::int32_t> freeSpans;
 
-    // A column without collision holds only its ground, implicitly; touching it stores the ground as a span.
+    // A column without collision holds only its base floor, implicitly; touching it stores that floor as a span.
     const auto touch = [&](std::size_t column)
     {
         if (touched[column])
@@ -2132,9 +2201,9 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             return;
         }
         touched[column] = 1;
-        if (!std::isnan(ground[column]))
+        if (!std::isnan(base[column]))
         {
-            spans.push_back({ground[column], ground[column], -1, kSpanWalkableTop});
+            spans.push_back({base[column], base[column], -1, kSpanWalkableTop});
             head[column] = static_cast<std::int32_t>(spans.size() - 1);
         }
     };
@@ -2218,7 +2287,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             for (int sampleX = firstX; sampleX <= lastX; ++sampleX)
             {
                 const std::size_t column = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
-                const double height = ground[column];
+                const double height = base[column];
                 if (!touched[column])
                 {
                     if (terrain || std::isnan(height) || highest <= height + step || lowest > height + headroom)
@@ -2355,15 +2424,26 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         }
     }
 
+    // Whether a height lies under the swimmer's level or under a hazard's surface, over the bed. Floors below the bed, such
+    // as those of a cave under a lake, are dry.
+    const auto isSubmerged = [&](std::size_t column, float height)
+    {
+        if (std::isnan(ground[column]) || height < ground[column] - step)
+        {
+            return false;
+        }
+        return isSwum(column) ? height < base[column] - kSwimFloorTolerance
+            : liquidClass(column) == kLiquidHazard && height < liquids->surfaces[column];
+    };
     // The walkable floors of a column, bottom up.
     const auto floorsOf = [&](std::size_t column, std::vector<SurfaceFloor>& floors)
     {
         floors.clear();
         if (!touched[column])
         {
-            if (!std::isnan(ground[column]))
+            if (!std::isnan(base[column]))
             {
-                floors.push_back({ground[column], static_cast<std::int32_t>(column)});
+                floors.push_back({base[column], static_cast<std::int32_t>(column)});
             }
             return;
         }
@@ -2371,7 +2451,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         {
             const SurfaceSpan& span = spans[index];
             if ((span.flags & kSpanWalkableTop) != 0 && (span.flags & kSpanBlockedTop) == 0
-                && (span.next == -1 || spans[span.next].bottom - span.top >= headroom))
+                && (span.next == -1 || spans[span.next].bottom - span.top >= headroom) && !isSubmerged(column, span.top))
             {
                 floors.push_back({span.top, static_cast<std::int32_t>(columnCount + index)});
             }
@@ -2379,7 +2459,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     };
     const auto atTerrainLevel = [&](std::size_t column, float height)
     {
-        return !std::isnan(ground[column]) && std::abs(height - ground[column]) <= step;
+        return !std::isnan(base[column]) && std::abs(height - base[column]) <= step;
     };
     // The floor of a neighboring column a floor connects to, or -1: the one within step height. At most one can be, given the
     // headroom. Terrain-level floors farther apart are not joined: across a near-vertical face of the raster, a player can at
@@ -2438,12 +2518,34 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                 groundWalkable = groundWalkable || level;
                 result.elevatedFloors += level ? 0 : 1;
             }
-            if (!std::isnan(ground[column]) && !groundWalkable)
+            if (!std::isnan(base[column]) && !groundWalkable)
             {
                 ++result.blockedSamples;
                 bits[column / 8] |= static_cast<std::uint8_t>(1u << (column % 8));
             }
             groundWalk[column] = groundWalkable ? 1 : 0;
+            const auto swims = [&](std::size_t where, float height)
+            {
+                return isSwum(where) && std::abs(height - base[where]) <= kSwimFloorTolerance;
+            };
+            if (isSwum(column))
+            {
+                const bool swum = std::any_of(here.begin(), here.end(), [&](const SurfaceFloor& floor) { return swims(column, floor.height); });
+                ++(!swum ? result.blockedSwimSamples : liquidClass(column) == kLiquidDeep ? result.deepFloors : result.swimFloors);
+                // Under a low dock or through a wreck the surface is blocked, but a diver may fit below.
+                bool dives = false;
+                float below = ground[column];
+                for (std::int32_t index = head[column]; !swum && !dives && index != -1; index = spans[index].next)
+                {
+                    if (spans[index].top < ground[column] - step || spans[index].top == base[column])
+                    {
+                        continue;
+                    }
+                    dives = below < base[column] && spans[index].bottom - below >= headroom;
+                    below = std::max(below, spans[index].top);
+                }
+                result.diveSamples += dives ? 1 : 0;
+            }
             for (int direction = 0; direction < 2; ++direction)
             {
                 if ((direction == 0 && sampleX + 1 >= kRasterSide) || (direction == 1 && sampleZ + 1 >= kRasterSide))
@@ -2452,6 +2554,17 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                 }
                 const std::size_t neighbor = direction == 0 ? column + 1 : column + kRasterSide;
                 floorsOf(neighbor, there);
+                // Where a liquid layer ends over ground it should cover, the bed goes on but the base floor jumps.
+                if (isSwum(column) != isSwum(neighbor) && !touched[column] && !touched[neighbor] && !here.empty() && !there.empty())
+                {
+                    ++result.shorePairs;
+                    if (std::abs(base[column] - base[neighbor]) > step && std::abs(ground[column] - ground[neighbor]) <= step)
+                    {
+                        ++result.brokenShorePairs;
+                        result.brokenWorldX = originZ + (sampleZ + 0.5) * kRasterStep;
+                        result.brokenWorldY = originX + (sampleX + 0.5) * kRasterStep;
+                    }
+                }
                 for (std::size_t rank = 0; rank < here.size(); ++rank)
                 {
                     const int match = matchFloor(there, here[rank].height);
@@ -2459,6 +2572,8 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                     {
                         continue;
                     }
+                    result.objectLandings += swims(column, here[rank].height) != swims(neighbor, there[match].height)
+                        && (touched[column] || touched[neighbor]) ? 1 : 0;
                     parent[findRoot(here[rank].id)] = findRoot(there[match].id);
                     result.layerLinks += static_cast<std::size_t>(match) != rank ? 1 : 0;
                 }
@@ -2571,14 +2686,14 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             floorsOf(static_cast<std::size_t>(z) * kRasterSide + x, there);
             for (const SurfaceFloor& floor : there)
             {
-                if (floor.height <= ground[column] + step || culled(findRoot(floor.id)))
+                if (floor.height <= base[column] + step || culled(findRoot(floor.id)))
                 {
                     continue;
                 }
                 bool clear = true;
                 for (std::int32_t index = head[column]; index != -1 && clear; index = spans[index].next)
                 {
-                    clear = !(spans[index].top > ground[column] + step && spans[index].bottom < floor.height + headroom);
+                    clear = !(spans[index].top > base[column] + step && spans[index].bottom < floor.height + headroom);
                 }
                 if (clear)
                 {
@@ -2998,10 +3113,10 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     }
 
     // Floor dump for probing: a text header line, then per column, row-major by Z then X, a float32 ground height (NaN over a
-    // terrain hole), a uint8 floor count and per floor, bottom up, a float32 height and a uint32 component number.
+    // terrain hole), a uint8 floor count, with liquids a uint8 LiquidClass, and per floor, bottom up, a float32 height and a uint32 component number.
     std::unordered_map<std::int32_t, std::uint32_t> componentNumbers;
     std::ofstream dump(obstacles.surfaceDirectory / ("surfaces_" + suffix + ".bin"), std::ios::binary);
-    dump << "LNMSURFACES 1 " << FormatNumber(originX) << ' ' << FormatNumber(originZ) << ' ' << FormatNumber(kRasterStep) << ' '
+    dump << "LNMSURFACES " << (liquids == nullptr ? 1 : 2) << ' '  << FormatNumber(originX) << ' ' << FormatNumber(originZ) << ' ' << FormatNumber(kRasterStep) << ' '
         << kRasterSide << '\n';
     for (std::size_t column = 0; column < columnCount; ++column)
     {
@@ -3009,6 +3124,11 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         const auto count = static_cast<std::uint8_t>(std::min<std::size_t>(here.size(), 255));
         dump.write(reinterpret_cast<const char*>(&ground[column]), sizeof(float));
         dump.write(reinterpret_cast<const char*>(&count), 1);
+        if (liquids != nullptr)
+        {
+            const std::uint8_t kind = liquidClass(column);
+            dump.write(reinterpret_cast<const char*>(&kind), 1);
+        }
         for (std::size_t rank = 0; rank < count; ++rank)
         {
             const std::uint32_t number = componentNumbers.emplace(findRoot(here[rank].id), static_cast<std::uint32_t>(componentNumbers.size()))
@@ -3109,6 +3229,455 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
 }
 
 /// Terrain data of one compiled tile, before it is written as Lua.
+//----------------------------------------------------------------------------------------------------------------------
+// Terrain liquids (prototype, --swim-depth).
+//
+// Each tile's liquid_<Y>_<X>.json holds the client's liquid layers: per terrain chunk, instances with a LiquidType ID, the
+// 8x8 cells they cover and a surface height. A liquid cell is exactly a fine cell. Every raster sample under a surface is
+// classed by its liquid type and depth. The result is only reported; the compiled data does not change.
+//----------------------------------------------------------------------------------------------------------------------
+
+constexpr int kLiquidChunksPerAxis = 16; // Terrain chunks per tile side.
+constexpr int kLiquidCellsPerChunk = 8; // Liquid cells per chunk side.
+constexpr int kLiquidVerticesPerChunk = kLiquidCellsPerChunk + 1; // Liquid surface vertices per chunk side.
+static_assert(kLiquidChunksPerAxis * kLiquidCellsPerChunk == kCellsPerAxis);
+constexpr double kLiquidPositionTolerance = 0.1; // Yards a chunk's exported corner may differ from its place in the tile.
+
+/// A parsed JSON value. Object members keep their order in names and items.
+struct JsonValue
+{
+    enum class Kind { Null, Boolean, Number, String, Array, Object };
+
+    Kind kind = Kind::Null;
+    double number = 0.0; // Also 1 for true.
+    std::string text;
+    std::vector<std::string> names;
+    std::vector<JsonValue> items;
+
+    const JsonValue* Find(const std::string& name) const
+    {
+        for (std::size_t index = 0; index < names.size(); ++index)
+        {
+            if (names[index] == name)
+            {
+                return &items[index];
+            }
+        }
+        return nullptr;
+    }
+
+    const JsonValue& Member(const std::string& name, Kind expected) const
+    {
+        const JsonValue* value = Find(name);
+        if (value == nullptr || value->kind != expected)
+        {
+            Fail("JSON member " + name + " is missing or has an unexpected type");
+        }
+        return *value;
+    }
+};
+
+/// Parser for the exporter's JSON files; string escapes other than the single-character ones are rejected.
+class JsonParser
+{
+public:
+    explicit JsonParser(const std::string& text) : text_(text)
+    {
+    }
+
+    JsonValue Parse()
+    {
+        JsonValue value = ParseValue(0);
+        SkipSpace();
+        if (position_ != text_.size())
+        {
+            FailHere("text after the JSON value");
+        }
+        return value;
+    }
+
+private:
+    [[noreturn]] void FailHere(const std::string& message) const
+    {
+        Fail(message + " at byte " + std::to_string(position_));
+    }
+
+    void SkipSpace()
+    {
+        while (position_ < text_.size() && (text_[position_] == ' ' || text_[position_] == '\t' || text_[position_] == '\n' || text_[position_] == '\r'))
+        {
+            ++position_;
+        }
+    }
+
+    bool Take(char character)
+    {
+        SkipSpace();
+        if (position_ < text_.size() && text_[position_] == character)
+        {
+            ++position_;
+            return true;
+        }
+        return false;
+    }
+
+    void Expect(char character)
+    {
+        if (!Take(character))
+        {
+            FailHere(std::string("expected '") + character + "'");
+        }
+    }
+
+    bool TakeWord(const char* word)
+    {
+        const std::string expected(word);
+        if (text_.compare(position_, expected.size(), expected) != 0)
+        {
+            return false;
+        }
+        position_ += expected.size();
+        return true;
+    }
+
+    std::string ParseString()
+    {
+        Expect('"');
+        std::string result;
+        while (position_ < text_.size() && text_[position_] != '"')
+        {
+            char character = text_[position_++];
+            if (character == '\\')
+            {
+                static const std::string escapes = "\"\\/bfnrt";
+                static const std::string escaped = "\"\\/\b\f\n\r\t";
+                const std::size_t found = position_ < text_.size() ? escapes.find(text_[position_]) : std::string::npos;
+                if (found == std::string::npos)
+                {
+                    FailHere("unsupported JSON escape");
+                }
+                character = escaped[found];
+                ++position_;
+            }
+            result += character;
+        }
+        if (position_ >= text_.size())
+        {
+            FailHere("unterminated JSON string");
+        }
+        ++position_;
+        return result;
+    }
+
+    JsonValue ParseValue(int depth)
+    {
+        if (depth > 32)
+        {
+            FailHere("JSON nested too deeply");
+        }
+        SkipSpace();
+        if (position_ >= text_.size())
+        {
+            FailHere("unexpected end of JSON");
+        }
+        JsonValue value;
+        const char first = text_[position_];
+        if (first == '{')
+        {
+            value.kind = JsonValue::Kind::Object;
+            ++position_;
+            if (!Take('}'))
+            {
+                do
+                {
+                    SkipSpace();
+                    value.names.push_back(ParseString());
+                    Expect(':');
+                    value.items.push_back(ParseValue(depth + 1));
+                }
+                while (Take(','));
+                Expect('}');
+            }
+        }
+        else if (first == '[')
+        {
+            value.kind = JsonValue::Kind::Array;
+            ++position_;
+            if (!Take(']'))
+            {
+                do
+                {
+                    value.items.push_back(ParseValue(depth + 1));
+                }
+                while (Take(','));
+                Expect(']');
+            }
+        }
+        else if (first == '"')
+        {
+            value.kind = JsonValue::Kind::String;
+            value.text = ParseString();
+        }
+        else if (TakeWord("true"))
+        {
+            value.kind = JsonValue::Kind::Boolean;
+            value.number = 1.0;
+        }
+        else if (TakeWord("false"))
+        {
+            value.kind = JsonValue::Kind::Boolean;
+        }
+        else if (!TakeWord("null"))
+        {
+            value.kind = JsonValue::Kind::Number;
+            const char* begin = text_.c_str() + position_;
+            char* end = nullptr;
+            value.number = std::strtod(begin, &end);
+            if (end == begin || !IsFinite(value.number))
+            {
+                FailHere("invalid JSON value");
+            }
+            position_ += static_cast<std::size_t>(end - begin);
+        }
+        return value;
+    }
+
+    const std::string& text_;
+    std::size_t position_ = 0;
+};
+
+/// One LiquidType row.
+struct LiquidType
+{
+    std::string name;
+    bool hazard = false; // Hurts, so it blocks; every other type is water.
+};
+
+/// Liquid types of the version and the depth from which a player swims.
+struct LiquidRules
+{
+    std::unordered_map<long long, LiquidType> types;
+    double swimDepth = 0.0;
+};
+
+/// Liquid use of one tile.
+struct TileLiquids
+{
+    std::map<long long, std::size_t> typeCells; // Covered liquid cells by LiquidType ID.
+    std::array<std::size_t, kLiquidClassCount> samples{}; // Raster samples under a surface, by class.
+    std::size_t noGroundSamples = 0; // Samples covered by liquid where the terrain is absent.
+};
+
+// Read the liquid types. A type is a hazard when its name contains Magma or Lava or it applies a spell; no other column
+// separates lava from the harmless fel and tar liquids (see docs/world-features.md#inputs-found).
+LiquidRules LoadLiquidRules(const fs::path& versionRoot, double swimDepth)
+{
+    const CsvTable table = ReadCsv(versionRoot / "LiquidType-enUS.csv");
+    const std::size_t id = table.Column("ID");
+    const std::size_t name = table.Column("Name");
+    const std::size_t spell = table.Column("SpellID");
+    LiquidRules rules;
+    rules.swimDepth = swimDepth;
+    for (const std::vector<std::string>& row : table.rows)
+    {
+        LiquidType type;
+        type.name = row[name];
+        type.hazard = type.name.find("Magma") != std::string::npos || type.name.find("Lava") != std::string::npos
+            || ParseCsvNumber(table, row, spell) != 0.0;
+        rules.types[static_cast<long long>(ParseCsvNumber(table, row, id))] = type;
+    }
+    return rules;
+}
+
+/// Liquid over one fine cell.
+struct LiquidCell
+{
+    bool present = false;
+    bool hazard = false;
+    bool deep = false;
+    std::array<double, 4> heights{}; // Surface at the cell's corners, indexed cornerZ * 2 + cornerX.
+};
+
+// Read a tile's liquid file into one liquid per fine cell, the highest where instances overlap. A tile without a file has
+// no liquid. Chunks and their cells run from the tile's high Z and X corner, rows along Z.
+std::vector<LiquidCell> ReadLiquidCells(const fs::path& path, int tileY, int tileX, const LiquidRules& rules, TileLiquids& result)
+{
+    std::vector<LiquidCell> cells;
+    if (!fs::exists(path))
+    {
+        return cells;
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+    {
+        Fail("unable to open " + path.string());
+    }
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    using Kind = JsonValue::Kind;
+    const JsonValue root = JsonParser(text).Parse();
+    const std::vector<JsonValue>& chunks = root.Member("liquidChunks", Kind::Array).items;
+    if (chunks.size() != static_cast<std::size_t>(kLiquidChunksPerAxis * kLiquidChunksPerAxis))
+    {
+        Fail("liquid file does not hold 256 chunks");
+    }
+    cells.resize(static_cast<std::size_t>(kCellsPerAxis) * kCellsPerAxis);
+    for (int chunk = 0; chunk < static_cast<int>(chunks.size()); ++chunk)
+    {
+        const std::vector<JsonValue>& instances = chunks[chunk].Member("instances", Kind::Array).items;
+        if (instances.empty())
+        {
+            continue;
+        }
+        // The exporter writes the 64-bit mask as a string, and the number 0 when the chunk has no attribute block. Without
+        // one the whole chunk is deep: such chunks always continue the deep side of a partial mask.
+        const JsonValue* deepValue = chunks[chunk].Member("attributes", Kind::Object).Find("deep");
+        std::uint64_t deep = ~std::uint64_t{0};
+        if (deepValue != nullptr && deepValue->kind == Kind::String)
+        {
+            std::size_t consumed = 0;
+            deep = std::stoull(deepValue->text, &consumed);
+            if (consumed != deepValue->text.size())
+            {
+                Fail("invalid deep mask " + deepValue->text);
+            }
+        }
+        const int chunkRow = chunk / kLiquidChunksPerAxis;
+        const int chunkColumn = chunk % kLiquidChunksPerAxis;
+        for (const JsonValue& instance : instances)
+        {
+            const auto number = [&](const char* name)
+            {
+                return instance.Member(name, Kind::Number).number;
+            };
+            const std::vector<JsonValue>& corner = instance.Member("terrainChunkPosition", Kind::Array).items;
+            const double chunkSize = kTileSize / kLiquidChunksPerAxis;
+            if (corner.size() != 3 || std::abs(corner[0].number - ((32 - tileX) * kTileSize - chunkRow * chunkSize)) > kLiquidPositionTolerance
+                || std::abs(corner[1].number - ((32 - tileY) * kTileSize - chunkColumn * chunkSize)) > kLiquidPositionTolerance)
+            {
+                Fail("liquid chunk " + std::to_string(chunk) + " is not at its place in the tile");
+            }
+            if (number("xOffset") != 0.0 || number("yOffset") != 0.0 || number("width") != kLiquidCellsPerChunk || number("height") != kLiquidCellsPerChunk)
+            {
+                Fail("liquid instance does not span its whole chunk");
+            }
+            const long long typeID = static_cast<long long>(number("liquidType"));
+            const auto type = rules.types.find(typeID);
+            if (type == rules.types.end())
+            {
+                Fail("liquid type " + std::to_string(typeID) + " missing from LiquidType-enUS.csv");
+            }
+            const std::vector<JsonValue>& bitmap = instance.Member("bitmap", Kind::Array).items; // Empty when every cell is covered.
+            if (!bitmap.empty() && bitmap.size() < static_cast<std::size_t>(kLiquidCellsPerChunk))
+            {
+                Fail("liquid bitmap is too short");
+            }
+            // A flat instance has no heights or only zeros; its surface is the height level.
+            const JsonValue* heights = instance.Member("vertexData", Kind::Object).Find("height");
+            const bool flat = heights == nullptr || std::all_of(heights->items.begin(), heights->items.end(), [](const JsonValue& height)
+            {
+                return height.number == 0.0;
+            });
+            if (!flat && heights->items.size() != static_cast<std::size_t>(kLiquidVerticesPerChunk * kLiquidVerticesPerChunk))
+            {
+                Fail("liquid instance does not hold 81 heights");
+            }
+            const double level = number("minHeightLevel");
+            for (int row = 0; row < kLiquidCellsPerChunk; ++row)
+            {
+                for (int column = 0; column < kLiquidCellsPerChunk; ++column)
+                {
+                    if (!bitmap.empty() && (static_cast<unsigned int>(bitmap[row].number) >> column & 1u) == 0)
+                    {
+                        continue;
+                    }
+                    ++result.typeCells[typeID];
+                    LiquidCell liquid;
+                    liquid.present = true;
+                    liquid.hazard = type->second.hazard;
+                    liquid.deep = (deep >> (row * kLiquidCellsPerChunk + column) & 1u) != 0;
+                    for (int side = 0; side < 4; ++side)
+                    {
+                        const int vertex = (row + 1 - side / 2) * kLiquidVerticesPerChunk + column + 1 - side % 2;
+                        liquid.heights[side] = flat ? level : heights->items[vertex].number;
+                    }
+                    const int cellX = kCellsPerAxis - 1 - (chunkColumn * kLiquidCellsPerChunk + column);
+                    const int cellZ = kCellsPerAxis - 1 - (chunkRow * kLiquidCellsPerChunk + row);
+                    LiquidCell& cell = cells[static_cast<std::size_t>(cellZ) * kCellsPerAxis + cellX];
+                    const auto total = [](const LiquidCell& value)
+                    {
+                        return value.heights[0] + value.heights[1] + value.heights[2] + value.heights[3];
+                    };
+                    if (!cell.present || total(liquid) > total(cell))
+                    {
+                        cell = liquid;
+                    }
+                }
+            }
+        }
+    }
+    return cells;
+}
+
+// Class every raster sample of a tile that lies under a liquid surface, also into columns when given.
+TileLiquids ClassifyLiquids(const fs::path& terrainPath, int tileY, int tileX, const LiquidRules& rules, const std::vector<bool>& occupiedSlots,
+    const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale, LiquidColumns* columns)
+{
+    TileLiquids result;
+    const fs::path path = terrainPath.parent_path() / ("liquid_" + std::to_string(tileY) + "_" + std::to_string(tileX) + ".json");
+    std::vector<LiquidCell> cells;
+    try
+    {
+        cells = ReadLiquidCells(path, tileY, tileX, rules, result);
+    }
+    catch (const std::exception& exception)
+    {
+        Fail(path.string() + ": " + exception.what());
+    }
+    if (columns != nullptr)
+    {
+        columns->classes.assign(static_cast<std::size_t>(kRasterSide) * kRasterSide, kLiquidNone);
+        columns->surfaces.assign(columns->classes.size(), 0.0f);
+        columns->swimDepth = rules.swimDepth;
+    }
+    for (std::size_t index = 0; index < cells.size(); ++index)
+    {
+        const LiquidCell& cell = cells[index];
+        if (!cell.present)
+        {
+            continue;
+        }
+        const int cellX = static_cast<int>(index) % kCellsPerAxis;
+        const int cellZ = static_cast<int>(index) / kCellsPerAxis;
+        for (int sample = 0; sample < kCellSamples; ++sample)
+        {
+            const double x = (sample % kRasterPerCell + 0.5) / kRasterPerCell;
+            const double z = (sample / kRasterPerCell + 0.5) / kRasterPerCell;
+            const double ground = FineTerrainHeight(occupiedSlots, heightBytes, heightMinimum, heightScale, cellX, cellZ, x * 2.0, z * 2.0);
+            if (std::isnan(ground))
+            {
+                ++result.noGroundSamples;
+                continue;
+            }
+            const double surface = (cell.heights[0] * (1.0 - x) + cell.heights[1] * x) * (1.0 - z)
+                + (cell.heights[2] * (1.0 - x) + cell.heights[3] * x) * z;
+            const double depth = surface - ground;
+            if (depth > 0.0)
+            {
+                const LiquidClass kind = cell.hazard ? kLiquidHazard : depth < rules.swimDepth ? kLiquidShallow : cell.deep ? kLiquidDeep : kLiquidSwim;
+                ++result.samples[kind];
+                if (columns != nullptr)
+                {
+                    const std::size_t column = static_cast<std::size_t>(cellZ * kRasterPerCell + sample / kRasterPerCell) * kRasterSide
+                        + cellX * kRasterPerCell + sample % kRasterPerCell;
+                    columns->classes[column] = static_cast<std::uint8_t>(kind);
+                    columns->surfaces[column] = static_cast<float>(surface);
+                }
+            }
+        }
+    }
+    return result;
+}
+
 struct CompiledTile
 {
     fs::path source;
@@ -3127,6 +3696,7 @@ struct CompiledTile
     std::size_t carvedCount = 0; // Present fine triangles coded absent because placed collision blocks them.
     std::vector<int> carvedTriangles; // Slots of the carved triangles.
     TileObstacles obstacles; // Obstacle pass statistics; its slot and cell vectors are released after use.
+    TileLiquids liquids; // Liquid prototype statistics.
     TileSurfaces surfaces; // Walkable-surfaces prototype statistics.
     std::vector<std::uint8_t> levels; // Adaptive level of every cell, row-major.
     std::vector<std::uint16_t> fineCodes; // Code of every canonical triangle slot of a fine cell; unused under merged leaves.
@@ -3823,7 +4393,8 @@ void FinishSurfaceTiles(std::vector<CompiledTile>& tiles)
     }
 }
 
-CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet* obstacles, const std::vector<std::int32_t>* cull = nullptr)
+CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet* obstacles, const LiquidRules* liquids,
+    const std::vector<std::int32_t>* cull = nullptr)
 {
     CompiledTile tile;
     tile.source = inputPath;
@@ -4018,10 +4589,17 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet* obstacles
     }
 
     const bool surfaceRule = obstacles != nullptr && obstacles->rule == "surfaces";
+    const bool swimFloors = liquids != nullptr && obstacles != nullptr && !surfaceRule && !obstacles->surfaceDirectory.empty();
+    LiquidColumns liquidColumns;
+    if (liquids != nullptr)
+    {
+        tile.liquids = ClassifyLiquids(inputPath, tile.tileY, tile.tileX, *liquids, occupiedSlots, heightBytes, minimumHeight, heightScale,
+            swimFloors ? &liquidColumns : nullptr);
+    }
     if (obstacles != nullptr && (surfaceRule || !obstacles->surfaceDirectory.empty()))
     {
         tile.surfaces = BuildSurfaces(*obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, occupiedSlots, heightBytes, minimumHeight,
-            heightScale, surfaceRule ? &tile.surfaceData : nullptr, cull);
+            heightScale, surfaceRule ? &tile.surfaceData : nullptr, cull, swimFloors ? &liquidColumns : nullptr);
     }
     if (surfaceRule)
     {
@@ -5549,6 +6127,34 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
             << FormatNumber(largest[index].worldX) << ", worldY " << FormatNumber(largest[index].worldY) << '\n';
     }
 
+    TileSurfaces swim;
+    for (const CompiledTile& tile : tiles)
+    {
+        const TileSurfaces& surfaces = tile.surfaces;
+        swim.swimFloors += surfaces.swimFloors;
+        swim.deepFloors += surfaces.deepFloors;
+        swim.blockedSwimSamples += surfaces.blockedSwimSamples;
+        swim.diveSamples += surfaces.diveSamples;
+        swim.shorePairs += surfaces.shorePairs;
+        swim.brokenShorePairs += surfaces.brokenShorePairs;
+        swim.objectLandings += surfaces.objectLandings;
+    }
+    if (swim.swimFloors + swim.deepFloors + swim.blockedSwimSamples > 0)
+    {
+        std::cout << "Swim floors: " << swim.swimFloors << " swum, " << swim.deepFloors << " deep; " << swim.blockedSwimSamples
+            << " samples of swum water blocked by collision, " << swim.diveSamples << " of them with room to dive under it; "
+            << swim.objectLandings << " connections between water and floors of placed objects; " << swim.brokenShorePairs << " of "
+            << swim.shorePairs << " shore sample pairs do not connect\n";
+        for (const CompiledTile& tile : tiles)
+        {
+            if (tile.surfaces.brokenShorePairs > 0)
+            {
+                std::cout << "  Broken shore: " << tile.surfaces.brokenShorePairs << " pairs in tile " << tile.tileY << '_' << tile.tileX
+                    << ", one near worldX " << FormatNumber(tile.surfaces.brokenWorldX) << ", worldY " << FormatNumber(tile.surfaces.brokenWorldY) << '\n';
+            }
+        }
+    }
+
     std::size_t pieces = 0;
     std::size_t keptPieces = 0;
     std::size_t keptLinks = 0;
@@ -5748,6 +6354,52 @@ void PrintSnapReport(const Options& options, const std::vector<CompiledTile>& ti
     std::cout << std::defaultfloat << std::setprecision(6);
 }
 
+// Load the liquid types for the liquid prototype, or return nothing when it is off.
+std::unique_ptr<LiquidRules> LoadLiquids(const Options& options, const fs::path& mapDirectory)
+{
+    if (options.swimDepth == 0.0)
+    {
+        return nullptr;
+    }
+    return std::make_unique<LiquidRules>(LoadLiquidRules(VersionRootOfMap(mapDirectory), options.swimDepth));
+}
+
+// Print every liquid type the tiles use with its class, so a new or renamed type shows, and the area of each liquid class.
+void PrintLiquidSummary(const std::vector<CompiledTile>& tiles, const LiquidRules& rules)
+{
+    static const std::array<const char*, kLiquidClassCount> names = {"shallow", "swum", "deep", "hazard"};
+    TileLiquids total;
+    std::size_t liquidTiles = 0;
+    for (const CompiledTile& tile : tiles)
+    {
+        liquidTiles += tile.liquids.typeCells.empty() ? 0 : 1;
+        for (const auto& [type, cells] : tile.liquids.typeCells)
+        {
+            total.typeCells[type] += cells;
+        }
+        for (int index = 0; index < kLiquidClassCount; ++index)
+        {
+            total.samples[index] += tile.liquids.samples[index];
+        }
+        total.noGroundSamples += tile.liquids.noGroundSamples;
+    }
+    std::cout << "Liquids: " << liquidTiles << " of " << tiles.size() << " tiles hold liquid; swim depth " << rules.swimDepth << " yd\n";
+    for (const auto& [type, cells] : total.typeCells)
+    {
+        const LiquidType& row = rules.types.at(type);
+        std::cout << "  Liquid type " << type << " \"" << row.name << "\": " << (row.hazard ? "hazard" : "water") << ", " << cells << " cells\n";
+    }
+    const auto area = [](std::size_t samples)
+    {
+        return std::llround(static_cast<double>(samples) * kRasterStep * kRasterStep);
+    };
+    for (int index = 0; index < kLiquidClassCount; ++index)
+    {
+        std::cout << "  Liquid area " << names[index] << ": " << area(total.samples[index]) << " square yards\n";
+    }
+    std::cout << "  Liquid area over absent terrain: " << area(total.noGroundSamples) << " square yards\n";
+}
+
 void CompileSingleTile(const Options& options)
 {
     // Placements of the tile and its eight neighbors, so objects across a seam carve it too.
@@ -5771,8 +6423,9 @@ void CompileSingleTile(const Options& options)
     {
         obstacles->debugMeshes = true;
     }
+    const std::unique_ptr<LiquidRules> liquids = LoadLiquids(options, options.input.parent_path());
     std::vector<CompiledTile> tiles;
-    tiles.push_back(CompileTile(options.input, obstacles.get()));
+    tiles.push_back(CompileTile(options.input, obstacles.get(), liquids.get()));
     const bool surfaceRule = obstacles && obstacles->rule == "surfaces";
     if (surfaceRule)
     {
@@ -5791,6 +6444,10 @@ void CompileSingleTile(const Options& options)
     if (obstacles && (surfaceRule || !obstacles->surfaceDirectory.empty()))
     {
         PrintSurfaceSummary(tiles);
+    }
+    if (liquids)
+    {
+        PrintLiquidSummary(tiles, *liquids);
     }
 }
 
@@ -5818,6 +6475,7 @@ void CompileMap(const Options& options)
         Fail("no adt_<tileY>_<tileX>.obj files found in " + options.mapInput.string());
     }
     const std::unique_ptr<ObstacleSet> obstacles = LoadObstacles(options, options.mapInput, placementFiles);
+    const std::unique_ptr<LiquidRules> liquids = LoadLiquids(options, options.mapInput);
     std::vector<CompiledTile> tiles(inputs.size());
     std::vector<std::string> errors(inputs.size());
     std::vector<char> empty(inputs.size(), 0);
@@ -5829,7 +6487,7 @@ void CompileMap(const Options& options)
         {
             try
             {
-                tiles[index] = CompileTile(inputs[index], obstacles.get());
+                tiles[index] = CompileTile(inputs[index], obstacles.get(), liquids.get());
                 progress.Advance();
             }
             catch (const std::exception& exception)
@@ -5903,7 +6561,7 @@ void CompileMap(const Options& options)
                 const std::size_t index = again[item];
                 try
                 {
-                    compiled[index] = CompileTile(compiled[index].source, obstacles.get(), &unreached[index]);
+                    compiled[index] = CompileTile(compiled[index].source, obstacles.get(), liquids.get(), &unreached[index]);
                     againProgress.Advance();
                 }
                 catch (const std::exception& exception)
@@ -5942,6 +6600,10 @@ void CompileMap(const Options& options)
     if (obstacles && (surfaceRule || !obstacles->surfaceDirectory.empty()))
     {
         PrintSurfaceSummary(compiled);
+    }
+    if (liquids)
+    {
+        PrintLiquidSummary(compiled, *liquids);
     }
     const SteepExceptionMap steepExceptions = options.steepExceptions.empty() ? SteepExceptionMap{} : ReadSteepExceptions(options.steepExceptions);
     MapGraphBuilder(compiled, steepExceptions).Build();
