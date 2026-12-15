@@ -484,4 +484,46 @@ assert(across[1].worldY > 256 * gridStep and across[1].worldY < 256 * gridStep +
 local uncovered, uncoveredCode = library.FindPath(crossPoint(100, 100), crossPoint(100, 2 * tileSpan + 10))
 assert(uncovered == nil and uncoveredCode == "NO_COVERAGE")
 
+-- Where floors overlap, an endpoint without a height takes the floor that has a route. Cell 0 is open ground, cell 1 holds only
+-- a ramp 10 yd up, and cell 2 holds ground cut off from cell 0 with the end of the ramp above it.
+local function record(format, ...)
+    local bytes, values = {}, { ... }
+    for index = 1, #values do
+        local value = values[index]
+        for _ = 1, tonumber(format:sub(index, index)) do
+            bytes[#bytes + 1] = string.char(value % 256)
+            value = math.floor(value / 256)
+        end
+    end
+    return table.concat(bytes)
+end
+local groundUnderRamp = {}
+for triangleType = 0, 3 do
+    groundUnderRamp[#groundUnderRamp + 1] = triangleID(triangleType, 0, 0)
+    groundUnderRamp[#groundUnderRamp + 1] = triangleID(triangleType, 2, 0)
+end
+local ramp = makeTile(96, 0, groundUnderRamp)
+ramp.groupExtras = record("22222222", 0, 0, 0, 0, 1, 2, 0, 0) .. record("22222222", 0, 0, 0, 0, 3, 0, 0, 0)
+ramp.groundMasks, ramp.layerMasks = "", ""
+-- Cell, first piece, piece count, first link, link count.
+ramp.layerCells = record("22132", 0, 0, 0, 0, 1) .. record("22132", 1, 0, 1, 1, 2) .. record("22132", 2, 1, 1, 3, 1)
+ramp.layerPieces = record("222", 0, 80, 80) .. record("222", 0, 80, 80)
+-- Source node, target node * 8 + direction, crossing sample.
+ramp.layerLinks = record("121", 0, 4 * 8 + 1, 127) .. record("121", 4, 0 * 8 + 3, 112) .. record("121", 4, 4 * 8 + 1, 127) .. record("121", 4, 4 * 8 + 3, 112)
+assert(library.RegisterTile(ramp))
+local rampFoot, underRamp = point(96, 1, 0.6), point(96, 5, 0.6)
+local function atHeight(position, worldZ)
+    return { mapID = position.mapID, worldX = position.worldX, worldY = position.worldY, worldZ = worldZ }
+end
+expectPath(rampFoot, atHeight(underRamp, 10), true)
+expectPath(rampFoot, atHeight(underRamp, 0), false) -- A height names one floor, so no other is tried.
+expectPath(rampFoot, underRamp, true)
+expectPath(underRamp, rampFoot, true)
+local asyncRamp
+library.FindPathAsync(rampFoot, underRamp, nil, function(path) asyncRamp = path end)
+while not asyncRamp do
+    update()
+end
+assert(#assert(library.GetPathWaypoints(asyncRamp)) >= 2)
+
 print("pathfinding tests passed")

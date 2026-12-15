@@ -2376,7 +2376,7 @@ end
 --- Locate an endpoint's leaf: the ground triangle or layer piece under it, or the nearest one within ENDPOINT_SNAP_RADIUS.
 --- Where floors overlap, an endpoint with a height stands on the layer piece nearest that height, unless none is within
 --- SURFACE.ENDPOINT_LAYER_TOLERANCE of it and the ground is walkable there; without a height it stands on the ground, or on
---- the lowest piece. Placed objects block the ground under them, so an endpoint inside a building or against a tree may lie on
+--- the lowest piece, and the caller may try the other pieces. Placed objects block the ground under them, so an endpoint inside a building or against a tree may lie on
 --- no floor: it then moves to the nearest walkable ground, or with a height, to the nearest ground or piece within the tolerance.
 --- @param context LibNavMesh.SearchContext Query state, for its tiles and caches.
 --- @param tile LibNavMesh.CompiledTile Compiled tile containing the endpoint.
@@ -2385,6 +2385,7 @@ end
 --- @return integer? leafKey Located leaf.
 --- @return number? worldX Endpoint worldX, moved onto the leaf when it was snapped.
 --- @return number? worldY Endpoint worldY, moved onto the leaf when it was snapped.
+--- @return integer[]? otherFloors Other layer pieces under an endpoint without a height, bottom up, or nil when there are none.
 local function LocateEndpoint(context, tile, worldPosition)
     local mapTiles = context.mapTiles
     local worldX, worldY, height = worldPosition.worldX, worldPosition.worldY, worldPosition.worldZ
@@ -2429,22 +2430,27 @@ local function LocateEndpoint(context, tile, worldPosition)
     end
 
     -- The layer pieces holding the sample, bottom up; ties keep the lowest.
-    local pieceKey, pieceDistance
+    local pieceKey, pieceDistance, otherFloors
     if layerNumber > 0 then
         local firstPiece, pieceCount = Surface.ReadLayerCell(tile, layerNumber)
         for piece = 0, pieceCount - 1 do
             if Surface.PieceHas(tile, firstPiece + piece, sample) then
                 local distance = GetHeightDistance(tile, firstPiece + piece)
+                local floorKey = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, SURFACE.NODE_BASE + piece)
+                if not height and (groundKey or pieceKey) then
+                    otherFloors = otherFloors or {}
+                    otherFloors[#otherFloors + 1] = floorKey
+                end
                 if not pieceKey or distance < pieceDistance then
-                    pieceKey, pieceDistance = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, SURFACE.NODE_BASE + piece), distance
+                    pieceKey, pieceDistance = floorKey, distance
                 end
             end
         end
     end
     if pieceKey and (not groundKey or (height and pieceDistance <= tolerance)) then
-        return tile, pieceKey, worldPosition.worldX, worldPosition.worldY
+        return tile, pieceKey, worldPosition.worldX, worldPosition.worldY, otherFloors
     elseif groundKey then
-        return tile, groundKey, worldX, worldY
+        return tile, groundKey, worldX, worldY, otherFloors
     end
     worldX, worldY = worldPosition.worldX, worldPosition.worldY
 
@@ -4021,16 +4027,48 @@ local function SmoothPath(path, context)
     return SmoothPass(SmoothPass(path, context), context, true)
 end
 
+--- Search again from or to the other floors under endpoints without a height, after the floors located first had no route.
+--- A map position does not say which floor it means, and the ground under a ramp or bridge may be out of reach when the floor
+--- above it is not.
+--- @param search function FindPathCore.
+--- @param origin LibNavMesh.WorldPosition Route origin as requested.
+--- @param destination LibNavMesh.WorldPosition Route destination as requested.
+--- @param originFloors integer[]? Other floors of the origin, in the order to try them.
+--- @param destinationFloors integer[]? Other floors of the destination, in the order to try them.
+--- @param sliced boolean Whether to yield during the search.
+--- @param reportProgress? boolean Whether to include progress data in yields.
+--- @param message string Failure message of the first search, returned when no floor has a route.
+--- @return LibNavMesh.PathHandle? path Opaque path handle on success.
+--- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
+--- @return string? message Diagnostic failure message.
+function Surface.SearchOtherFloors(search, origin, destination, originFloors, destinationFloors, sliced, reportProgress, message)
+    -- Index 0 is the floor located first, which the search locates again.
+    for originIndex = 0, originFloors and #originFloors or 0 do
+        for destinationIndex = 0, destinationFloors and #destinationFloors or 0 do
+            if originIndex > 0 or destinationIndex > 0 then
+                local path = search(origin, destination, nil, sliced, reportProgress, originIndex > 0 and originFloors[originIndex] or 0,
+                    destinationIndex > 0 and destinationFloors[destinationIndex] or 0)
+                if path then
+                    return path, nil
+                end
+            end
+        end
+    end
+    return nil, "NO_PATH", message
+end
+
 --- Find a terrain route across the compiled tiles of one map.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
 --- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
 --- @param sliced boolean Whether to yield during the search.
 --- @param reportProgress? boolean Whether to include progress data in yields.
+--- @param originFloor? integer Layer piece the origin stands on, or 0 to locate it; set only by Surface.SearchOtherFloors.
+--- @param destinationFloor? integer Layer piece the destination stands on, or 0 to locate it; set with originFloor.
 --- @return LibNavMesh.PathHandle? path Opaque path handle on success.
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
-local function FindPathCore(origin, destination, cost, sliced, reportProgress)
+local function FindPathCore(origin, destination, cost, sliced, reportProgress, originFloor, destinationFloor)
     if not IsValidWorldPosition(origin) or not IsValidWorldPosition(destination) then
         return nil, "INVALID_ARGUMENT", "origin and destination must include integer mapID and finite worldX/worldY coordinates"
     end
@@ -4083,12 +4121,21 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     local tiles = context.tiles
 
     -- An endpoint off every floor moves to the nearest one; the route then starts or ends there.
-    local originLeafKey, destinationLeafKey, originX, originY, destinationX, destinationY
-    tile, originLeafKey, originX, originY = LocateEndpoint(context, tile, origin)
+    local requestedOrigin, requestedDestination = origin, destination
+    local originLeafKey, destinationLeafKey, originX, originY, destinationX, destinationY, originFloors, destinationFloors
+    if originFloor and originFloor > 0 then
+        originLeafKey, originX, originY = originFloor, origin.worldX, origin.worldY
+    else
+        tile, originLeafKey, originX, originY, originFloors = LocateEndpoint(context, tile, origin)
+    end
     if not tile then
         return nil, "NO_PATH", format("no walkable terrain within %d yd of the origin", ENDPOINT_SNAP_RADIUS)
     end
-    destinationTile, destinationLeafKey, destinationX, destinationY = LocateEndpoint(context, destinationTile, destination)
+    if destinationFloor and destinationFloor > 0 then
+        destinationLeafKey, destinationX, destinationY = destinationFloor, destination.worldX, destination.worldY
+    else
+        destinationTile, destinationLeafKey, destinationX, destinationY, destinationFloors = LocateEndpoint(context, destinationTile, destination)
+    end
     if not destinationTile then
         return nil, "NO_PATH", format("no walkable terrain within %d yd of the destination", ENDPOINT_SNAP_RADIUS)
     end
@@ -4101,6 +4148,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
     context.destination = destination
     context.endpoints[FIND_PATH_ORIGIN] = { worldX = origin.worldX, worldY = origin.worldY, leafKey = originLeafKey }
     context.endpoints[FIND_PATH_DESTINATION] = { worldX = destination.worldX, worldY = destination.worldY, leafKey = destinationLeafKey }
+    local hasOtherFloors = not originFloor and (originFloors or destinationFloors) -- False inside a retry, which tries one pair of floors.
     local originLeaf = GetSearchLeaf(context, originLeafKey)
     local destinationLeaf = GetSearchLeaf(context, destinationLeafKey)
     if not originLeaf or not destinationLeaf then
@@ -4125,6 +4173,10 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
             end
         end
         if not enterable then
+            if hasOtherFloors then
+                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress,
+                    "no permitted walking transition enters the destination triangle")
+            end
             return nil, "NO_PATH", "no permitted walking transition enters the destination triangle"
         end
     end
@@ -4173,6 +4225,10 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         -- Without a linking hub, any route avoids every hub, which bounds the search that proves there is none.
         local hops, hopClusters = SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination, not linked)
         if not hops or not hopClusters then
+            if hasOtherFloors then
+                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress,
+                    "no permitted walking route connects the terrain triangles")
+            end
             return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
         end
         -- Walk each hop in a straight line on the ground when that is allowed, otherwise with a portal search inside its cluster.
@@ -4212,6 +4268,10 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress)
         -- No cluster graph, or a hop could not be walked inside its cluster: search the whole map's portal graph.
         local _, parent = SearchPortalGraph(context, nil, false, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
         if not parent[FIND_PATH_DESTINATION] then
+            if hasOtherFloors then
+                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress,
+                    "no permitted walking route connects the terrain triangles")
+            end
             return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
         end
         local reversed, node = {}, FIND_PATH_DESTINATION

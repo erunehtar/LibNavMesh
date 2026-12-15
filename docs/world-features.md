@@ -144,7 +144,7 @@ The runtime reads the surfaces in place, as described in [Walkable Surfaces](pat
 - **Search over the graph, cross where the masks allow.** The portal search and cluster graph keep midpoints; route assembly then picks crossings on masked sides and at links, and walks a hop that a straight line cannot over the samples of its leaf.
 - **One surface per segment.** Every route point carries the surface on each side; ground segments use the triangle walk plus the masks, layer segments the pieces and their links, and smoothing and verification never join points across a change of surface.
 - **Layer pieces and link portals get their own keys** below 2^31, so they fit the uint32 cluster entrance keys; `layerCells` gained a uint16 cell, so a cluster graph's link key leads back to its record.
-- **Endpoints take an optional `worldZ`.** It picks the floor nearest it within 1 yd; without it, an endpoint takes the ground.
+- **Endpoints take an optional `worldZ`.** It picks the floor nearest it within 1 yd; without it, an endpoint takes the ground, and the other floors there if the ground has no route (see [Overlapping Floors](#overlapping-floors)).
 
 Measured on Azeroth compiled with `--obstacle-rule surfaces`, against the `medial` data and runtime on main, with `tools/benchmarks/measure.lua` (median of 11 warm runs, desktop Lua 5.1). "Runtime" is the phase 3 runtime alone (719 s compile, largest cluster 313 entrances); "culled" adds [Sealed Ground](#sealed-ground) (1,075 s compile, largest cluster 263). All 736 tiles pass `tests/validate_tile.lua` in both.
 
@@ -214,6 +214,22 @@ The four axes, desktop Lua 5.1, `tools/benchmarks/measure.lua` (median of 11 war
 - Against `medial`, every axis is worse, as accepted in phases 2 and 3; the user decided (2026-12-14) that correctness comes first and search speed is tuned afterward. Against the culled compile, the exceptions and the dropped ground links cost 0.5 to 0.6 MiB of footprint and 0.7 to 1.5 MiB of disk per large map; search time is within run-to-run noise or better, and memory per query rises by up to 3.2 MiB on stormwind-blackrock, where route assembly walks hops over leaf samples.
 - **Correctness.** `tools/benchmarks/sweep.lua` ran 2,000 random queries per map up to 600 yd apart (seed 11) and 10,000 more (seed 23). The culled compile failed verification on 20, 17 and 9 of 1,405, 1,371 and 638 found routes on Azeroth, Kalimdor and 2991; phase 4 has none in 36,000 queries and 20,739 found routes: 1,404, 1,370 and 637 at seed 11, and 7,039, 6,975 and 3,314 at seed 23.
 - **In game** (WoW Forever, sync mode, warm average): stratholme-thandol 580 ms and plaguelands-stranglethorn 2,680 ms, about 1.75 times the desktop medians; stormwind-blackrock to a nearby destination on the Blackrock Mountain approach (worldX −8013.1, worldY −1201.1) took 380 ms. stratholme-thandol now runs through a tunnel that the terrain alone did not hold, and stormwind-blackrock crosses Lake Everstill on its bed, under the Redridge docks, until [liquids](#step-2-costs-in-time-and-liquids) are modeled.
+
+### Overlapping Floors
+
+A map pin has no height, so an endpoint without `worldZ` stood on the ground even where only a floor above it could be reached. Found in game on 2026-12-15: from Stormwind to worldX −7802.3, worldY −1133.7 on the ramp to Blackrock Mountain's doorway failed, because the ground there is a ledge at 179 yd on a cliff too steep to climb, under the ramp at 215 yd. When the first floors have no route, `Surface.SearchOtherFloors` now searches again on the other layer pieces under each endpoint without a height, bottom up, and returns the first route. An endpoint with a height still names one floor. Where the ground and a floor above it are both reachable, a pin means the ground.
+
+The route is found in 68 points and 5,612 yd, in 294 ms on the desktop and 504 ms in game (sync). The four axes on Azeroth, before and after, on the `wowf/1.60.1.71427` data, each the faster of two medians, desktop Lua 5.1 with the game running:
+
+| Axis | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock | 247 ms, 22.74 MiB | 241 ms, 22.74 MiB |
+| stratholme-thandol | 340 ms, 26.51 MiB | 347 ms, 26.51 MiB |
+| plaguelands-stranglethorn | 1,583 ms, 97.12 MiB | 1,563 ms, 97.12 MiB |
+| Initial footprint, Azeroth | 93.7 MiB | 93.7 MiB |
+| Disk, all data | 572.7 MiB | 572.7 MiB |
+
+The benchmark routes do not retry, so their differences are noise. Queries that fail on overlapping floors take longer: the 2,000-query sweeps took 1.6%, 1.1% and 3.3% longer on Azeroth, Kalimdor and 2991. Over the 36,000 queries of [Phase 4 Results](#phase-4-results), 20,872 routes are found instead of 20,738, none is lost, and none fails verification.
 
 ### Measuring Step 1
 
