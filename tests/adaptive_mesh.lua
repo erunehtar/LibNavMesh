@@ -102,6 +102,7 @@ local function newContext()
     return {
         tiles = tilesByIndex, leaves = {}, portalX = {}, portalY = {},
         portalB = {}, portalList = {}, portalListSide = {}, portalListCount = 0, entranceClusterA = {}, entranceClusterB = {},
+        paces = { 1, 1, 1 }, fastestPace = 1,
     }
 end
 local tileBase = (31 * 64 + 31) * 65536

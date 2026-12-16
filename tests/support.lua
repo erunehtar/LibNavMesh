@@ -106,14 +106,15 @@ end
 --- Build a tile from heights as navmesh_compile does, with every triangle present on flat ground by default.
 --- Heights are quantized to multiples of options.scale, as the compiler quantizes them before classifying slopes.
 --- @param options table? Tile fields (mapID, tileY, tileX, originX, originZ) and terrain: heightAt(gridX, gridZ), scale,
---- present (list of present triangle IDs; default all), missingSamples (list of {gridX, gridZ} without a height), and
---- levels (merged leaf level by cell index cellZ * 128 + cellX; such cells must be walkable).
+--- present (list of present triangle IDs; default all), missingSamples (list of {gridX, gridZ} without a height),
+--- levels (merged leaf level by cell index cellZ * 128 + cellX; such cells must be walkable), and water (triangle code of
+--- water, 2 or 3, by cell index; such cells must not be steep, and a merged leaf takes its cells' code).
 --- @return table tile Tile data accepted by LibNavMesh.RegisterTile.
 function support.buildTile(options)
     options = options or {}
     local scale = options.scale or 0.0001
     local heightAt = options.heightAt
-    local levels = options.levels or {}
+    local levels, water = options.levels or {}, options.water or {}
     local missing = {}
     for _, sample in ipairs(options.missingSamples or {}) do
         missing[sample[2] * 257 + sample[1]] = true
@@ -150,6 +151,9 @@ function support.buildTile(options)
         if not heightA or not heightB or not heightC then
             return 0
         end
+        if water[cellZ * 128 + cellX] then
+            return water[cellZ * 128 + cellX]
+        end
         if not heightAt then
             return 1
         end
@@ -170,6 +174,9 @@ function support.buildTile(options)
         for groupX = 0, 63 do
             local cellX, cellZ = groupX * 2, groupZ * 2
             local value = levels[cellZ * 128 + cellX] or 0
+            if value > 0 then
+                value = value + 8 * ((water[cellZ * 128 + cellX] or 1) - 1)
+            end
             if value == 0 then
                 local record, any = {}, false
                 for quadrant = 0, 3 do
@@ -180,7 +187,7 @@ function support.buildTile(options)
                     end
                 end
                 if any then
-                    value = 8 + recordCount
+                    value = 24 + recordCount
                     recordCount = recordCount + 1
                     records[recordCount] = table.concat(record)
                 end

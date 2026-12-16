@@ -98,7 +98,7 @@ local loadStarted = clock()
 local count = support.loadMapData(dataDirectory)
 assert(count > 0, "no tiles loaded")
 local loadTime = clock() - loadStarted
-local cost = library.PathCost.PLANAR_DISTANCE
+local cost = library.PathCost.TRAVEL_TIME
 local samples = {}
 local function sample()
     local info = getinfo(2, "Sn")

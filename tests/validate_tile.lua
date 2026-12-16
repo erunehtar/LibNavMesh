@@ -32,7 +32,7 @@ local function groupValue(groupX, groupZ)
 end
 local function cellLevel(cellX, cellZ)
     local value = groupValue(math.floor(cellX / 2), math.floor(cellZ / 2))
-    return (value >= 1 and value <= 7) and value or 0
+    return value < 24 and value % 8 or 0
 end
 local merged = 0
 local function checkBlock(x, z, parentLevel)
@@ -43,6 +43,7 @@ local function checkBlock(x, z, parentLevel)
         for dz = 0, size - 1 do
             for dx = 0, size - 1 do
                 assert(cellLevel(x + dx, z + dz) == current, "inconsistent adaptive leaf")
+                assert(current == 0 or groupValue(math.floor((x + dx) / 2), math.floor((z + dz) / 2)) == groupValue(math.floor(x / 2), math.floor(z / 2)), "merged leaf mixes classes")
             end
         end
         if current > 0 then
@@ -74,8 +75,8 @@ for groupZ = 0, 63 do
         local value = groupValue(groupX, groupZ)
         if value == 0 then
             empty = empty + 1
-        elseif value >= 8 then
-            local record = value - 8
+        elseif value >= 24 then
+            local record = value - 24
             if record < extendedRecords then
                 assert(record == lastExtended + 1, "extended fine records out of order")
                 lastExtended = record
@@ -87,10 +88,10 @@ for groupZ = 0, 63 do
             local any = false
             for triangle = 0, 15 do
                 local code = u16(tile.fineTriangles, record * 32 + triangle * 2)
-                assert(code == 0 or code == 1 or code >= 64, "unknown fine triangle code " .. code)
+                assert(code <= 3 or code >= 64, "unknown fine triangle code " .. code)
                 if code == 0 then
                     absent = absent + 1
-                elseif code == 1 then
+                elseif code <= 3 then
                     walkable = walkable + 1
                 else
                     steep = steep + 1
@@ -197,8 +198,8 @@ if tile.steepExceptions then
         local localTriangle = triangle % 16384
         local cellX, cellZ = localTriangle % 128, math.floor(localTriangle / 128)
         local value = groupValue(math.floor(cellX / 2), math.floor(cellZ / 2))
-        assert(value >= 8, "a steep exception names a triangle outside a fine group")
-        local code = u16(tile.fineTriangles, (value - 8) * 32 + (cellZ % 2 * 2 + cellX % 2) * 8 + math.floor(triangle / 16384) * 2)
+        assert(value >= 24, "a steep exception names a triangle outside a fine group")
+        local code = u16(tile.fineTriangles, (value - 24) * 32 + (cellZ % 2 * 2 + cellX % 2) * 8 + math.floor(triangle / 16384) * 2)
         assert(code >= 64, "a steep exception names a triangle that is not steep")
         local count = string.byte(data, offset + 1)
         assert(count > 0, "a steep exception triangle without pairs")
@@ -249,6 +250,9 @@ if tile.clusterGraph then
         local offset = u32(cluster * 4)
         assert(offset == expectedOffset, "cluster blocks must be contiguous and in order")
         local count = u16(data, offset)
+        local mode = math.floor(count / 4096)
+        count = count % 4096
+        assert(mode <= 4)
         assert(count <= 512, "cluster has more entrances than an edge can address")
         offset = offset + 2
         local keys = {}
@@ -276,10 +280,13 @@ if tile.clusterGraph then
                 local target = low + middle % 2 * 256
                 local cost = math.floor(middle / 2) + high * 128
                 assert(target < count and target ~= source, "edge target out of range")
+                if mode >= 3 then
+                    cost = cost + u16(data, offset + 3) + (mode == 4 and u16(data, offset + 5) or 0)
+                end
                 assert(cost >= 1, "edge cost out of range")
                 assert(contains(reaches[source], reaches[target]), "edge source must reach every hub its target reaches")
                 assert(contains(reachedBy[target], reachedBy[source]), "edge target must be reached from every hub reaching its source")
-                offset = offset + 3
+                offset = offset + (mode == 4 and 7 or mode == 3 and 5 or 3)
             end
             edges = edges + edgeCount
         end

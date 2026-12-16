@@ -42,6 +42,7 @@ local command = assert(SlashCmdList.LIBNAVMESH)
 
 local pending
 library.GetPathWaypoints = function(path) return path end
+library.GetPathTime = function() return 5, 0 end
 library.FindPathAsync = function(origin, destination, _, callback, progressCallback)
     pending = { origin = origin, destination = destination, callback = callback, progress = progressCallback }
 end
@@ -90,7 +91,7 @@ local secondLeg = pending
 assert(secondLeg ~= firstLeg)
 clock = 3000
 secondLeg.callback({ secondLeg.origin, secondLeg.destination })
-assert(messages[#messages] == "LibNavMesh path 1: routed 2 legs, 4 points, 64.2 yd planar in 655 ms. Open the World Map to view it.")
+assert(messages[#messages] == "LibNavMesh path 1: routed 2 legs, 4 points, 64.2 yd planar, 10.0 s of travel; found in 655 ms. Open the World Map to view it.")
 command("path dump 1")
 assert(messages[#messages - 8] == "LibNavMesh path 1: 3 input waypoints")
 assert(messages[#messages - 7] == "input 1: 0 10 20")
@@ -124,7 +125,7 @@ command("path add 1 0.1 0.2")
 command("path add 1 0.2 0.3")
 assert(clock == 10000)
 command("path close 2")
-assert(messages[#messages - 1] == "LibNavMesh path 2: routed 1 legs, 2 points, 14.1 yd planar in 125 ms. Open the World Map to view it.")
+assert(messages[#messages - 1] == "LibNavMesh path 2: routed 1 legs, 2 points, 14.1 yd planar, 5.0 s of travel; found in 125 ms. Open the World Map to view it.")
 assert(messages[#messages] == "LibNavMesh path 2: sync search took 125 ms without frame scheduling; 0 coroutine yields.")
 
 local upvalue = support.upvalue

@@ -30,7 +30,7 @@ collectgarbage("collect")
 local emptyMemory = collectgarbage("count")
 local library = support.loadLibrary()
 local core = support.upvalue(library.FindPath, "FindPathCore")
-local cost = library.PathCost.PLANAR_DISTANCE
+local cost = library.PathCost.TRAVEL_TIME
 
 -- Size on disk of the map's tile files and manifest.
 local function fileSize(path)

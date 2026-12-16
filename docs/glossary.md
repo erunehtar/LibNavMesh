@@ -26,9 +26,9 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Leaf**: one triangle of the adaptive layout, either a fine triangle or one of the four triangles of a merged cell. Leaves are the areas the search moves through; each has three sides.
 - **Leaf key**: a number naming one leaf on a map, `tile index * 65,536 + canonical triangle ID` of the leaf's origin (lowest) cell.
 - **Group**: an aligned 2 by 2 block of cells, the unit of the cell map. A group is either inside one merged leaf or made of four fine cells.
-- **Cell map**: the tile field `cellMap`, one 2-byte entry per group (4,096 entries). It tells, for any cell, either the level of the merged leaf covering it, or where its fine group's triangle codes are stored, or that the whole group is absent.
+- **Cell map**: the tile field `cellMap`, one 2-byte entry per group (4,096 entries). It tells, for any cell, either the level and class (ground, swum or deep water) of the merged leaf covering it, or where its fine group's triangle codes are stored, or that the whole group is absent.
 - **Fine record**: 32 bytes in the tile field `fineTriangles` holding the sixteen triangle codes of one fine group; only groups with at least one present triangle get one.
-- **Triangle code**: the 2-byte value of a fine triangle: 0 absent, 1 walkable, 64 or more steep with its uphill direction. Values 2 to 63 are reserved for later terrain classes such as water.
+- **Triangle code**: the 2-byte value of a fine triangle: 0 absent, 1 walkable, 2 swum water, 3 deep water, 64 or more steep with its uphill direction. Values 4 to 63 are reserved.
 
 ## Search Graph
 
@@ -41,7 +41,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 - **Cluster**: a square of 32 by 32 fine cells (about 133 yd), 16 per tile. Every leaf belongs to the cluster containing its origin cell.
 - **Entrance**: a group of neighboring portals on one cluster border, up to 60 yd long, represented by its first portal (the representative); a portal joins only if it and the representative can reach each other by a short path on both sides of the border. Entrances are the nodes of the abstract graph, and each one links the two clusters on either side of its border.
-- **Edge**: a precomputed directed path cost from one entrance of a cluster to another entrance of the same cluster, in eighths of a yard. An edge is omitted when going through a third entrance is barely longer.
+- **Edge**: a precomputed directed path from one entrance of a cluster to another entrance of the same cluster, stored as its straightened length in eighths of a yard, or a length per movement class where the cluster holds both ground and water. An edge is omitted when going through a third entrance is barely longer.
 - **Cluster graph** or **abstract graph**: all entrances and edges of a map. Stored per tile in the `clusterGraph` field; it lets a long route be planned over a few thousand entrances instead of millions of portals.
 - **Hub**: one of the 16 largest groups of entrances on a map that can all reach each other (a strongly connected group), typically a big open region.
 - **Hub mask**: two 16-bit masks per entrance, listing the hubs it can reach and the hubs that can reach it. If the origin reaches a hub that reaches the destination, a route is certain before any search.

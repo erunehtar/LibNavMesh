@@ -345,8 +345,8 @@ Checked on `wowf/1.60.1.71346` (2026-12-14):
 1. **Measure and export.** In game: swim speed, swim depth and the fatigue line against the `deep` bits. Export: `LiquidType` (and `LiquidMaterial` if the client has it) beside the DB2 CSVs.
 2. **Compiler prototype.** Rasterize ADT liquid into the step 1 heightfield: where the liquid is deeper than the swim depth, the liquid surface becomes a swim floor with the liquid's class and the bed below it stops being a floor; shallower water leaves the bed ordinary ground. Magma and slime block. Checked on Lake Everstill, which stormwind-blackrock now crosses on its bed, the Westfall fatigue line, a magma field in Searing Gorge or Burning Steppes, and water under the Redridge docks.
 3. **Format and per-class lengths.** Liquid classes in triangle codes, merged-leaf values and layer pieces; cluster edges with a length per class, and extra edges where the cheapest path depends on the speed ratio. Sized on all maps; the user decides the format.
-4. **Runtime.** Per-query speeds with per-project defaults, costs in seconds per class, the heuristic as straight-line distance over the fastest speed, the public cost criterion, and routes that report time.
-5. **Regenerate and measure** all maps on the four axes and the field budget, and extend fine-mesh validation and the sweeps to liquid classes.
+4. **Runtime (done 2026-12-15, see [Phase 4 Results](#phase-4-results-travel-time)).** Per-query speeds with per-project defaults, costs in seconds per class, the heuristic as straight-line distance over the fastest speed, the public cost criterion, and routes that report time.
+5. **Regenerate and measure (done 2026-12-15, see [Phase 5 Results](#phase-5-results-data-with-water))** all maps on the four axes and the field budget, and extend fine-mesh validation and the sweeps to liquid classes.
 
 The reading and classing part of phase 2 runs since 2026-12-15 with `--swim-depth` (see [navmesh-compiler.md](navmesh-compiler.md#build-and-run)). Every type's cell count matches a separate count of the export, and map 2991's tiles are byte-identical with and without the option, so the four axes are unchanged. Areas in square yards at the measured swim depth of 1.52 yd, over terrain only:
 
@@ -378,9 +378,103 @@ Checked on `wowf/1.60.1.71427` at 1.52 yd:
 
 The compiled data does not change: under `--obstacle-rule surfaces` the option only reports, and tiles 36_49 and 29_48 are byte-identical to the previous compiler's, as is the heightfield dump of 36_49 without the option. The four axes are therefore unchanged.
 
-### Step 2 Open Questions
+### Phase 3 Results: Format and Per-Class Lengths
 
-- Whether the cost of the extra edges for clusters with liquid, and of per-class lengths, is acceptable; measured in phase 3.
+Since 2026-12-15 `--swim-depth` under `--obstacle-rule surfaces` writes water into the tiles. Accepted by the user and read by the runtime since [phase 4](#phase-4-results-travel-time):
+
+- **Triangle codes 2 and 3** are swum and deep water. A triangle takes the class most of its walkable samples have, water on a tie. A triangle on a shore that is steep and partly dry keeps its steep code, since leaving the water there means climbing it: routes can slide into the water but not climb out.
+- **Merged water.** A block of cells wholly of one water class merges whatever its bed, as the surface is flat. Its cell map value is its level plus 8 times its code minus one: 1 to 7 ground, 9 to 15 swum, 17 to 23 deep. Fine records start at 24 instead of 8, with or without `--swim-depth`, so one comparison still tells a merged leaf from a fine group.
+- **Layer pieces need no class:** swum water is always its column's base floor, so it is ground in the format, never a layer.
+- **Gaps and hazards.** Samples of water that ends more than step height above its neighbor, where the client's liquid layer stops or at a waterfall, are masked out, as are samples under a hazard, so no triangle crosses them.
+- **Cluster edges.** The upper bits of a cluster's entrance count, from bit 12, say how its edges are stored: 0 all walked, 1 all swum, 2 all deep, each in today's 3 bytes; 3 walked and swum, 5 bytes: target and walked length as today, then a uint16 swum length; 4 any mix with deep water, 7 bytes, with a uint16 deep length more. Lengths are in eighths of a yard. Where the cheapest path depends on the speeds, several edges share a target, and the runtime takes the cheapest.
+- **Compiled speed ratios.** Edges are searched at run-to-swim ratios of 0.75, 1.48 and 3.0, from aquatic form to a fast mount, and at deep water penalties of 1.5, 4 and 10, and a further edge is kept only where no kept one is within the pruning tolerance of 2 yd plus 3%. On map 2991 the mean excess over the exact cost between entrances of clusters with water is 3.3 to 4.1% at ten ratios from 0.75 to 4; five ratios with a tolerance of 0.5 yd plus 1% give 3.1 to 4.0% for 11% more edges in those clusters. Nearly all of the excess comes from the pruning that clusters without water have too.
+- **Entrances** join only border portals with the same classes on both sides.
+
+One pass of each map, without [Steep Exceptions](#steep-exceptions), which need the phase 4 runtime, against the current data, which holds 1.2 MiB of them:
+
+| Axis | Current data | With water |
+| --- | --- | --- |
+| Initial footprint, Azeroth | 93.8 MiB | 84.4 MiB |
+| Initial footprint, Kalimdor | 123.5 MiB | 111.6 MiB |
+| Initial footprint, 2991 | 4.6 MiB | 4.7 MiB |
+| Disk, Azeroth | 243.9 MiB | 220.9 MiB |
+| Disk, Kalimdor | 317.0 MiB | 288.5 MiB |
+| Disk, 2991 | 11.8 MiB | 11.9 MiB |
+| Disk, all data | 572.7 MiB | 521.3 MiB |
+
+- **Both large maps shrink,** because open water merges where its bed stayed fine: `fineTriangles` falls by 21% on Azeroth and 20% on Kalimdor. The cluster graphs shrink by 1 and 3% despite the longer edges, and grow by 18% on 2991. Search time and memory per query are in [Phase 4 Results](#phase-4-results-travel-time).
+- **Extra edges** are 4.4% of all edges on Azeroth, 4.0% on Kalimdor and 3.7% on 2991.
+- **Limits hold.** The largest cluster has 241 entrances on Azeroth, 446 on Kalimdor, as before, and 179 on 2991, of 512. No sample pair where water ends above its neighbor is left across a tile seam.
+- **Steep shores** are common: 61,308 of 158,234 shore triangles on Azeroth and 62,213 of 206,360 on Kalimdor. [Phase 4](#phase-4-results-travel-time) checks whether they close off water that players do leave on foot.
+- Every tile passes a copy of `tests/validate_tile.lua` adapted to the format.
+
+### Phase 4 Results: Travel Time
+
+Since 2026-12-15 the runtime reads the water and searches by travel time, as described in [Travel Time](path-search.md#travel-time). `FindPath` and `FindPathAsync` take optional speeds, `PathCost.TRAVEL_TIME` replaces `PLANAR_DISTANCE`, and `GetPathTime` returns a route's time and its longest stretch of deep water. The default deep water penalty is 4 (accepted by the user, 2026-12-15).
+
+`tools/benchmarks/measure.lua` on Azeroth (median of 11 warm runs, desktop Lua 5.1), the previous runtime on the data without water against this one on the first pass with water, which lacks the 1.2 MiB of steep exceptions on all maps:
+
+| Axis | Before | With water and time |
+| --- | --- | --- |
+| stormwind-blackrock | 235 ms, 22.74 MiB | 232 ms, 20.01 MiB |
+| stratholme-thandol | 331 ms, 26.51 MiB | 361 ms, 27.22 MiB |
+| plaguelands-stranglethorn | 1,537 ms, 97.12 MiB | 1,690 ms, 92.74 MiB |
+| Initial footprint | 93.7 MiB | 84.6 MiB |
+| Disk, Azeroth | 243.9 MiB | 220.9 MiB |
+
+- **Two routes are slower,** by 9 and 10%, and one takes 3% more memory. The routes themselves differ, and the likely causes, not separated, are the multiplication by a pace at each step, edges with several lengths, and smoothing, which compares times where a segment crosses water.
+- **Speeds change the routes.** On stormwind-blackrock a walker swims 157 yd and takes 791 s, a rider at 14 yd/s goes around and swims 9 yd, and a swimmer at 10 yd/s swims 1,311 yd. Plaguelands-stranglethorn takes a walker 3,101 s.
+- **Near the exact optimum.** Against the flat portal search on map 2991, the routes that swim (85 to 102 of 256 found, up to 500 yd apart) take 0.5 to 1.0% longer in the mean, at most 13%, for a walker, a rider and a fast swimmer. On stormwind-blackrock the flat search finds 784 s against 791 s.
+- **No verification failure** in 4,000 random queries on map 2991, compiled with its steep exceptions.
+
+**Steep shores trap swimmers.** From random water to ground 10 to 60 yd away, 22 of 400 pairs on map 2991 and 53 of 400 on Azeroth have a route into the water and none out of it, and for 28 and 34 more the way out takes over 30 s longer than the way in. Some of the ground may be cliff tops that no route reaches; they were not told apart. The slopes are real: of 4,540 steep shore triangles on map 2991, 63% are steeper than 60 degrees. Measured from the swim floor to the triangle's highest dry sample, 19% rise within step height, 35% within the 2.0 yd or so that a jump out of the water reaches, and 65% higher. Leaving the water over the low ones waits for [Jumps and Drops](#jumps-and-drops), as decided.
+
+### Phase 5 Results: Data With Water
+
+All three maps were compiled in two passes on 2026-12-15 with `--swim-depth 1.52`, which `compile_all_tiles.ps1` now passes, and `data/` holds the result. Against the data and runtime before step 2:
+
+| Axis | Before | Now |
+| --- | --- | --- |
+| stormwind-blackrock | 235 ms, 22.74 MiB | 238 ms, 20.07 MiB |
+| stratholme-thandol | 331 ms, 26.51 MiB | 374 ms, 27.34 MiB |
+| plaguelands-stranglethorn | 1,537 ms, 97.12 MiB | 1,727 ms, 92.97 MiB |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 93.8 / 123.5 / 4.6 MiB | 85.1 / 112.3 / 4.7 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 243.9 / 317.0 / 11.8 MiB | 221.8 / 290.3 / 11.9 MiB |
+
+- **Two routes are 12 to 13% slower to find,** for the reasons given in phase 4, and 2,000 random queries on Azeroth take 46.8 s instead of 38.4 s, partly because 173 more of them have a route. Not tuned yet.
+- **More places are reachable.** Of 10,000 random queries up to 600 yd apart, 7,923 find a route on Azeroth (7,079 before), 7,778 on Kalimdor (7,013) and 3,385 on 2991 (3,343).
+- **Checks.** Every tile passes `tests/validate_tile.lua`, no steep portal pair disagrees with the data, and no route of 12,000 random queries on each large map, or of 14,000 on map 2991, fails verification.
+
+### Straightened Lengths
+
+On foot, Stormwind to Blackrock swam across the lake in Redridge although the bridge is 2.2 s faster. Cluster edges stored the length of the path between portal midpoints, which zigzags from cell to cell, and the route is straightened only after the search has chosen it. The excess depends on the ground: 4% by the lake, whose open water is large cells, and 7% by the bridge, so the search compared 137.4 s with 139.5 s where the finished routes take 132.1 s and 129.9 s.
+
+Since 2026-12-15 the compiler straightens the path of every entrance pair as the runtime's `SmoothPath` does, with the same tests for ground, masked cells, steep triangles, layer pieces and time in water, and stores the length of the result. The data format is unchanged. Two values were tuned with it, on 40 tiles between Stormwind and Blackrock and 257 random routes at each of two speeds, against the fastest route any variant found:
+
+| Edge pruning | Mean excess time | Cluster graph |
+| --- | --- | --- |
+| 2 yd + 3%, zigzag lengths | 0.61% | 1.41 MB |
+| 2 yd + 3% | 0.52% | 1.07 MB |
+| 1 yd + 1%, adopted | 0.26% | 1.59 MB |
+| 0.5 yd + 0.5% | 0.22% | 2.00 MB |
+| 0.25 yd + 0.2% | 0.17% | 2.31 MB |
+
+- **Pruning** at 2 yd plus 3% drops too much once lengths are straight, since a detour through another entrance is then rarely much longer, and the allowances add up along a route.
+- **Swimming counts 1% more than its real time** (`TRAVEL.SWIM_PENALTY`), so that the dry route wins a near tie; reported times leave it out. With straightened lengths that decides the Redridge crossing for the bridge. Penalties of 2 to 5% changed at most 3 of 170 random routes at either speed, so it stays at 1%.
+
+On the whole maps, with the same runtime:
+
+| Axis | Zigzag lengths | Straightened |
+| --- | --- | --- |
+| stormwind-blackrock | 349 ms, 20.07 MiB | 341 ms, 20.64 MiB |
+| stratholme-thandol | 504 ms, 27.34 MiB | 501 ms, 28.72 MiB |
+| plaguelands-stranglethorn | 2,408 ms, 93.10 MiB | 2,269 ms, 85.37 MiB |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 85.0 / 111.8 / 4.9 MiB | 86.2 / 113.4 / 5.0 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 221.8 / 290.3 / 11.9 MiB | 224.4 / 293.5 / 12.1 MiB |
+
+The footprint and disk grow by about 1% because pruning keeps more edges, 10% more on Azeroth. The search's estimate now exceeds the finished route by about 1% instead of 9 to 10%, and straightening adds 12 s to a 17 minute compile. `data/` holds all three maps compiled this way. Every tile passes `tests/validate_tile.lua`, no steep portal pair disagrees with the data, and 10,500 random queries over the three maps find the same number of routes as before, 0.2% faster in total, with no verification failure.
+
+Not solved: smoothing can drop a waypoint but not move one, so a route may still clip water that a small bend would avoid. From Light's Hope Chapel to the Thandol Span it swims 30 yd near worldX 1006, worldY −2889, and no penalty up to 30% changes that. Moving the points where a route enters and leaves water is the next step.
 
 ### Lava and Slime
 
@@ -426,3 +520,7 @@ Drops up to 13 yd are safe for every character and can be compiled as plain one-
 Each flight master becomes a link between the leaves at its position, with an edge per `TaxiPath` route. Flight time is not stored in the data and speed varies along a flight; a model fitted from logged flights, for example a fixed takeoff and landing overhead plus the flown length from `TaxiPathNode` over a cruise speed, or a cost per path segment if speed follows segment length, may avoid measuring every route. Which flight paths a character knows is only visible in game while the flight map is open, so the runtime needs the caller or a recorder to supply the usable nodes. Faction comes from the node data.
 
 Links can make a route cheaper than the straight line, which breaks the current heuristic. Landmark distances computed offline over the graph with every possible link stay admissible for any subset of links. The hearthstone's destination depends on the character's bind point, so it needs its own bound.
+
+## Backlog
+
+- **Cell view in game**: a debug command that draws the cells around the player on the world map, colored by kind (ground, water, steep, absent, layer), so a wrong route can be checked on the spot. It has to stay limited to a small area, since a zone holds far too many cells to draw.

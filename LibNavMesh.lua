@@ -115,17 +115,20 @@ local TILE_TRIANGLES_PER_TYPE = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS -- Tri
 local TILE_GROUPS_PER_AXIS = TILE_CELLS_PER_AXIS / 2 -- Aligned 2-by-2 cell groups per side of a tile; the cell map has one uint16 per group.
 local CELL_MAP_BYTE_COUNT = TILE_GROUPS_PER_AXIS * TILE_GROUPS_PER_AXIS * 2 -- Bytes of a cell map.
 local CELL_MAP_EMPTY = 0 -- Cell map value of a fine group whose triangles are all absent.
-local CELL_MAP_FINE_BASE = 8 -- Cell map values from this up index a fine record; values 1 to 7 are merged leaf levels.
+local CELL_MAP_FINE_BASE = 24 -- Cell map values from this up index a fine record; the values below are merged leaves.
 local FINE_RECORD_BYTES = 32 -- Bytes of a fine record: 16 uint16 triangle codes, (cellZ % 2 * 2 + cellX % 2) * 4 + type.
 local TRIANGLE_ABSENT = 0 -- Fine triangle code: no terrain, or a missing height.
-local TRIANGLE_WALKABLE = 1 -- Fine triangle code: present and not steep. Codes 2 to 63 are reserved and read as absent.
+local TRIANGLE_WALKABLE = 1 -- Fine triangle code: present and not steep. Codes 2 and 3 are water (see SURFACE); 4 to 63 are reserved and read as absent.
 local TRIANGLE_STEEP_BASE = 64 -- Fine triangle codes from this up are steep; the rest is the uphill direction.
 local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square.
 local STEEP_DIRECTION_SIDE = STEEP_DIRECTION_HALF_SIDE * 2 -- Steep direction steps per side of the unit square.
 
--- Walkable surfaces: ground masks and layers (see docs/world-features.md#phase-2-format). One table, since the main chunk is
+-- Walkable surfaces: water classes, ground masks and layers (see docs/world-features.md#phase-2-format). One table, since the main chunk is
 -- near Lua 5.1's limit of 200 locals; functions on the search's hot path copy the fields they read into locals.
 local SURFACE = {
+    DEEP_WATER = 3, -- Triangle code of deep water, where the player fatigues; 2 is other water the player swims in.
+    CELL_MAP_CLASS_STEP = 8, -- Cell map values of merged leaves are level + this * (triangle code - 1), for ground and both kinds of water.
+    CLUSTER_MODE_STEP = 4096, -- The entrance count of a cluster holds its edge mode from this bit up.
     SAMPLES_PER_CELL = 16, -- Raster samples per cell side.
     LAST_SAMPLE = 15, -- Highest sample coordinate within a cell.
     WALK_LINK_RADIUS = 1, -- Samples around a hop's end sample, along each axis, that a leaf walk may link straight to the end.
@@ -194,6 +197,21 @@ for level = 0, 7 do
     ADAPTIVE_LEVEL_ALIGNED[level] = aligned
 end
 
+-- A merged water leaf's cell map value gives its size and alignment directly, as a merged ground leaf's level does.
+for value = SURFACE.CELL_MAP_CLASS_STEP, CELL_MAP_FINE_BASE - 1 do
+    local level = value % SURFACE.CELL_MAP_CLASS_STEP
+    ADAPTIVE_LEVEL_SIZES[value], ADAPTIVE_LEVEL_ALIGNED[value] = ADAPTIVE_LEVEL_SIZES[level], ADAPTIVE_LEVEL_ALIGNED[level]
+end
+
+-- Travel speeds and costs (see docs/player-movement.md)
+local TRAVEL = {
+    -- Speeds in yards per second when the client gives none, by WOW_PROJECT_ID; a project without an entry uses DEFAULT.
+    SPEEDS = { DEFAULT = { GROUND = 7, SWIM = 4.7222218513489 } },
+    SWIM_PENALTY = 1.01, -- Cost of swimming as a multiple of its real time, so that the dry route wins a near tie; reported times leave it out.
+    DEEP_WATER_PENALTY = 4, -- Default cost of swimming in deep water, where the player fatigues, as a multiple of swimming elsewhere.
+    COST_TOLERANCE = 0.000001, -- Relative difference below which two costs count as equal.
+}
+
 -- Terrain sampling and walkability
 local TILE_ENDPOINT_GRID_TOLERANCE = 0.002 -- Grid units a route endpoint may lie outside its tile grid; covers seam gaps from tile origins up to 0.0013 yd off the tile grid.
 local PARALLEL_EPSILON = 0.000000000001 -- Below this, a denominator or slope difference counts as zero.
@@ -247,8 +265,8 @@ local CLUSTER_CELLS = 32 -- Fine cells per side of a search cluster; must match 
 local CLUSTERS_PER_AXIS = TILE_CELLS_PER_AXIS / CLUSTER_CELLS -- Search clusters per side of a tile.
 local CLUSTERS_PER_TILE = CLUSTERS_PER_AXIS * CLUSTERS_PER_AXIS -- Search clusters per tile.
 local CLUSTER_GRAPH_HEADER_BYTES = CLUSTERS_PER_TILE * 4 -- Bytes of a cluster graph's offset table, one uint32 per cluster.
-local CLUSTER_COST_SCALE = 1 / 8 -- Yards per unit of a stored intra-cluster cost.
-local CLUSTER_EDGE_BYTES = 3 -- Bytes of a cluster graph edge: target entrance index + cost * 512, little-endian.
+local CLUSTER_COST_SCALE = 1 / 8 -- Yards per unit of a stored intra-cluster length.
+local CLUSTER_EDGE_BYTES = { [0] = 3, 3, 3, 5, 7 } -- Bytes of an edge by edge mode: all walked, all swum, all deep, walked and swum, any mix with deep.
 local CLUSTER_HUB_BITS = 16 -- Reachability hubs recorded per cluster entrance.
 
 -- Segment walkability and path smoothing
@@ -297,8 +315,14 @@ local PATH_OVERLAY = {
 --- Route optimization criteria for FindPath.
 --- @enum LibNavMesh.PathCost
 LibNavMesh.PathCost = {
-    PLANAR_DISTANCE = "PLANAR_DISTANCE",
+    TRAVEL_TIME = "TRAVEL_TIME",
 }
+
+--- Travel speeds of one query. A field left out takes the player's current speed, or the default penalty.
+--- @class LibNavMesh.TravelSpeeds
+--- @field groundSpeed number? Yards per second on the ground.
+--- @field swimSpeed number? Yards per second in water the player swims in.
+--- @field deepWaterPenalty number? Cost of deep water, where the player fatigues, as a multiple of swimming elsewhere; at least 1.
 
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
 LibNavMesh.DEBUG = false
@@ -318,9 +342,9 @@ LibNavMesh.DEBUG = false
 --- @field tileX integer Export filename's second tile coordinate.
 --- @field originX number Exported terrain X coordinate at grid origin.
 --- @field originZ number Exported terrain Z coordinate at grid origin.
---- @field cellMap string One little-endian uint16 per 2-by-2 cell group: a merged leaf level, or the group's fine record.
+--- @field cellMap string One little-endian uint16 per 2-by-2 cell group: a merged leaf's level and class, or the group's fine record.
 --- @field fineTriangles string Fine records of 16 little-endian uint16 triangle codes.
---- @field clusterGraph string? Packed cluster entrances and intra-cluster costs for hierarchical search.
+--- @field clusterGraph string? Packed cluster entrances and intra-cluster lengths for hierarchical search.
 --- @field groupExtras string? Per extended record: four uint16 ground mask numbers, then four uint16 layer cell numbers.
 --- @field groundMasks string? Ground masks of 33 bytes: walkable samples at terrain level, then the open sides of the triangles.
 --- @field layerCells string? Layer cells of 10 bytes: cell, first piece, piece count, first link and link count.
@@ -374,10 +398,10 @@ local function GetAdaptiveCell(tile, cellX, cellZ)
         return 0, cellX, cellZ, 1
     end
     local aligned = ADAPTIVE_LEVEL_ALIGNED[level]
-    return level, aligned[cellX], aligned[cellZ], ADAPTIVE_LEVEL_SIZES[level]
+    return level % SURFACE.CELL_MAP_CLASS_STEP, aligned[cellX], aligned[cellZ], ADAPTIVE_LEVEL_SIZES[level]
 end
 
---- Return the code of a leaf triangle: TRIANGLE_WALKABLE for a merged leaf, its stored code for a fine one.
+--- Return the code of a leaf triangle: the ground or water code of a merged leaf, the stored code of a fine one.
 --- @param tile LibNavMesh.CompiledTile Compiled tile.
 --- @param triangleID integer Canonical triangle ID.
 --- @return integer? code Triangle code, or nil when the ID lies inside a merged leaf without naming it.
@@ -402,7 +426,7 @@ local function GetLeafCode(tile, triangleID)
     if cellX % size ~= 0 or cellZ % size ~= 0 then
         return nil
     end
-    return TRIANGLE_WALKABLE
+    return TRIANGLE_WALKABLE + (value - value % SURFACE.CELL_MAP_CLASS_STEP) / SURFACE.CELL_MAP_CLASS_STEP
 end
 
 --- Return the uphill direction of a steep triangle code, as a gradient whose length is not meaningful.
@@ -562,16 +586,39 @@ end
 --- Opaque handle identifying a calculated path.
 --- @class LibNavMesh.PathHandle
 
---- Maps each path handle to its waypoint list without keeping the handle alive.
-local pathWaypoints = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.PathHandle, LibNavMesh.Waypoints>
+--- A calculated path behind its handle.
+--- @class LibNavMesh.PathRecord
+--- @field waypoints LibNavMesh.Waypoints Ordered route points, which the caller may edit.
+--- @field seconds number Travel time of the path as found.
+--- @field deepWaterSeconds number Longest single stretch of deep water of the path as found.
+
+--- Maps each path handle to its record without keeping the handle alive.
+local pathRecords = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.PathHandle, LibNavMesh.PathRecord>
 
 --- Create a handle for a route's waypoint list.
 --- @param waypoints LibNavMesh.Waypoints Ordered route points.
+--- @param seconds number Travel time.
+--- @param deepWaterSeconds number Longest single stretch of deep water.
 --- @return LibNavMesh.PathHandle handle Opaque route handle.
-local function CreatePathHandle(waypoints)
+local function CreatePathHandle(waypoints, seconds, deepWaterSeconds)
     local handle = {} --- @type LibNavMesh.PathHandle
-    pathWaypoints[handle] = waypoints
+    pathRecords[handle] = { waypoints = waypoints, seconds = seconds, deepWaterSeconds = deepWaterSeconds }
     return handle
+end
+
+--- Return how long a calculated path takes to travel at the speeds it was searched with, and its longest single stretch of
+--- deep water. Deep water counts at the plain swim speed here: its penalty only steers the search. Fatigue kills after about
+--- a minute in deep water, so a caller may warn about a long stretch. Editing the waypoints does not update either time.
+--- @param path LibNavMesh.PathHandle Path returned by FindPath.
+--- @return number? seconds Travel time, or nil for an invalid handle.
+--- @return number|"INVALID_ARGUMENT" deepWaterSeconds Longest stretch of deep water, zero without any; or the failure code.
+--- @return string? message Diagnostic failure message.
+function LibNavMesh.GetPathTime(path)
+    local record = pathRecords[path]
+    if not record then
+        return nil, "INVALID_ARGUMENT", "path handle is unknown"
+    end
+    return record.seconds, record.deepWaterSeconds
 end
 
 --- Return the actual mutable waypoint list for a calculated path.
@@ -580,11 +627,11 @@ end
 --- @return "INVALID_ARGUMENT"? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 function LibNavMesh.GetPathWaypoints(path)
-    local waypoints = pathWaypoints[path]
-    if not waypoints then
+    local record = pathRecords[path]
+    if not record then
         return nil, "INVALID_ARGUMENT", "path handle is unknown"
     end
-    return waypoints
+    return record.waypoints
 end
 
 --- Stable error codes returned by destination-setting calls.
@@ -669,10 +716,11 @@ end
 --- @return "INVALID_ARGUMENT"? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 local function SnapshotPathForDisplay(path)
-    local waypoints = pathWaypoints[path]
-    if not waypoints then
+    local record = pathRecords[path]
+    if not record then
         return nil, "INVALID_ARGUMENT", "path handle is unknown"
     end
+    local waypoints = record.waypoints
 
     -- Count keys explicitly so holes and non-array entries cannot be hidden by Lua's length operator.
     local count = 0
@@ -1495,7 +1543,7 @@ function Surface.FindLink(tile, cellX, cellZ, source, direction, target)
     end
     local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
     local packed = direction + target * 8
-    local layerLinks = tile.layerLinks
+    local layerLinks = tile.layerLinks --[[@as string]]
     for linkIndex = firstLink, firstLink + linkCount - 1 do
         local offset = linkIndex * SURFACE.LAYER_LINK_BYTES
         local linkSource, low, high = byte(layerLinks, offset + 1, offset + 3)
@@ -1560,11 +1608,11 @@ function Surface.RegisterLinkPortal(context, tile, tileIndex, cellX, cellZ, link
     local ownerTile, ownerTileIndex, ownerCellX, ownerCellZ, ownerIndex = tile, tileIndex, cellX, cellZ, linkIndex
     local ownerLeafKey, otherLeafKey = sourceLeafKey, targetLeafKey
     if source < SURFACE.NODE_BASE or (target >= SURFACE.NODE_BASE and targetLeafKey < sourceLeafKey) then
-        ownerIndex = Surface.FindLink(targetTile, targetCellX, targetCellZ, target, SURFACE.LINK_REVERSE[direction], source)
-        if not ownerIndex then
+        local reverseIndex = Surface.FindLink(targetTile, targetCellX, targetCellZ, target, SURFACE.LINK_REVERSE[direction], source)
+        if not reverseIndex then
             return nil
         end
-        ownerTile, ownerTileIndex, ownerCellX, ownerCellZ = targetTile, targetTileIndex, targetCellX, targetCellZ
+        ownerTile, ownerTileIndex, ownerCellX, ownerCellZ, ownerIndex = targetTile, targetTileIndex, targetCellX, targetCellZ, reverseIndex
         ownerLeafKey, otherLeafKey = targetLeafKey, sourceLeafKey
     end
     local portalKey = SURFACE.LINK_PORTAL_BASE + ownerTileIndex * SURFACE.LINK_PORTAL_TILE_SLOTS + ownerIndex
@@ -1633,7 +1681,7 @@ function Surface.GetMajorPiece(context, leafKey)
         return nil
     end
 
-    local data, offset = tile.groundMasks, (maskNumber - 1) * SURFACE.GROUND_MASK_BYTES
+    local data, offset = tile.groundMasks --[[@as string]], (maskNumber - 1) * SURFACE.GROUND_MASK_BYTES
     local side, sampleTriangle = SURFACE.SAMPLES_PER_CELL, SURFACE.SAMPLE_TRIANGLE
     local pieceOf, stack = {}, {}
     local best, bestSize = nil, 0
@@ -2023,7 +2071,7 @@ function Surface.GetLeafExceptions(context, leafKey, leaf)
     local triangleID = leafKey % TILE_TRIANGLE_SLOTS
     local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
     local tile = context.tiles[tileIndex]
-    local data, offset = tile.steepExceptions, leaf[7]
+    local data, offset = tile.steepExceptions --[[@as string]], leaf[7]
     local walkable = {}
     for index = 0, byte(data, offset + 1) - 1 do
         local from, to = byte(data, offset + 2 + index * 2, offset + 3 + index * 2)
@@ -2238,7 +2286,7 @@ function Surface.IsLayerSegmentWalkable(context, startX, startY, endX, endY, sta
             end
         else
             -- Cross into the neighboring cell through a link of this piece, in this direction, to a piece holding the sample.
-            local layerLinks = tile.layerLinks
+            local layerLinks = tile.layerLinks --[[@as string]]
             local nextTile, nextTileIndex, nextNode
             for linkIndex = firstLink, firstLink + linkCount - 1 do
                 local offset = linkIndex * SURFACE.LAYER_LINK_BYTES
@@ -2319,7 +2367,7 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
                             local x = (gridX - leafX * 2) / size
                             local z = (gridZ - leafZ * 2) / size
                             local code = GetTriangleWeights(x, z, pattern[1], pattern[2], pattern[3]) ~= nil and GetLeafCode(tile, triangleID)
-                            if code and (code == TRIANGLE_WALKABLE or code >= TRIANGLE_STEEP_BASE) then
+                            if code and code ~= TRIANGLE_ABSENT and (code <= SURFACE.DEEP_WATER or code >= TRIANGLE_STEEP_BASE) then
                                 local deltaX = gridX - (leafX * 2 + FIND_PATH_CENTROID_X_SUM[triangleType + 1] / 3 * size)
                                 local deltaZ = gridZ - (leafZ * 2 + FIND_PATH_CENTROID_Z_SUM[triangleType + 1] / 3 * size)
                                 local distance = deltaX * deltaX + deltaZ * deltaZ
@@ -2493,7 +2541,7 @@ local function LocateEndpoint(context, tile, worldPosition)
                         for triangleType = 0, 3 do
                             local nearbyTriangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
                             local code = GetLeafCode(nearbyTile, nearbyTriangleID)
-                            if code and (code == TRIANGLE_WALKABLE or code >= TRIANGLE_STEEP_BASE) then
+                            if code and code ~= TRIANGLE_ABSENT and (code <= SURFACE.DEEP_WATER or code >= TRIANGLE_STEEP_BASE) then
                                 local leafKey = nearbyTileIndex * TILE_TRIANGLE_SLOTS + nearbyTriangleID
                                 if nearbyMask > 0 then
                                     -- A masked triangle is reached at the samples of its largest piece.
@@ -2641,8 +2689,8 @@ end
 --- An array rather than named fields: thousands are created per query, and an array part is smaller and faster to read than a hash part.
 --- @class LibNavMesh.SearchLeaf
 --- @field [1] integer Global cluster index of the leaf.
---- @field [2] boolean Whether uphill movement across the leaf is blocked.
---- @field [3] number Uphill direction along exported X, of no meaningful length; zero unless steep, the only case it is read.
+--- @field [2] number Cost of crossing the leaf, in seconds per yard.
+--- @field [3] number|false Uphill direction along exported X, of no meaningful length, on a steep leaf, which blocks uphill movement; else false.
 --- @field [4] number Uphill direction along exported Z; zero unless steep.
 --- @field [5] integer|false Index of the leaf's first portal in the query's portal list, or false until its portals are enumerated.
 --- @field [6] integer Number of portals on the leaf's sides.
@@ -2667,6 +2715,9 @@ end
 --- @field entranceClusterB table<integer, integer|false> Cluster of the leaf across the entrance portal, or false off the map, by portal key.
 --- @field endpoints table<integer, LibNavMesh.SearchEndpoint> Route origin and destination by pseudo-node key.
 --- @field destination LibNavMesh.WorldPosition Route destination, for progress reports.
+--- @field paces number[] Cost of movement in seconds per yard, by triangle code: 1 ground, 2 swum water, 3 deep water with its penalty.
+--- @field fastestPace number Lowest of the paces, which no route beats.
+--- @field travel LibNavMesh.RouteTravel? Set while the finished route is measured: segment walks then add their lengths to it.
 --- @field expanded integer Nodes expanded so far by every search of the query.
 --- @field sliced boolean Whether to yield periodically.
 --- @field reportProgress boolean? Whether yields carry progress data.
@@ -2681,9 +2732,9 @@ local function GetSearchLeaf(context, leafKey)
         return leaf
     end
 
-    -- A layer piece is walkable by its slope, so it is never steep; its key comes only from a link or an endpoint.
+    -- A layer piece is walkable by its slope, so it is never steep, and it is never water; its key comes only from a link or an endpoint.
     if leafKey >= SURFACE.PIECE_LEAF_BASE then
-        leaf = { Surface.GetLeafCluster(leafKey), false, 0, 0, false, 0 }
+        leaf = { Surface.GetLeafCluster(leafKey), context.paces[TRIANGLE_WALKABLE], false, 0, false, 0 }
         context.leaves[leafKey] = leaf
         return leaf
     end
@@ -2691,16 +2742,15 @@ local function GetSearchLeaf(context, leafKey)
     local triangleID = leafKey % TILE_TRIANGLE_SLOTS
     local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
     local tile = context.tiles[tileIndex]
-    -- The compiler merges only walkable cells, so a merged leaf is never steep and its gradient is never read.
     local code = GetLeafCode(tile, triangleID)
-    local steep = false
-    local gradientX, gradientZ = 0, 0
-    if code ~= TRIANGLE_WALKABLE then
+    local pace = code and context.paces[code]
+    local gradientX, gradientZ = false, 0 --- @type number|false, number
+    if not pace then
         if not code or code < TRIANGLE_STEEP_BASE then
             context.leaves[leafKey] = false
             return false
         end
-        steep = true
+        pace = context.paces[TRIANGLE_WALKABLE]
         gradientX, gradientZ = DecodeSteepDirection(code)
     end
     local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
@@ -2709,13 +2759,13 @@ local function GetSearchLeaf(context, leafKey)
     local clusterX, clusterZ = leafX % CLUSTER_CELLS, leafZ % CLUSTER_CELLS
     leaf = {
         tileIndex * CLUSTERS_PER_TILE + (leafZ - clusterZ) / CLUSTER_CELLS * CLUSTERS_PER_AXIS + (leafX - clusterX) / CLUSTER_CELLS,
-        steep,
+        pace,
         gradientX,
         gradientZ,
         false,
         0,
     }
-    local exceptions = steep and tile.steepExceptions
+    local exceptions = gradientX and tile.steepExceptions
     if exceptions then
         leaf[7] = Surface.FindSteepExceptions(exceptions, triangleID) or nil
     end
@@ -2922,7 +2972,7 @@ local function CollectSearchPortals(context, leafKey, leaf)
     -- The triangle's links to layer pieces, in its own cell or a neighboring one.
     if layerNumber > 0 then
         local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
-        local layerLinks = tile.layerLinks
+        local layerLinks = tile.layerLinks --[[@as string]]
         for linkIndex = firstLink, firstLink + linkCount - 1 do
             if byte(layerLinks, linkIndex * SURFACE.LAYER_LINK_BYTES + 1) == triangleType then
                 local portalKey = Surface.RegisterLinkPortal(context, tile, tileIndex, leafX, leafZ, linkIndex, leafKey)
@@ -2951,7 +3001,7 @@ function Surface.CollectPiecePortals(context, leafKey, leaf)
     local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
     if layerNumber > 0 then
         local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
-        local layerLinks = tile.layerLinks
+        local layerLinks = tile.layerLinks --[[@as string]]
         for linkIndex = firstLink, firstLink + linkCount - 1 do
             if byte(layerLinks, linkIndex * SURFACE.LAYER_LINK_BYTES + 1) == node then
                 local portalKey = Surface.RegisterLinkPortal(context, tile, tileIndex, cellX, cellZ, linkIndex, leafKey)
@@ -3082,13 +3132,13 @@ end
 --- @param reverse boolean Whether to search incoming moves.
 --- @param source integer Source node: a portal key or an endpoint pseudo-node key.
 --- @param target integer? Node at which to stop, or nil to search the whole cluster.
---- @return table<integer, number> distance Cost of every reached node, negated once the node is expanded; a search without a target expands every node it reaches.
+--- @return table<integer, number> distance Cost in seconds of every reached node, negated once the node is expanded; a search without a target expands every node it reaches.
 --- @return table<integer, integer> parent Previous node of every reached node.
 local function SearchPortalGraph(context, cluster, reverse, source, target)
     local portalX, portalY = context.portalX, context.portalY
     local portalA, portalB, portalList, portalListSide = context.portalA, context.portalB, context.portalList, context.portalListSide
     local linkPortalBase, linkEnteredSide = SURFACE.LINK_PORTAL_BASE, SURFACE.LINK_ENTERED_SIDE
-    local endpoints = context.endpoints
+    local endpoints, fastestPace = context.endpoints, context.fastestPace
     local targetEndpoint = target and endpoints[target]
     local targetX, targetY
     if target then
@@ -3113,7 +3163,7 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
             local score = cost
             if targetX then
                 local deltaX, deltaY = targetX - nodeX, targetY - nodeY
-                score = cost + sqrt(deltaX * deltaX + deltaY * deltaY)
+                score = cost + sqrt(deltaX * deltaX + deltaY * deltaY) * fastestPace
             end
             heapSize = PushFindPathHeap(heap, scores, heapSize, node, score)
         end
@@ -3131,10 +3181,10 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
             first = leaf[5] --[[@as integer]]
         end
 
-        local steep, gradientX, gradientZ = leaf[2], leaf[3], leaf[4]
+        local pace, gradientX, gradientZ = leaf[2], leaf[3], leaf[4]
         -- On a steep leaf, a listed exception overrides the steep rule between two portals, and a move from an endpoint is tested exactly.
-        local exceptions, fromEndpoint = nil, steep and enteredSide == 0
-        if steep and leaf[7] and enteredSide ~= 0 then
+        local exceptions, fromEndpoint = nil, gradientX and enteredSide == 0
+        if gradientX and leaf[7] and enteredSide ~= 0 then
             exceptions = leaf[8] or Surface.GetLeafExceptions(context, leafKey, leaf)
         end
         for index = first, first + leaf[6] - 1 do
@@ -3143,8 +3193,11 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
             if portalListSide[index] ~= enteredSide and not (known and known < 0) then
                 local nodeX, nodeY = portalX[node], portalY[node]
                 local deltaX, deltaY = nodeX - currentX, nodeY - currentY
-                local uphill = gradientX * deltaY + gradientZ * deltaX
-                local permitted = not steep or (reverse and uphill >= 0 or not reverse and uphill <= 0)
+                local permitted = true
+                if gradientX then
+                    local uphill = gradientX * deltaY + gradientZ * deltaX
+                    permitted = reverse and uphill >= 0 or not reverse and uphill <= 0
+                end
                 if exceptions then
                     local slots = exceptions[2]
                     local fromSlot, toSlot = slots[current], slots[node]
@@ -3163,13 +3216,13 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
                     end
                 end
                 if permitted then
-                    local cost = currentCost + sqrt(deltaX * deltaX + deltaY * deltaY)
+                    local cost = currentCost + sqrt(deltaX * deltaX + deltaY * deltaY) * pace
                     if not known or cost < known then
                         distance[node], parent[node] = cost, current
                         local score = cost
                         if targetX then
                             local remainingX, remainingY = targetX - nodeX, targetY - nodeY
-                            score = cost + sqrt(remainingX * remainingX + remainingY * remainingY)
+                            score = cost + sqrt(remainingX * remainingX + remainingY * remainingY) * fastestPace
                         end
 
                         -- Push onto the heap, as PushFindPathHeap does: sift up from the new last slot.
@@ -3191,10 +3244,10 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
                 end
             end
         end
-        if targetEndpoint and targetEndpoint.leafKey == leafKey then
+        if targetEndpoint and targetEndpoint.leafKey == leafKey then --- @cast target -nil
             local deltaX, deltaY = targetX - currentX, targetY - currentY
-            local permitted = not steep
-            if steep then
+            local permitted = true
+            if gradientX then
                 if reverse then
                     permitted = Surface.IsLeafHopWalkable(context, leafKey, target, current)
                 else
@@ -3202,7 +3255,7 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
                 end
             end
             if permitted then
-                Relax(target, targetX, targetY, sqrt(deltaX * deltaX + deltaY * deltaY))
+                Relax(target, targetX, targetY, sqrt(deltaX * deltaX + deltaY * deltaY) * pace)
             end
         end
     end
@@ -3310,6 +3363,7 @@ end
 --- @field indexOf table<integer, integer> Entrance index by portal key.
 --- @field rows integer[] Zero-based byte offset of each entrance's edge list.
 --- @field maskOffset integer Zero-based byte offset of the entrances' hub mask pairs.
+--- @field mode integer Edge mode: 0 all walked, 1 all swum, 2 all deep, 3 walked and swum, 4 any mix with deep water.
 --- @field inHub boolean[]? Whether each entrance belongs to a hub, decoded on first use.
 
 -- Decoded cluster graph blocks by tile and local cluster index.
@@ -3334,12 +3388,14 @@ local function GetClusterBlock(tiles, cluster)
     local block = tileBlocks[localCluster]
     if not block then
         -- Decoded inline: blocks are decoded on first use during the search, so call overhead per field adds up.
-        -- The graph starts with a uint32 offset per cluster; a block holds its entrance count (uint16), the entrance keys
+        -- The graph starts with a uint32 offset per cluster; a block holds its entrance count and edge mode (uint16), the entrance keys
         -- (uint32 each), the hub mask pairs (two uint16 each), then each entrance's edge count (uint16) and edges.
         local byte1, byte2, byte3, byte4 = byte(data, localCluster * 4 + 1, localCluster * 4 + 4)
         local offset = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
         local low, high = byte(data, offset + 1, offset + 2)
-        local count = low + high * 256
+        local count = (low + high * 256) % SURFACE.CLUSTER_MODE_STEP
+        local mode = (low + high * 256 - count) / SURFACE.CLUSTER_MODE_STEP
+        local edgeBytes = CLUSTER_EDGE_BYTES[mode]
         offset = offset + 2
         local keys, indexOf, rows = {}, {}, {}
         for index = 1, count do
@@ -3353,9 +3409,9 @@ local function GetClusterBlock(tiles, cluster)
         for index = 1, count do
             rows[index] = offset
             low, high = byte(data, offset + 1, offset + 2)
-            offset = offset + 2 + (low + high * 256) * CLUSTER_EDGE_BYTES
+            offset = offset + 2 + (low + high * 256) * edgeBytes
         end
-        block = { data = data, keys = keys, indexOf = indexOf, rows = rows, maskOffset = maskOffset }
+        block = { data = data, keys = keys, indexOf = indexOf, rows = rows, maskOffset = maskOffset, mode = mode }
         tileBlocks[localCluster] = block
     end
     return block
@@ -3396,11 +3452,16 @@ end
 --- @param avoidHubs boolean Whether to skip hub entrances, which no route can use when no hub links the endpoints.
 --- @return integer[]? hops Nodes from the origin to the destination, or nil if the cluster graph has no route.
 --- @return integer[]? hopClusters Cluster in which each hop is walked, indexed by the hop's end.
+--- @return table<integer, number>? distance Cost from the origin to each hop, negated except the destination's.
 local function SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination, avoidHubs)
     local tiles, destination = context.tiles, context.destination
     local destinationX, destinationY = destination.worldX, destination.worldY
     local portalX, portalY = context.portalX, context.portalY
     local entranceClusterA, entranceClusterB = context.entranceClusterA, context.entranceClusterB
+    -- Seconds per stored unit of an edge's first length, by edge mode, and of the swum and deep lengths after it in a mixed cluster.
+    local fastestPace, paces = context.fastestPace, context.paces
+    local groundScale, swimScale, deepScale = paces[1] * CLUSTER_COST_SCALE, paces[2] * CLUSTER_COST_SCALE, paces[3] * CLUSTER_COST_SCALE
+    local edgeScales = { [0] = groundScale, swimScale, deepScale, groundScale, groundScale }
     -- An expanded node's cost is stored negated, which marks it closed, as in SearchPortalGraph.
     local distance, parent, parentCluster = { [FIND_PATH_ORIGIN] = 0 }, {}, {}
     local blocks = {} --- @type table<integer, LibNavMesh.ClusterBlock|false> Blocks by cluster, or false without a cluster graph.
@@ -3425,7 +3486,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
         end
         distance[node], parent[node], parentCluster[node] = cost, current, cluster
         local deltaX, deltaY = destination.worldX - nodeX, destination.worldY - nodeY
-        heapSize = PushFindPathHeap(heap, scores, heapSize, node, cost + sqrt(deltaX * deltaX + deltaY * deltaY))
+        heapSize = PushFindPathHeap(heap, scores, heapSize, node, cost + sqrt(deltaX * deltaX + deltaY * deltaY) * fastestPace)
     end
 
     while true do
@@ -3494,15 +3555,23 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                         local inHub = avoidHubs and GetClusterBlockInHub(block)
                         local offset = block.rows[index]
                         local countLow, countHigh = byte(data, offset + 1, offset + 2)
-                        for edgeOffset = offset + 2, offset + (countLow + countHigh * 256) * CLUSTER_EDGE_BYTES - 1, CLUSTER_EDGE_BYTES do
-                            -- The low 9 bits are the target index and the high 15 bits the cost.
+                        local edgeBytes, edgeScale = CLUSTER_EDGE_BYTES[block.mode], edgeScales[block.mode]
+                        for edgeOffset = offset + 2, offset + (countLow + countHigh * 256) * edgeBytes + 1, edgeBytes do
+                            -- The low 9 bits are the target index and the high 15 bits the first length; several edges may share a target.
                             local low, middle, high = byte(data, edgeOffset + 1, edgeOffset + 3)
                             local middleBit = middle % 2
                             local target = low + middleBit * 256 + 1
                             local node = keys[target]
                             local known = distance[node]
                             if not (known and known < 0) and not (inHub and inHub[target]) then
-                                local cost = currentCost + ((middle - middleBit) / 2 + high * 128) * CLUSTER_COST_SCALE
+                                local cost = currentCost + ((middle - middleBit) / 2 + high * 128) * edgeScale
+                                if edgeBytes > 3 then
+                                    local swimLow, swimHigh, deepLow, deepHigh = byte(data, edgeOffset + 4, edgeOffset + edgeBytes)
+                                    cost = cost + (swimLow + swimHigh * 256) * swimScale
+                                    if deepLow then
+                                        cost = cost + (deepLow + deepHigh * 256) * deepScale
+                                    end
+                                end
                                 if not known or cost < known then
                                     -- A portal search may have set the midpoint without the clusters, which the expansion needs.
                                     local nodeX, nodeY --- @type number?, number?
@@ -3514,7 +3583,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                                     if nodeX then
                                         distance[node], parent[node], parentCluster[node] = cost, current, cluster
                                         local deltaX, deltaY = destinationX - nodeX, destinationY - nodeY
-                                        local score = cost + sqrt(deltaX * deltaX + deltaY * deltaY)
+                                        local score = cost + sqrt(deltaX * deltaX + deltaY * deltaY) * fastestPace
 
                                         -- Push onto the heap, as PushFindPathHeap does: sift up from the new last slot.
                                         heapSize = heapSize + 1
@@ -3558,7 +3627,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     for index = 1, floor(count / 2) do
         hops[index], hops[count - index + 1] = hops[count - index + 1], hops[index]
     end
-    return hops, parentCluster
+    return hops, parentCluster, distance
 end
 
 --- Return the registered tile containing a world position, looked up by tile index without building a string key.
@@ -3583,14 +3652,17 @@ end
 --- @param endX number Segment end on the vertical-on-map axis.
 --- @param endY number Segment end on the horizontal-on-map axis.
 --- @return boolean walkable Whether the whole segment is allowed.
+--- @return number? cost Cost of walking it, in seconds, when it is allowed.
 local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
     local tiles, leaves = context.tiles, context.leaves
     local groupExtraBytes, groundMaskBytes, samplesPerGridStep = SURFACE.GROUP_EXTRA_BYTES, SURFACE.GROUND_MASK_BYTES, SURFACE.SAMPLES_PER_GRID_STEP
     local deltaX, deltaY = endX - startX, endY - startY
     local length = sqrt(deltaX * deltaX + deltaY * deltaY)
     if length < PATH_SMOOTH_PROBE_STEP then
-        return true
+        return true, 0
     end
+    local travel = context.travel
+    local cost = 0 -- Sum of each piece's fraction of the segment * its pace.
 
     local probeStep = PATH_SMOOTH_PROBE_STEP / length
     local crossingTolerance = PATH_SMOOTH_CROSSING_TOLERANCE / length
@@ -3613,7 +3685,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             tile = GetTileAtWorldPosition(tiles, worldX, worldY)
             if not tile then
                 -- Off the loaded tiles; allowed only for a vanishing remainder at the segment's end.
-                return (1 - progress) * length < PATH_SMOOTH_EDGE_TOLERANCE
+                return (1 - progress) * length < PATH_SMOOTH_EDGE_TOLERANCE, cost * length
             end
             gridX, gridZ = (worldY - tile.originX) / TILE_GRID_STEP, (worldX - tile.originZ) / TILE_GRID_STEP
             local last = TILE_GRID_LAST
@@ -3654,7 +3726,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             end
             if enter > progress and (min(enter, 1) - progress) * length <= PATH_SMOOTH_SEAM_TOLERANCE * TILE_GRID_STEP then
                 if enter >= 1 - crossingTolerance then
-                    return true
+                    return true, cost * length
                 end
                 progress = enter
                 probe = min(1, progress + probeStep)
@@ -3756,6 +3828,8 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
         for index = 1, count do
             local pieceStop = index == count and pieceEnd or index == 1 and crossingA or crossingB
             local middle = (pieceStart + pieceStop) / 2 - probe
+            local fraction = pieceStop - pieceStart
+            local pace, paceKey = 0, 0
             pieceStart = pieceStop
             local x, z = offsetX + middle * slopeX, offsetZ + middle * slopeZ
             -- Triangle types 0 to 3 lie toward +x, +z, -x and -z of the leaf center; a piece on a diagonal is checked against both triangles.
@@ -3778,10 +3852,16 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                     if leaf == nil then
                         leaf = GetSearchLeaf(context, leafKey)
                     end
-                    if not leaf or (leaf[2] and leaf[3] * deltaY + leaf[4] * deltaX > 0) then
+                    local gradientX = leaf and leaf[3]
+                    if not leaf or (gradientX and gradientX * deltaY + leaf[4] * deltaX > 0) then
                         return false
                     end
+                    pace, paceKey = leaf[2], leafKey
                 end
+            end
+            cost = cost + fraction * pace
+            if travel then
+                Surface.AddTravel(travel, GetLeafCode(tile, paceKey % TILE_TRIANGLE_SLOTS) --[[@as integer]], fraction * length)
             end
         end
 
@@ -3800,7 +3880,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
         end
         progress = pieceEnd
     end
-    return true
+    return true, cost * length
 end
 
 --- Test whether a straight segment is walkable, treating a segment that lies on a leaf boundary as touching both sides.
@@ -3811,30 +3891,91 @@ end
 --- @param endX number Segment end on the vertical-on-map axis.
 --- @param endY number Segment end on the horizontal-on-map axis.
 --- @return boolean walkable Whether the whole segment is allowed.
+--- @return number? cost Cost of walking it, in seconds, when it is allowed.
 local function IsSegmentWalkable(context, startX, startY, endX, endY)
-    if not IsSegmentInteriorWalkable(context, startX, startY, endX, endY) then
+    local walkable, cost = IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
+    if not walkable then
         return false
     end
 
     local tile = GetTileAtWorldPosition(context.tiles, startX, startY)
     if not tile then
-        return true
+        return true, cost
     end
-    local offset = PATH_BOUNDARY_OFFSET
+    local offset, travel = PATH_BOUNDARY_OFFSET, context.travel
     if abs(endX - startX) <= PATH_BOUNDARY_TOLERANCE then
         local half = (startX - tile.originZ) / TILE_GRID_STEP / 2
         if abs(half - floor(half + 0.5)) * 2 * TILE_GRID_STEP <= PATH_BOUNDARY_TOLERANCE then
-            return IsSegmentInteriorWalkable(context, startX + offset, startY, endX + offset, endY)
+            context.travel = nil -- The segment itself is measured; its two sides are only checked.
+            walkable = IsSegmentInteriorWalkable(context, startX + offset, startY, endX + offset, endY)
                 and IsSegmentInteriorWalkable(context, startX - offset, startY, endX - offset, endY)
+            context.travel = travel
         end
     elseif abs(endY - startY) <= PATH_BOUNDARY_TOLERANCE then
         local half = (startY - tile.originX) / TILE_GRID_STEP / 2
         if abs(half - floor(half + 0.5)) * 2 * TILE_GRID_STEP <= PATH_BOUNDARY_TOLERANCE then
-            return IsSegmentInteriorWalkable(context, startX, startY + offset, endX, endY + offset)
+            context.travel = nil
+            walkable = IsSegmentInteriorWalkable(context, startX, startY + offset, endX, endY + offset)
                 and IsSegmentInteriorWalkable(context, startX, startY - offset, endX, endY - offset)
+            context.travel = travel
         end
     end
-    return true
+    return walkable, cost
+end
+
+--- Lengths of a finished route by movement class, as the segment walks add them.
+--- @class LibNavMesh.RouteTravel
+--- @field walked number Yards walked.
+--- @field swum number Yards swum, deep water included.
+--- @field deep number Yards of deep water since the last piece of another class.
+--- @field longestDeep number Yards of the longest stretch of deep water.
+
+--- Add a piece of a route to its measured lengths.
+--- @param travel LibNavMesh.RouteTravel Lengths so far.
+--- @param code integer Triangle code of the piece.
+--- @param yards number Length of the piece.
+function Surface.AddTravel(travel, code, yards)
+    if code == SURFACE.DEEP_WATER then
+        travel.deep = travel.deep + yards
+        if travel.deep > travel.longestDeep then
+            travel.longestDeep = travel.deep
+        end
+    else
+        travel.deep = 0
+    end
+
+    if code == TRIANGLE_WALKABLE or code >= TRIANGLE_STEEP_BASE then
+        travel.walked = travel.walked + yards
+    else
+        travel.swum = travel.swum + yards
+    end
+end
+
+--- Return the paces of a query: its speeds where given, else the player's current speeds, else the client's defaults.
+--- @param speeds LibNavMesh.TravelSpeeds? Speeds given by the caller.
+--- @return number[]? paces Cost in seconds per yard by triangle code, with the penalties on water; nil when a given value is invalid.
+--- @return number? swimPace Seconds per yard swum, without the penalties.
+function Surface.GetPaces(speeds)
+    if speeds ~= nil and type(speeds) ~= "table" then
+        return nil
+    end
+    local _, runSpeed, swimSpeed
+    if GetUnitSpeed then
+        _, runSpeed, _, swimSpeed = GetUnitSpeed("player")
+    end
+    local defaults = TRAVEL.SPEEDS[_G.WOW_PROJECT_ID] or TRAVEL.SPEEDS.DEFAULT
+    local ground = IsFiniteNumber(runSpeed) and runSpeed > 0 and runSpeed or defaults.GROUND
+    local swim = IsFiniteNumber(swimSpeed) and swimSpeed > 0 and swimSpeed or defaults.SWIM
+    local penalty = TRAVEL.DEEP_WATER_PENALTY
+
+    if speeds then
+        ground, swim, penalty = speeds.groundSpeed or ground, speeds.swimSpeed or swim, speeds.deepWaterPenalty or penalty
+        if not IsFiniteNumber(ground) or ground <= 0 or not IsFiniteNumber(swim) or swim <= 0 or not IsFiniteNumber(penalty) or penalty < 1 then
+            return nil
+        end
+    end
+    local swimPace = TRAVEL.SWIM_PENALTY / swim
+    return { 1 / ground, swimPace, penalty * swimPace }, 1 / swim
 end
 
 --- A route point while the route is assembled, with the surfaces walked into and out of it.
@@ -3849,6 +3990,7 @@ end
 --- @param from LibNavMesh.RoutePoint Segment start.
 --- @param to LibNavMesh.RoutePoint Segment end.
 --- @return boolean walkable Whether the whole segment is allowed.
+--- @return number? cost Cost of walking it, in seconds, when it is allowed.
 function Surface.IsRouteSegmentWalkable(context, from, to)
     local startSurface, endSurface = from.outSurface, to.inSurface
     if startSurface == 0 and endSurface == 0 then
@@ -3856,7 +3998,17 @@ function Surface.IsRouteSegmentWalkable(context, from, to)
     elseif startSurface == 0 or endSurface == 0 then
         return false
     end
-    return Surface.IsLayerSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY, startSurface, endSurface)
+    if not Surface.IsLayerSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY, startSurface, endSurface) then
+        return false
+    end
+
+    -- Layers hold no water.
+    local deltaX, deltaY = to.worldX - from.worldX, to.worldY - from.worldY
+    local length = sqrt(deltaX * deltaX + deltaY * deltaY)
+    if context.travel then
+        Surface.AddTravel(context.travel, TRIANGLE_WALKABLE, length)
+    end
+    return true, length * context.paces[TRIANGLE_WALKABLE]
 end
 
 --- Return where a route passes a search node, and whether it lies on the ground.
@@ -3958,7 +4110,7 @@ function Surface.BuildRoute(context, nodes, directHops)
     return route
 end
 
---- Drop waypoints that a straight, walkable segment makes unnecessary.
+--- Drop waypoints that a straight, walkable segment makes unnecessary, unless the segment is slower, such as one through water.
 --- @param path LibNavMesh.RoutePoint[] Route points.
 --- @param context LibNavMesh.SearchContext Query state, for walkability tests and yielding.
 --- @param exhaustive boolean? Whether to try every later waypoint, since reachability is not monotonic along a route.
@@ -3967,6 +4119,20 @@ local function SmoothPass(path, context, exhaustive)
     local count = #path
     local goal = path[count]
     local tests = 0
+    local costTolerance, fastestPace = 1 + TRAVEL.COST_TOLERANCE, context.fastestPace
+    local costs, costCount = { 0 }, 1 -- Cost of the path up to each waypoint, as far as a test has needed it.
+
+    -- Return the cost of following the path between two of its waypoints.
+    local function GetPathCost(from, to)
+        while costCount < to do
+            local _, cost = Surface.IsRouteSegmentWalkable(context, path[costCount], path[costCount + 1])
+            costCount = costCount + 1
+            costs[costCount] = costs[costCount - 1] + (cost or 0)
+        end
+        return costs[to] - costs[from]
+    end
+
+    -- Return whether a straight segment can replace the path between two of its waypoints.
     local function IsWalkable(from, to)
         tests = tests + 1
         if context.sliced and tests % PATH_SMOOTH_YIELD_INTERVAL == 0 then
@@ -3976,7 +4142,13 @@ local function SmoothPass(path, context, exhaustive)
                 coyield()
             end
         end
-        return Surface.IsRouteSegmentWalkable(context, path[from], path[to])
+        local walkable, cost = Surface.IsRouteSegmentWalkable(context, path[from], path[to])
+        if not walkable then
+            return false
+        end
+        -- Nothing beats a straight line at the fastest pace, so only a slower segment is compared with the path it would replace.
+        local deltaX, deltaY = path[to].worldX - path[from].worldX, path[to].worldY - path[from].worldY
+        return cost <= sqrt(deltaX * deltaX + deltaY * deltaY) * fastestPace * costTolerance or cost <= GetPathCost(from, to) * costTolerance
     end
 
     local smoothed = { path[1] }
@@ -4040,17 +4212,18 @@ end
 --- @param destinationFloors integer[]? Other floors of the destination, in the order to try them.
 --- @param sliced boolean Whether to yield during the search.
 --- @param reportProgress? boolean Whether to include progress data in yields.
+--- @param speeds LibNavMesh.TravelSpeeds Speeds of the query.
 --- @param message string Failure message of the first search, returned when no floor has a route.
 --- @return LibNavMesh.PathHandle? path Opaque path handle on success.
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
-function Surface.SearchOtherFloors(search, origin, destination, originFloors, destinationFloors, sliced, reportProgress, message)
+function Surface.SearchOtherFloors(search, origin, destination, originFloors, destinationFloors, sliced, reportProgress, speeds, message)
     -- Index 0 is the floor located first, which the search locates again.
     for originIndex = 0, originFloors and #originFloors or 0 do
         for destinationIndex = 0, destinationFloors and #destinationFloors or 0 do
             if originIndex > 0 or destinationIndex > 0 then
-                local path = search(origin, destination, nil, sliced, reportProgress, originIndex > 0 and originFloors[originIndex] or 0,
-                    destinationIndex > 0 and destinationFloors[destinationIndex] or 0)
+                local path = search(origin, destination, nil, sliced, reportProgress, speeds, originFloors and originFloors[originIndex] or 0,
+                    destinationFloors and destinationFloors[destinationIndex] or 0)
                 if path then
                     return path, nil
                 end
@@ -4063,21 +4236,28 @@ end
 --- Find a terrain route across the compiled tiles of one map.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
---- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
+--- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to travel time.
 --- @param sliced boolean Whether to yield during the search.
 --- @param reportProgress? boolean Whether to include progress data in yields.
+--- @param speeds? LibNavMesh.TravelSpeeds Travel speeds; defaults to the player's current ones.
 --- @param originFloor? integer Layer piece the origin stands on, or 0 to locate it; set only by Surface.SearchOtherFloors.
 --- @param destinationFloor? integer Layer piece the destination stands on, or 0 to locate it; set with originFloor.
 --- @return LibNavMesh.PathHandle? path Opaque path handle on success.
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
-local function FindPathCore(origin, destination, cost, sliced, reportProgress, originFloor, destinationFloor)
+local function FindPathCore(origin, destination, cost, sliced, reportProgress, speeds, originFloor, destinationFloor)
     if not IsValidWorldPosition(origin) or not IsValidWorldPosition(destination) then
         return nil, "INVALID_ARGUMENT", "origin and destination must include integer mapID and finite worldX/worldY coordinates"
     end
 
-    if cost ~= nil and cost ~= LibNavMesh.PathCost.PLANAR_DISTANCE then
+    if cost ~= nil and cost ~= LibNavMesh.PathCost.TRAVEL_TIME then
         return nil, "INVALID_ARGUMENT", "cost must be a LibNavMesh.PathCost value"
+    end
+
+    -- Speeds are read once, when the query starts; a retry from other floors gets the same ones.
+    local paces, swimPace = Surface.GetPaces(speeds)
+    if not paces or not swimPace then
+        return nil, "INVALID_ARGUMENT", "speeds must be a table of positive numbers, with deepWaterPenalty at least 1"
     end
 
     if origin.mapID ~= destination.mapID then
@@ -4087,14 +4267,14 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
     local tileY = floor(WORLD_TILE_CENTER - origin.worldY / TILE_SIZE)
     local tileX = floor(WORLD_TILE_CENTER - origin.worldX / TILE_SIZE)
     local mapTiles = compiledTiles[origin.mapID]
-    local tile = mapTiles and mapTiles[tileY .. "_" .. tileX]
+    local tile = mapTiles and mapTiles[tileY .. "_" .. tileX] --- @type LibNavMesh.CompiledTile?
     if not tile then
         return nil, "NO_COVERAGE", "compiled terrain for the origin tile is not loaded"
     end
 
     local destinationTileY = floor(WORLD_TILE_CENTER - destination.worldY / TILE_SIZE)
     local destinationTileX = floor(WORLD_TILE_CENTER - destination.worldX / TILE_SIZE)
-    local destinationTile = mapTiles[destinationTileY .. "_" .. destinationTileX]
+    local destinationTile = mapTiles[destinationTileY .. "_" .. destinationTileX] --- @type LibNavMesh.CompiledTile?
     if not destinationTile then
         return nil, "NO_COVERAGE", "compiled terrain for the destination tile is not loaded"
     end
@@ -4117,6 +4297,8 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
         crossings = {},
         endpoints = {},
         destination = destination,
+        paces = paces,
+        fastestPace = min(paces[1], paces[2]),
         expanded = 0,
         sliced = sliced,
         reportProgress = reportProgress,
@@ -4133,7 +4315,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
     end
     if not tile then
         return nil, "NO_PATH", format("no walkable terrain within %d yd of the origin", ENDPOINT_SNAP_RADIUS)
-    end
+    end --- @cast originLeafKey -nil
     if destinationFloor and destinationFloor > 0 then
         destinationLeafKey, destinationX, destinationY = destinationFloor, destination.worldX, destination.worldY
     else
@@ -4141,7 +4323,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
     end
     if not destinationTile then
         return nil, "NO_PATH", format("no walkable terrain within %d yd of the destination", ENDPOINT_SNAP_RADIUS)
-    end
+    end --- @cast destinationLeafKey -nil
     if originX ~= origin.worldX or originY ~= origin.worldY then
         origin = { mapID = origin.mapID, worldX = originX, worldY = originY }
     end
@@ -4152,6 +4334,9 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
     context.endpoints[FIND_PATH_ORIGIN] = { worldX = origin.worldX, worldY = origin.worldY, leafKey = originLeafKey }
     context.endpoints[FIND_PATH_DESTINATION] = { worldX = destination.worldX, worldY = destination.worldY, leafKey = destinationLeafKey }
     local hasOtherFloors = not originFloor and (originFloors or destinationFloors) -- False inside a retry, which tries one pair of floors.
+    if hasOtherFloors then
+        speeds = { groundSpeed = 1 / paces[1], swimSpeed = 1 / swimPace, deepWaterPenalty = paces[3] / swimPace }
+    end
     local originLeaf = GetSearchLeaf(context, originLeafKey)
     local destinationLeaf = GetSearchLeaf(context, destinationLeafKey)
     if not originLeaf or not destinationLeaf then
@@ -4161,7 +4346,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
     -- Inside one leaf, walk straight, or around a piece's gaps, unless that climbs a steep triangle; a route may still leave the leaf and descend back into it.
     local direct = false
     if originLeafKey == destinationLeafKey then
-        direct = not destinationLeaf[2] or Surface.IsLeafHopWalkable(context, originLeafKey, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
+        direct = not destinationLeaf[3] or Surface.IsLeafHopWalkable(context, originLeafKey, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
     end
 
     -- Cheaply reject a destination that no neighboring leaf may walk into, such as a steep peak.
@@ -4170,14 +4355,14 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
         local enterable = false
         local first = destinationLeaf[5] --[[@as integer]]
         for index = first, first + destinationLeaf[6] - 1 do
-            if not destinationLeaf[2] or Surface.IsLeafHopWalkable(context, destinationLeafKey, context.portalList[index], FIND_PATH_DESTINATION) then
+            if not destinationLeaf[3] or Surface.IsLeafHopWalkable(context, destinationLeafKey, context.portalList[index], FIND_PATH_DESTINATION) then
                 enterable = true
                 break
             end
         end
         if not enterable then
-            if hasOtherFloors then
-                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress,
+            if hasOtherFloors then --- @cast speeds -nil
+                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress, speeds,
                     "no permitted walking transition enters the destination triangle")
             end
             return nil, "NO_PATH", "no permitted walking transition enters the destination triangle"
@@ -4186,12 +4371,17 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
 
     local nodes --- @type integer[]?
     local directHops = {} --- @type table<integer, boolean> Hops walked straight on the ground, by the index of their first node.
-    if direct then
+    if direct and originLeaf[2] <= context.fastestPace then
         nodes = { FIND_PATH_ORIGIN, FIND_PATH_DESTINATION }
     elseif hierarchicalMaps[origin.mapID] then
         local originCluster, destinationCluster = originLeaf[1], destinationLeaf[1]
         local fromOrigin = SearchPortalGraph(context, originCluster, false, FIND_PATH_ORIGIN)
         local toDestination = SearchPortalGraph(context, destinationCluster, true, FIND_PATH_DESTINATION)
+        if direct then
+            -- Straight across a leaf of a slower class, such as a lake, competes with the ways around it.
+            local deltaX, deltaY = destination.worldX - origin.worldX, destination.worldY - origin.worldY
+            toDestination[FIND_PATH_ORIGIN] = -sqrt(deltaX * deltaX + deltaY * deltaY) * originLeaf[2]
+        end
 
         -- A route certainly exists when the origin reaches a hub that reaches the destination, or stays in one cluster.
         local linked = false
@@ -4226,15 +4416,16 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
         end
 
         -- Without a linking hub, any route avoids every hub, which bounds the search that proves there is none.
-        local hops, hopClusters = SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination, not linked)
-        if not hops or not hopClusters then
-            if hasOtherFloors then
-                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress,
+        local hops, hopClusters, hopCosts = SearchClusterGraph(context, originCluster, destinationCluster, fromOrigin, toDestination, not linked)
+        if not hops or not hopClusters or not hopCosts then
+            if hasOtherFloors then --- @cast speeds -nil
+                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress, speeds,
                     "no permitted walking route connects the terrain triangles")
             end
             return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
         end
-        -- Walk each hop in a straight line on the ground when that is allowed, otherwise with a portal search inside its cluster.
+        -- Walk each hop in a straight line on the ground when that is allowed and no slower than the hop's compiled path, which may
+        -- avoid water the line crosses; otherwise with a portal search inside its cluster.
         local endpoints = context.endpoints
         nodes = { FIND_PATH_ORIGIN }
         for index = 2, #hops do
@@ -4247,7 +4438,17 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
             end
             local fromX, fromY, fromGround = Surface.GetNodePoint(context, from)
             local toX, toY, toGround = Surface.GetNodePoint(context, to)
-            if fromGround and toGround and IsSegmentWalkable(context, fromX, fromY, toX, toY) then
+            local straight = false
+            if fromGround and toGround then
+                local walkable, segmentCost = IsSegmentWalkable(context, fromX, fromY, toX, toY)
+                if walkable then
+                    local deltaX, deltaY = toX - fromX, toY - fromY
+                    straight = segmentCost <= sqrt(deltaX * deltaX + deltaY * deltaY) * context.fastestPace * (1 + TRAVEL.COST_TOLERANCE)
+                        or segmentCost <= abs(hopCosts[to]) - abs(hopCosts[from]) + CLUSTER_COST_SCALE * paces[3]
+                end
+            end
+
+            if straight then
                 directHops[#nodes] = true
                 nodes[#nodes + 1] = to
             else
@@ -4271,8 +4472,8 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
         -- No cluster graph, or a hop could not be walked inside its cluster: search the whole map's portal graph.
         local _, parent = SearchPortalGraph(context, nil, false, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
         if not parent[FIND_PATH_DESTINATION] then
-            if hasOtherFloors then
-                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress,
+            if hasOtherFloors then --- @cast speeds -nil
+                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress, speeds,
                     "no permitted walking route connects the terrain triangles")
             end
             return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
@@ -4293,6 +4494,8 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
 
     -- Never return a route that leaves the walkable surfaces or climbs a steep triangle.
     local path = {} --- @type LibNavMesh.Waypoints
+    local travel = { walked = 0, swum = 0, deep = 0, longestDeep = 0 } --- @type LibNavMesh.RouteTravel
+    context.travel = travel
     for index = 1, #route do
         local point = route[index]
         if index > 1 and not Surface.IsRouteSegmentWalkable(context, route[index - 1], point) then
@@ -4300,7 +4503,7 @@ local function FindPathCore(origin, destination, cost, sliced, reportProgress, o
         end
         path[index] = { mapID = origin.mapID, worldX = point.worldX, worldY = point.worldY }
     end
-    return CreatePathHandle(path), nil
+    return CreatePathHandle(path, travel.walked * paces[1] + travel.swum * swimPace, travel.longestDeep * swimPace), nil
 end
 
 ------------------------------------------------------------------------------------------------------------------------
@@ -4311,12 +4514,13 @@ end
 --- Long routes can exceed the client's script time limit; prefer FindPathAsync for them.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
---- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
+--- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to travel time.
+--- @param speeds LibNavMesh.TravelSpeeds? Travel speeds; defaults to the player's current ones.
 --- @return LibNavMesh.PathHandle? path Opaque path handle on success.
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
-function LibNavMesh.FindPath(origin, destination, cost)
-    return FindPathCore(origin, destination, cost, false)
+function LibNavMesh.FindPath(origin, destination, cost, speeds)
+    return FindPathCore(origin, destination, cost, false, false, speeds)
 end
 
 --- @class LibNavMesh.AsyncSearch
@@ -4359,12 +4563,13 @@ end
 --- Find a route spread over several frames so long searches do not hit the script time limit.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
---- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to planar distance.
+--- @param cost LibNavMesh.PathCost? Optimization criterion; defaults to travel time.
 --- @param callback fun(path: LibNavMesh.PathHandle?, errorCode: LibNavMesh.FindPathErrorCode?, message: string?) Called once when the search finishes.
 --- @param progressCallback? fun(expanded: integer, distanceToGoal: number) Called at most once per second with search count and straight-line distance.
-function LibNavMesh.FindPathAsync(origin, destination, cost, callback, progressCallback)
+--- @param speeds? LibNavMesh.TravelSpeeds Travel speeds; defaults to the player's current ones when the search starts.
+function LibNavMesh.FindPathAsync(origin, destination, cost, callback, progressCallback, speeds)
     asyncSearches[#asyncSearches + 1] = {
-        thread = cocreate(function() return FindPathCore(origin, destination, cost, true, progressCallback ~= nil) end),
+        thread = cocreate(function() return FindPathCore(origin, destination, cost, true, progressCallback ~= nil, speeds) end),
         callback = callback,
         progressCallback = progressCallback,
         nextProgressAt = progressCallback and DebugProfileStop() + ASYNC_PROGRESS_INTERVAL_MS or 0,
@@ -4594,7 +4799,7 @@ if LibNavMesh.DEBUG then
         end
 
         local route = { { mapID = waypoints[1].mapID, worldX = waypoints[1].worldX, worldY = waypoints[1].worldY } }
-        local routeLength = 0
+        local routeLength, routeSeconds, deepWaterSeconds = 0, 0, 0
         local mode = debugPath.mode
         local searchMilliseconds, yields = 0, 0
         local startedAt = DebugProfileStop()
@@ -4604,15 +4809,19 @@ if LibNavMesh.DEBUG then
             end
 
             if leg >= #waypoints then
-                local handle, errorCode, message = LibNavMesh.ShowPath(CreatePathHandle(route))
+                local handle, errorCode, message = LibNavMesh.ShowPath(CreatePathHandle(route, routeSeconds, deepWaterSeconds))
                 if not handle then
                     print(format("LibNavMesh path %d: overlay failed: %s: %s", debugPath.id, tostring(errorCode), tostring(message)))
                     return
                 end
                 debugPath.display = handle
                 debugPath.route = route
-                print(format("LibNavMesh path %d: routed %d legs, %d points, %.1f yd planar in %.0f ms. Open the World Map to view it.",
-                    debugPath.id, #waypoints - 1, #route, routeLength, DebugProfileStop() - startedAt))
+                print(format("LibNavMesh path %d: routed %d legs, %d points, %.1f yd planar, %.1f s of travel; found in %.0f ms. Open the World Map to view it.",
+                    debugPath.id, #waypoints - 1, #route, routeLength, routeSeconds, DebugProfileStop() - startedAt))
+                if deepWaterSeconds > 0 then
+                    print(format("LibNavMesh path %d: swims through deep water for up to %.1f s at a time; fatigue kills after about a minute.",
+                        debugPath.id, deepWaterSeconds))
+                end
                 if mode ~= "async" then
                     print(format("LibNavMesh path %d: %s search took %.0f ms without frame scheduling; %d coroutine yields.",
                         debugPath.id, mode, searchMilliseconds, yields))
@@ -4632,6 +4841,9 @@ if LibNavMesh.DEBUG then
                 end
 
                 local legWaypoints = assert(LibNavMesh.GetPathWaypoints(legPath))
+                local legSeconds, legDeepWaterSeconds = LibNavMesh.GetPathTime(legPath)
+                routeSeconds = routeSeconds + legSeconds
+                deepWaterSeconds = max(deepWaterSeconds, legDeepWaterSeconds --[[@as number]])
                 for index = 2, #legWaypoints do
                     local previous, waypoint = route[#route], legWaypoints[index]
                     local deltaX, deltaY = waypoint.worldX - previous.worldX, waypoint.worldY - previous.worldY

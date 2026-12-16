@@ -69,7 +69,7 @@ if mode == "flat" then
         return registerTile(tile)
     end
 end
-local cost = library.PathCost.PLANAR_DISTANCE
+local cost = library.PathCost.TRAVEL_TIME
 local loadStarted = clock()
 local loaded = support.loadMapData(dataDirectory)
 assert(loaded > 0 and compiledTiles[origin.mapID], "no map tiles loaded")
@@ -113,6 +113,7 @@ local retainedMemory = collectgarbage("count")
 local points = assert(library.GetPathWaypoints(path))
 print(format("%s route: %.3f yd; %d points; %d expanded; query %.3f s",
     mode, routeLength(points), #points, expanded, clock() - queryStarted))
+print(format("  travel time %.1f s; longest deep water stretch %.1f s", library.GetPathTime(path)))
 print(format("  tiles %.3f s / %.1f MiB; query retained +%.1f MiB; sampled peak +%.1f MiB",
     loadSeconds, registeredMemory / 1024, (retainedMemory - initialMemory) / 1024, (peakMemory - initialMemory) / 1024))
 
@@ -143,8 +144,8 @@ do
             return true, triangleID, level
         end
         local code = getLeafCode(tile, triangleID)
-        if code == 1 then
-            return true, triangleID, level
+        if code and code >= 1 and code <= 3 then
+            return true, triangleID, level -- Ground or water.
         elseif not code or code < 64 then
             return false, triangleID, level
         end

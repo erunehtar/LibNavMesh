@@ -18,10 +18,11 @@ $mapIDs = @{
     azeroth = 0
     kalimdor = 1
 }
-$build = Join-Path $env:LOCALAPPDATA 'LibNavMeshCompilerBuild'
+$build = Join-Path $PSScriptRoot 'build'
 $compiler = Join-Path $build 'Release\navmesh_compile.exe'
 $lua = Join-Path $PSScriptRoot '..\lua51\bin\lua51.exe'
 $steepExceptionsTool = Join-Path $PSScriptRoot 'steep_exceptions.lua'
+$swimDepth = '1.52' # Yards of water at which a player starts to swim; see docs/player-movement.md#swimming.
 
 function Write-Manifest([string] $Path, [string] $Element, [string[]] $Entries) {
     $lines = @('<Ui xmlns="http://www.blizzard.com/wow/ui/">')
@@ -100,7 +101,7 @@ function Invoke-MapCompile($Map, [string] $MapPath, [string[]] $Extra) {
     $scripts = [System.Collections.Generic.List[string]]::new()
     $ErrorActionPreference = 'Continue'
     & $compiler --map-input (Split-Path -Parent $Map.Tiles[0].FullName) --map-output $MapPath --map-id $Map.MapID `
-        --source-product $Map.Product --source-build $Map.Version --obstacle-rule surfaces @Extra 2>&1 | ForEach-Object {
+        --source-product $Map.Product --source-build $Map.Version --obstacle-rule surfaces --swim-depth $swimDepth @Extra 2>&1 | ForEach-Object {
         $text = [string] $_
         if ($text -match '^Output: (.+)$') {
             $scripts.Add([System.IO.Path]::GetFileName($Matches[1]))

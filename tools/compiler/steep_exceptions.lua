@@ -56,6 +56,8 @@ local function NewContext()
         majorPieces = {},
         crossings = {},
         endpoints = {},
+        paces = { 1, 1, 1 }, -- Speeds do not change what can be walked.
+        fastestPace = 1,
         expanded = 0,
     }
 end
@@ -140,7 +142,7 @@ for _, tileIndex in ipairs(tileIndices) do
                             end
                         end
 
-                        local gradientX, gradientZ = leaf[3], leaf[4]
+                        local gradientX, gradientZ = leaf[3], leaf[4] -- Set, since the leaf is steep.
                         for fromIndex = first, first + count - 1 do
                             local fromKey = context.portalList[fromIndex]
                             local fromSide = context.portalListSide[fromIndex]

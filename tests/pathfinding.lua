@@ -180,13 +180,15 @@ expectPath(point(9, 1 / 3, 1), point(9, 5 / 3, 1), true)
 
 local routeOrigin, routeDestination = point(40, 3, 3), point(40, 17, 3)
 local defaultRoute = assert(library.GetPathWaypoints(assert(library.FindPath(routeOrigin, routeDestination))))
-local planarRoute = assert(library.GetPathWaypoints(assert(library.FindPath(routeOrigin, routeDestination, library.PathCost.PLANAR_DISTANCE))))
-assert(#defaultRoute == #planarRoute)
+local explicitRoute = assert(library.GetPathWaypoints(assert(library.FindPath(routeOrigin, routeDestination, library.PathCost.TRAVEL_TIME))))
+assert(#defaultRoute == #explicitRoute)
 local invalidPath, invalidCode = library.FindPath(routeOrigin, routeDestination, "unknown")
 assert(invalidPath == nil and invalidCode == "INVALID_ARGUMENT")
 local invalidTypePath, invalidTypeCode = library.FindPath(routeOrigin, routeDestination, {})
 assert(invalidTypePath == nil and invalidTypeCode == "INVALID_ARGUMENT")
 local removedCostPath, removedCostCode = library.FindPath(routeOrigin, routeDestination, "LEAST_ASCENT")
+assert(removedCostPath == nil and removedCostCode == "INVALID_ARGUMENT")
+removedCostPath, removedCostCode = library.FindPath(routeOrigin, routeDestination, "PLANAR_DISTANCE")
 assert(removedCostPath == nil and removedCostCode == "INVALID_ARGUMENT")
 local function makeFullTile(mapID, tileY, tileX)
     local tile = makeTile(mapID, 0, "all")
@@ -246,14 +248,14 @@ end
 local adaptiveTile = makeFullTile(70, 31, 31)
 assert(library.RegisterTile(adaptiveTile))
 local progressThread = coroutine.create(function()
-    return core(point(70, 20, 20), point(70, 200, 180), library.PathCost.PLANAR_DISTANCE, true, true)
+    return core(point(70, 20, 20), point(70, 200, 180), library.PathCost.TRAVEL_TIME, true, true)
 end)
 local progressOK, adaptiveExpanded, adaptiveDistance = coroutine.resume(progressThread)
 assert(progressOK and adaptiveExpanded == 300 and adaptiveDistance > 0 and adaptiveDistance < 300 * gridStep)
 
 local concurrentCases = {
-    { origin = point(70, 20, 20), destination = point(70, 200, 180), cost = library.PathCost.PLANAR_DISTANCE },
-    { origin = point(70, 200, 20), destination = point(70, 20, 180), cost = library.PathCost.PLANAR_DISTANCE },
+    { origin = point(70, 20, 20), destination = point(70, 200, 180), cost = library.PathCost.TRAVEL_TIME },
+    { origin = point(70, 200, 20), destination = point(70, 20, 180), cost = library.PathCost.TRAVEL_TIME },
 }
 for _, case in ipairs(concurrentCases) do
     case.expected = assert(library.GetPathWaypoints(assert(library.FindPath(case.origin, case.destination, case.cost))))
@@ -350,7 +352,7 @@ local isSegmentWalkable = upvalue(core, "IsSegmentWalkable")
 local compiledTiles = upvalue(core, "compiledTiles")
 local compiledTilesByIndex = upvalue(core, "compiledTilesByIndex")
 local function segmentContext(mapID)
-    return { mapTiles = compiledTiles[mapID], tiles = compiledTilesByIndex[mapID], leaves = {} }
+    return { mapTiles = compiledTiles[mapID], tiles = compiledTilesByIndex[mapID], leaves = {}, paces = { 1, 1, 1 }, fastestPace = 1 }
 end
 local function walkable(mapID, fromGridX, fromGridZ, toGridX, toGridZ)
     local from, to = point(mapID, fromGridX, fromGridZ), point(mapID, toGridX, toGridZ)
@@ -525,5 +527,82 @@ while not asyncRamp do
     update()
 end
 assert(#assert(library.GetPathWaypoints(asyncRamp)) >= 2)
+
+-- Water: a lake of cells 20 to 29 lies between two points on its west and east shores, centered on them or reaching far north.
+local function lakeTile(mapID, lastCellZ, triangleCode, level)
+    local water, levels = {}, {}
+    for cellZ = 16, lastCellZ do
+        for cellX = 20, 29 do
+            water[cellZ * 128 + cellX] = triangleCode
+            levels[cellZ * 128 + cellX] = level
+        end
+    end
+    return support.buildTile({ mapID = mapID, water = water, levels = levels })
+end
+local function near(value, expected, tolerance)
+    return math.abs(value - expected) <= (tolerance or 0.001)
+end
+local function travel(mapID, speeds, fromX, fromZ, toX, toZ)
+    local found = assert(library.FindPath(point(mapID, fromX or 36, fromZ or 35), point(mapID, toX or 64, toZ or 35), nil, speeds))
+    local seconds, deepSeconds = library.GetPathTime(found)
+    return seconds, deepSeconds, assert(library.GetPathWaypoints(found))
+end
+local walkSpeeds = { groundSpeed = 7, swimSpeed = 4.7222218513489 }
+local swimmer = { groundSpeed = 7, swimSpeed = 14 }
+local span, lakeSpan = 28 * gridStep, 20 * gridStep
+assert(library.RegisterTile(lakeTile(100, 100, 2)))
+assert(library.RegisterTile(lakeTile(101, 100, 2, 1)))
+assert(library.RegisterTile(lakeTile(103, 100, 3)))
+assert(library.RegisterTile(lakeTile(104, 20, 3, 1)))
+for _, mapID in ipairs({ 100, 101 }) do
+    -- Fine or merged, a wide lake is swum straight across, and the time counts each part at its own speed.
+    local seconds, deepSeconds, waypoints = travel(mapID, walkSpeeds, 36, 100, 64, 100)
+    assert(#waypoints == 2 and deepSeconds == 0)
+    assert(near(seconds, (span - lakeSpan) / 7 + lakeSpan / walkSpeeds.swimSpeed, 0.01))
+    -- A fast mount rather goes around when the shore is near; smoothing must not cut back through the water.
+    local ridden, _, around = travel(mapID, { groundSpeed = 30, swimSpeed = 4 })
+    assert(#around > 2 and ridden < lakeSpan / 4 / 2)
+    for index = 1, #around do
+        local gridX, gridZ = around[index].worldY / gridStep, around[index].worldX / gridStep
+        assert(gridZ <= 32.001 or gridX <= 40.001 or gridX >= 59.999)
+    end
+end
+-- The default speeds are the player's own where the client gives them, else the constants.
+assert(travel(100) == travel(100, walkSpeeds))
+-- Walking along a shore, a fast swimmer enters the water, and a walker does not.
+local swum = travel(100, swimmer, 38, 60, 38, 180)
+local walked, _, alongShore = travel(100, walkSpeeds, 38, 60, 38, 180)
+assert(#alongShore == 2 and near(walked, 120 * gridStep / 7) and swum < walked * 0.6)
+-- Inside the lake, a fast mount leaves the water for the shore when that is faster than swimming along it.
+local insideLake, _, insideRoute = travel(101, { groundSpeed = 30, swimSpeed = 4 }, 41, 60, 41, 180)
+assert(#insideRoute > 2 and insideLake < 120 * gridStep / 4 / 3)
+-- Deep water costs its penalty in the search, but its time is the plain swim time; a low penalty makes it worth crossing.
+local shunned, shunnedDeep = travel(104, walkSpeeds)
+assert(shunnedDeep == 0)
+local crossed, crossedDeep = travel(104, { groundSpeed = 7, swimSpeed = 7, deepWaterPenalty = 1 })
+assert(near(crossedDeep, lakeSpan / 7, 0.05) and near(crossed, span / 7, 0.01) and shunned > crossed)
+local forced, forcedDeep = travel(103, walkSpeeds, 36, 110, 64, 110)
+assert(near(forcedDeep, lakeSpan / walkSpeeds.swimSpeed, 0.05) and near(forced, (span - lakeSpan) / 7 + lakeSpan / walkSpeeds.swimSpeed, 0.05))
+-- Invalid speeds and handles are refused.
+for _, speeds in ipairs({ 7, { groundSpeed = 0 }, { swimSpeed = -1 }, { swimSpeed = "fast" }, { groundSpeed = math.huge }, { deepWaterPenalty = 0.5 } }) do
+    local refused, refusedCode = library.FindPath(point(100, 36, 35), point(100, 64, 35), nil, speeds)
+    assert(refused == nil and refusedCode == "INVALID_ARGUMENT")
+end
+local noTime, noTimeCode = library.GetPathTime({})
+assert(noTime == nil and noTimeCode == "INVALID_ARGUMENT")
+local asyncTime
+library.FindPathAsync(point(100, 36, 100), point(100, 64, 100), nil, function(found) asyncTime = library.GetPathTime(found) end, nil, swimmer)
+while not asyncTime do
+    update()
+end
+assert(asyncTime == travel(100, swimmer, 36, 100, 64, 100))
+
+-- The player's current speeds are the default: the second and fourth values of GetUnitSpeed.
+GetUnitSpeed = function() return 0, 14, 7, 9 end
+local mounted = support.loadLibrary()
+assert(mounted.RegisterTile(makeTile(110, 0, "all")))
+local mountedPath = assert(mounted.FindPath(point(110, 10, 10), point(110, 60, 10)))
+assert(near(mounted.GetPathTime(mountedPath), 50 * gridStep / 14))
+GetUnitSpeed = nil
 
 print("pathfinding tests passed")

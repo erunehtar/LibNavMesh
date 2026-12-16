@@ -1,5 +1,6 @@
 export/
 
 # Generated CMake build trees and binaries; only CMakeLists.txt is committed.
+tools/compiler/build/
 tools/lua51/build/
 tools/lua51/bin/
