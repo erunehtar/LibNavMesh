@@ -120,32 +120,6 @@ function Invoke-MapCompiler($Map, [string[]] $Arguments) {
     return , $scripts
 }
 
-# Find a map's steep exceptions with one Lua process per CPU core, each testing its share of the tiles. The shares are joined
-# as they are: the compiler does not depend on the order of the exceptions' tiles.
-function Find-SteepExceptions($Map, [string] $MapPath, [string] $Path) {
-    $shareCount = [Environment]::ProcessorCount
-    $failures = @(1..$shareCount | ForEach-Object -ThrottleLimit $shareCount -Parallel {
-        $output = & $using:lua $using:steepExceptionsTool $using:MapPath ($using:Map).MapID "$using:Path.$_" $_ $using:shareCount 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            "share $_ (exit $LASTEXITCODE): $output"
-        }
-    })
-    if ($failures.Count) {
-        throw "Failed to find the steep exceptions of $($Map.Map): $($failures -join '; ')"
-    }
-    $joined = [System.IO.File]::Create($Path)
-    try {
-        foreach ($share in 1..$shareCount) {
-            $bytes = [System.IO.File]::ReadAllBytes("$Path.$share")
-            $joined.Write($bytes, 0, $bytes.Length)
-            Remove-Item -LiteralPath "$Path.$share"
-        }
-    }
-    finally {
-        $joined.Dispose()
-    }
-}
-
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $manifests = @()
 $total = 0
@@ -168,7 +142,10 @@ foreach ($map in $maps) {
     Write-Manifest (Join-Path $stagingPath 'tiles.xml') 'Script' $scripts
     $exceptions = Join-Path $build "steep_exceptions_$($map.Product)_$($map.Version)_$($map.Map).txt"
     Write-Host "Finding steep exceptions of $($map.Map)"
-    Find-SteepExceptions $map $stagingPath $exceptions
+    & $lua $steepExceptionsTool $stagingPath $map.MapID $exceptions | ForEach-Object { Write-Host "  $_" }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to find the steep exceptions of $($map.Map) (exit $LASTEXITCODE)."
+    }
     Write-Host "Building the cluster graph of $($map.Map)"
     $scripts = Invoke-MapCompiler $map @('--graph-input', $stagingPath, '--map-output', $mapPath, '--steep-exceptions', $exceptions)
     $empty += $map.Tiles.Count - $scripts.Count

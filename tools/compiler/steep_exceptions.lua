@@ -4,32 +4,72 @@
 -- or a mask leaves no downhill walk, the two disagree. This tool runs the runtime's own assembly code on every directed pair
 -- of portals of every steep triangle where that can happen, and writes each pair whose walkability differs from the rule, for
 -- navmesh_compile --steep-exceptions. Run on data compiled with the exceptions, it reports pairs the exceptions still miss.
--- With a share and a share count, it tests only every share-count-th tile, so that several processes can split a map; their
--- output files joined in any order are the whole map's exceptions.
--- usage: lua tools\compiler\steep_exceptions.lua <data-map-dir> <map-id> [output-file [share share-count]]
+-- The tiles are split among one process per logical processor.
+-- usage: lua tools\compiler\steep_exceptions.lua <data-map-dir> <map-id> [output-file]
 local assert = assert
+local dofile = dofile
 local format = string.format
+local ipairs = ipairs
 local open = io.open
 local print = print
 local sort = table.sort
 local tonumber = tonumber
 
-local dataDirectory = assert(arg[1], "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file [share share-count]]")
-local mapID = assert(tonumber(arg[2]), "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file [share share-count]]")
-local outputPath = arg[3]
-local share = tonumber(arg[4] or 1) -- From 1 to shareCount.
-local shareCount = tonumber(arg[5] or 1)
-assert(share and shareCount and share >= 1 and share <= shareCount, "the share must be from 1 to the share count")
-
+local USAGE = "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file]"
 local CELLS_PER_AXIS = 128 -- Fine cells per tile side.
 local TRIANGLES_PER_TYPE = CELLS_PER_AXIS * CELLS_PER_AXIS -- Triangle IDs of one triangle type in a tile.
 local TRIANGLE_SLOTS = 65536 -- Triangle IDs per tile.
+local WORLD_TILES_PER_AXIS = 64 -- Tiles per side of a map.
 local LINK_SLOT_BASE = 4 -- Slot of a triangle's first link record: side portals take slots 1 to 3.
 -- Cell offsets of each triangle type's outer side.
 local OUTER_DELTA_X = { [0] = 1, 0, -1, 0 }
 local OUTER_DELTA_Z = { [0] = 0, 1, 0, -1 }
 
 local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
+local worker = support.takeWorker()
+local dataDirectory = assert(arg[1], USAGE)
+local mapID = assert(tonumber(arg[2]), USAGE)
+local outputPath = arg[3]
+local mapTiles = support.listMapTilesBySize(dataDirectory)
+assert(#mapTiles > 0, "no tiles listed in the map's tiles.xml")
+
+-- The process the user started only joins the workers' results, in the order of the tiles' indices.
+if not worker then
+    local totals, exceptionsByTile, finished = { 0, 0, 0, 0, 0 }, {}, 0
+    for _, output in ipairs(support.runWorkers(#mapTiles)) do
+        local tileExceptions
+        for line in output:gmatch("[^\n]+") do
+            local tileIndex, counts = line:match("^tile (%d+) (.+)$")
+            if tileIndex then
+                finished = finished + 1
+                tileExceptions = {}
+                exceptionsByTile[#exceptionsByTile + 1] = { tileIndex = tonumber(tileIndex), lines = tileExceptions }
+                local position = 0
+                for value in counts:gmatch("%d+") do
+                    position = position + 1
+                    totals[position] = totals[position] + value
+                end
+            else
+                tileExceptions[#tileExceptions + 1] = line
+            end
+        end
+    end
+    assert(finished == #mapTiles, "the workers did not test every tile")
+    print(format("%s: %d steep triangles in scope, %d portal pairs; the rule blocks %d walkable pairs and allows %d unwalkable ones; %d pairs disagree with the data",
+        dataDirectory, totals[1], totals[2], totals[3], totals[4], totals[5]))
+    if outputPath then
+        sort(exceptionsByTile, function(left, right) return left.tileIndex < right.tileIndex end)
+        local file = assert(open(outputPath, "w"))
+        for _, tile in ipairs(exceptionsByTile) do
+            for _, line in ipairs(tile.lines) do
+                file:write(line, "\n")
+            end
+        end
+        file:close()
+    end
+    return
+end
+
 local library = support.loadLibrary()
 local core = support.upvalue(library.FindPath, "FindPathCore")
 local Surface = support.upvalue(core, "Surface")
@@ -40,8 +80,21 @@ local GetAdaptiveCell = support.upvalue(Surface.GetLeafSamples, "GetAdaptiveCell
 local GetLeafCode = support.upvalue(Surface.GetLeafSamples, "GetLeafCode")
 local TRIANGLE_STEEP_BASE = support.upvalue(Surface.GetLeafSamples, "TRIANGLE_STEEP_BASE")
 
-support.loadMapData(dataDirectory)
-local tiles = assert(support.upvalue(core, "compiledTilesByIndex")[mapID], "no tiles loaded for the map ID")
+-- The runtime derives a leaf's samples on every hop, and this tool tests all the hops of a leaf in a row, so keep the last
+-- leaf's. The runtime only reads them.
+do
+    local GetLeafSamples = Surface.GetLeafSamples
+    local lastContext, lastLeafKey, held, gradientX, gradientZ
+    function Surface.GetLeafSamples(context, leafKey)
+        if context ~= lastContext or leafKey ~= lastLeafKey then
+            lastContext, lastLeafKey = context, leafKey
+            held, gradientX, gradientZ = GetLeafSamples(context, leafKey)
+        end
+        return held, gradientX, gradientZ
+    end
+end
+
+local tiles = support.loadMapDataOnDemand(library, mapID, dataDirectory) -- The tiles tested and the neighbors their seams read.
 
 --- Create an empty query context over the map, as FindPathCore does.
 --- @return table context Search context.
@@ -85,7 +138,7 @@ local function IsCellMasked(tile, cellX, cellZ)
     elseif cellZ >= CELLS_PER_AXIS then
         tileX, cellZ = tileX - 1, 0
     end
-    local neighbor = tiles[tileY * 64 + tileX]
+    local neighbor = tiles[tileY * WORLD_TILES_PER_AXIS + tileX]
     if not neighbor then
         return false
     end
@@ -93,17 +146,13 @@ local function IsCellMasked(tile, cellX, cellZ)
     return size == 1 and Surface.GetCellSurface(neighbor, cellX, cellZ) > 0
 end
 
-local scoped, pairsTested, blocked, allowed, missed = 0, 0, 0, 0, 0
-local exceptions = {} --- @type string[]
-local tileIndices = {}
-for tileIndex in pairs(tiles) do
-    tileIndices[#tileIndices + 1] = tileIndex
-end
-sort(tileIndices)
-
-for position = share, #tileIndices, shareCount do
-    local tileIndex = tileIndices[position]
-    local tile = tiles[tileIndex]
+local results = {} --- @type string[]
+for item in support.claimItems(worker, #mapTiles) do
+    local tileIndex = mapTiles[item].tileY * WORLD_TILES_PER_AXIS + mapTiles[item].tileX
+    local tile = assert(tiles[tileIndex], "a tile did not load")
+    local scoped, pairsTested, blocked, allowed, missed = 0, 0, 0, 0, 0
+    local summary = #results + 1 -- Place of the tile's counts, followed by its exceptions.
+    results[summary] = ""
     local context = NewContext()
     for cellZ = 0, CELLS_PER_AXIS - 1 do
         for cellX = 0, CELLS_PER_AXIS - 1 do
@@ -173,7 +222,7 @@ for position = share, #tileIndices, shareCount do
                                         else
                                             blocked = blocked + 1
                                         end
-                                        exceptions[#exceptions + 1] = format("%d %d %d %d %d %d", tile.tileY, tile.tileX, triangleID,
+                                        results[#results + 1] = format("%d %d %d %d %d %d", tile.tileY, tile.tileX, triangleID,
                                             slotOf[fromKey], slotOf[toKey], walkable and 1 or 0)
                                     end
                                     if walkable ~= effective then
@@ -187,14 +236,6 @@ for position = share, #tileIndices, shareCount do
             end
         end
     end
+    results[summary] = format("tile %d %d %d %d %d %d", tileIndex, scoped, pairsTested, allowed, blocked, missed)
 end
-
-print(format("%s: %d steep triangles in scope, %d portal pairs; the rule blocks %d walkable pairs and allows %d unwalkable ones; %d pairs disagree with the data",
-    dataDirectory, scoped, pairsTested, allowed, blocked, missed))
-if outputPath then
-    local file = assert(open(outputPath, "w"))
-    for _, line in ipairs(exceptions) do
-        file:write(line, "\n")
-    end
-    file:close()
-end
+support.finishWorker(results)

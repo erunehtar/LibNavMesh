@@ -1,9 +1,8 @@
--- Run every desktop test suite, each in its own Lua 5.1 process, and fail if any of them fails.
+-- Run every desktop test suite, all at once and each in its own Lua 5.1 process, and fail if any of them fails.
 -- usage: lua tests\run.lua [generated-tile.lua]
 -- With a generated tile, also check it with validate_tile.lua.
 local directory = arg[0]:match("^(.-)[^/\\]*$")
-local interpreter = arg[-1]
-local windows = package.config:sub(1, 1) == "\\"
+local support = dofile(directory .. "support.lua")
 
 local suites = {
     { "pathfinding.lua" },
@@ -14,31 +13,15 @@ if arg[1] then
     suites[#suites + 1] = { "validate_tile.lua", arg[1] }
 end
 
---- Quote one command-line argument for the platform shell.
---- @param value string Argument text.
---- @return string quoted Shell-quoted argument.
-local function Quote(value)
-    if windows then
-        return '"' .. value .. '"'
-    end
-    return "'" .. value:gsub("'", "'\\''") .. "'"
-end
-
 local failed = 0
-for _, suite in ipairs(suites) do
-    local parts = { Quote(interpreter), Quote(directory .. suite[1]) }
-    for index = 2, #suite do
-        parts[#parts + 1] = Quote(suite[index])
-    end
-    local command = table.concat(parts, " ")
-    -- cmd.exe strips the first and last quote of a command that starts with one, so wrap the whole command once more.
-    if windows then
-        command = '"' .. command .. '"'
-    end
-    io.write(suite[1], ": ")
-    io.flush()
-    local status = os.execute(command)
-    if status ~= 0 and status ~= true then
+local processes = {}
+for index, suite in ipairs(suites) do
+    processes[index] = support.startProcess({ directory .. suite[1], suite[2] })
+end
+for index, suite in ipairs(suites) do
+    local succeeded, output = support.finishProcess(processes[index])
+    io.write(suite[1], ": ", output)
+    if not succeeded then
         failed = failed + 1
         print("FAILED")
     end

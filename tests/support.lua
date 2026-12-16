@@ -14,6 +14,10 @@ support.SCHEMA_VERSION = 1 -- Generated data schema of test tiles.
 support.SOURCE_PRODUCT = "test" -- Source product of test tiles.
 support.SOURCE_BUILD = "test" -- Source build of test tiles.
 
+local WINDOWS = package.config:sub(1, 1) == "\\"
+local SUCCESS_MARK = "PROCESS_SUCCEEDED" -- Printed by the shell after a process that exits with code 0.
+local DEFAULT_WORKERS = 8 -- Worker processes where NUMBER_OF_PROCESSORS is not set.
+
 local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square, as in navmesh_compile.
 local MAX_GRADIENT_SQUARED = math.tan(math.rad(50)) ^ 2 -- Squared gradient above which a triangle is steep.
 -- Runtime triangle vertex patterns, in units of half the leaf side.
@@ -67,19 +71,197 @@ function support.loadLibrary(options)
     return library
 end
 
+--- List one map's generated tiles, in the order of its tiles.xml.
+--- @param mapDirectory string Generated map directory holding tiles.xml.
+--- @return { path: string, tileY: integer, tileX: integer }[] tiles
+function support.listMapTiles(mapDirectory)
+    local tiles = {}
+    for line in io.lines(mapDirectory .. "/tiles.xml") do
+        local filename, tileY, tileX = line:match('file="(tile_(%d+)_(%d+)%.lua)"')
+        if filename then
+            tiles[#tiles + 1] = { path = mapDirectory .. "/" .. filename, tileY = tonumber(tileY), tileX = tonumber(tileX) }
+        end
+    end
+    return tiles
+end
+
+--- List one map's generated tiles from the largest file to the smallest, so that work shared by tile starts with the slowest.
+--- @param mapDirectory string Generated map directory holding tiles.xml.
+--- @return { path: string, tileY: integer, tileX: integer, size: integer }[] tiles
+function support.listMapTilesBySize(mapDirectory)
+    local tiles = support.listMapTiles(mapDirectory)
+    for _, tile in ipairs(tiles) do
+        local file = assert(io.open(tile.path, "rb"))
+        tile.size = file:seek("end")
+        file:close()
+    end
+    table.sort(tiles, function(left, right)
+        if left.size ~= right.size then
+            return left.size > right.size
+        end
+        return left.path < right.path
+    end)
+    return tiles
+end
+
 --- Load one map's generated tiles, in the order of its tiles.xml.
 --- @param mapDirectory string Generated map directory holding tiles.xml.
 --- @return integer count Tiles loaded.
 function support.loadMapData(mapDirectory)
-    local count = 0
-    for line in io.lines(mapDirectory .. "\\tiles.xml") do
-        local filename = line:match('file="(tile_%d+_%d+%.lua)"')
-        if filename then
-            assert(loadfile(mapDirectory .. "\\" .. filename))()
-            count = count + 1
+    local tiles = support.listMapTiles(mapDirectory)
+    for _, tile in ipairs(tiles) do
+        assert(loadfile(tile.path))()
+    end
+    return #tiles
+end
+
+--- Register one map's generated tiles with a loaded library as they are first looked up, for a process that needs few of them.
+--- Until every tile is loaded the library cannot tell whether all have a cluster graph, so do not run path queries on it.
+--- @param library table Library returned by support.loadLibrary.
+--- @param mapID integer Map ID of the tiles.
+--- @param mapDirectory string Generated map directory holding tiles.xml.
+--- @return table<integer, table> tiles The library's tiles of the map by tile index, tileY * 64 + tileX.
+function support.loadMapDataOnDemand(library, mapID, mapDirectory)
+    local pending = {}
+    for _, tile in ipairs(support.listMapTiles(mapDirectory)) do
+        pending[tile.tileY * 64 + tile.tileX] = tile.path
+    end
+    local tiles = setmetatable({}, {
+        __index = function(loaded, tileIndex)
+            local path = pending[tileIndex]
+            if not path then
+                return nil
+            end
+            pending[tileIndex] = nil
+            assert(loadfile(path))()
+            return assert(rawget(loaded, tileIndex), path .. " is not a tile of the map ID")
+        end,
+    })
+    support.upvalue(library.RegisterTile, "compiledTilesByIndex")[mapID] = tiles
+    return tiles
+end
+
+--- Quote one command-line argument for the platform shell.
+--- @param value string Argument text.
+--- @return string quoted Shell-quoted argument.
+local function Quote(value)
+    if WINDOWS then
+        return '"' .. value .. '"'
+    end
+    return "'" .. value:gsub("'", "'\\''") .. "'"
+end
+
+--- Start a Lua script in its own process, with its error output joined to its output.
+--- @param arguments string[] Script path and its arguments.
+--- @return file* process Pass it to support.finishProcess.
+function support.startProcess(arguments)
+    local parts = { Quote(arg[-1]) }
+    for _, argument in ipairs(arguments) do
+        parts[#parts + 1] = Quote(argument)
+    end
+    -- Lua 5.1 does not return a piped process's exit code, so the shell prints a mark after a success.
+    local command = table.concat(parts, " ") .. " 2>&1 && echo " .. SUCCESS_MARK
+    -- cmd.exe strips the first and last quote of a command that starts with one, so wrap the whole command once more.
+    return assert(io.popen(WINDOWS and '"' .. command .. '"' or command))
+end
+
+--- Wait for a process to end.
+--- @param process file* Process from support.startProcess.
+--- @return boolean succeeded Whether it exited with code 0.
+--- @return string output What it printed.
+function support.finishProcess(process)
+    local output = process:read("*a")
+    process:close()
+    local kept, marks = output:gsub(SUCCESS_MARK .. "%s*$", "")
+    return marks == 1, kept
+end
+
+--- A worker process's place among the workers sharing a list of items.
+--- @class LibNavMesh.TestWorker
+--- @field claims string Path prefix of the files that claim items.
+--- @field index integer This worker, from 1.
+--- @field count integer Workers in all.
+
+--- Return this process's place when support.runWorkers started it, and remove it from the script's arguments.
+--- @return LibNavMesh.TestWorker? worker Nil in a process the user started.
+function support.takeWorker()
+    if arg[1] ~= "--worker" then
+        return nil
+    end
+    local worker = { claims = arg[2], index = tonumber(arg[3]), count = tonumber(arg[4]) }
+    for index = 1, #arg do
+        arg[index] = arg[index + 4]
+    end
+    return worker
+end
+
+--- Run the calling script again as one worker process per logical processor, each with the script's own arguments, and wait for
+--- all of them. A worker goes through support.claimItems and returns its results with support.finishWorker; any failure raises
+--- an error.
+--- @param itemCount integer Items the workers share.
+--- @return string[] outputs What each worker printed.
+function support.runWorkers(itemCount)
+    local count = math.max(1, math.min(tonumber(os.getenv("NUMBER_OF_PROCESSORS")) or DEFAULT_WORKERS, itemCount))
+    local claims = os.tmpname()
+    local processes, outputs, failures = {}, {}, {}
+    for index = 1, count do
+        processes[index] = support.startProcess({ arg[0], "--worker", claims, tostring(index), tostring(count), unpack(arg) })
+    end
+    for index, process in ipairs(processes) do
+        local succeeded, output = support.finishProcess(process)
+        outputs[index] = output
+        if not succeeded then
+            failures[#failures + 1] = output
         end
     end
-    return count
+    os.remove(claims)
+    for item = 1, itemCount do
+        os.remove(claims .. "." .. item)
+    end
+    assert(#failures == 0, #failures .. " of " .. count .. " workers failed:\n" .. table.concat(failures, "\n"))
+    return outputs
+end
+
+--- End a worker process, handing its results to support.runWorkers. The workers are read one after another, so one that printed
+--- as it went would fill its pipe and wait until every worker before it has ended.
+--- @param lines string[] Lines to print.
+function support.finishWorker(lines)
+    io.write(table.concat(lines, "\n"), "\n")
+    os.exit(0)
+end
+
+--- Iterate over the items this worker takes: its own share of the list in order, then what other workers have not reached of
+--- theirs, from the end. Every item goes to exactly one worker, so a list ordered from the slowest item keeps all of them busy.
+--- @param worker LibNavMesh.TestWorker Place from support.takeWorker.
+--- @param itemCount integer Items the workers share.
+--- @return fun(): integer? nextItem Returns the next item, from 1 to itemCount.
+function support.claimItems(worker, itemCount)
+    -- Creating a file exclusively is atomic; on Windows two processes can both succeed in removing or renaming the same one.
+    local function Claim(item)
+        local file = io.open(worker.claims .. "." .. item, "wx")
+        if file then
+            file:close()
+        end
+        return file ~= nil
+    end
+    return coroutine.wrap(function()
+        for item = worker.index, itemCount, worker.count do
+            if not Claim(item) then
+                break -- Another worker took it from the end, and so everything after it.
+            end
+            coroutine.yield(item)
+        end
+        for offset = 1, worker.count - 1 do
+            local other = (worker.index + offset - 1) % worker.count + 1
+            local last = other + math.floor((itemCount - other) / worker.count) * worker.count
+            for item = last, other, -worker.count do
+                if not Claim(item) then
+                    break
+                end
+                coroutine.yield(item)
+            end
+        end
+    end)
 end
 
 --- Encode a steep triangle's uphill direction as navmesh_compile does.
@@ -115,6 +297,7 @@ function support.buildTile(options)
     local scale = options.scale or 0.0001
     local heightAt = options.heightAt
     local levels, water = options.levels or {}, options.water or {}
+    local flat = not heightAt and not options.missingSamples -- Every sample has the same height.
     local missing = {}
     for _, sample in ipairs(options.missingSamples or {}) do
         missing[sample[2] * 257 + sample[1]] = true
@@ -142,19 +325,23 @@ function support.buildTile(options)
     local function code(cellX, cellZ, triangleType)
         if present and not present[triangleType * 16384 + cellZ * 128 + cellX] then
             return 0
+        elseif flat then
+            return water[cellZ * 128 + cellX] or 1
         end
         local pattern = PATTERNS[triangleType + 1]
         local a, b, c = pattern[1], pattern[2], pattern[3]
-        local heightA = height(cellX * 2 + a[1], cellZ * 2 + a[2])
-        local heightB = height(cellX * 2 + b[1], cellZ * 2 + b[2])
-        local heightC = height(cellX * 2 + c[1], cellZ * 2 + c[2])
+        local gridX, gridZ = cellX * 2, cellZ * 2
+        local key = gridZ * 257 + gridX
+        local heightA = heights[key + a[2] * 257 + a[1]] or height(gridX + a[1], gridZ + a[2])
+        local heightB = heights[key + b[2] * 257 + b[1]] or height(gridX + b[1], gridZ + b[2])
+        local heightC = heights[key + c[2] * 257 + c[1]] or height(gridX + c[1], gridZ + c[2])
         if not heightA or not heightB or not heightC then
             return 0
         end
         if water[cellZ * 128 + cellX] then
             return water[cellZ * 128 + cellX]
         end
-        if not heightAt then
+        if heightA == heightB and heightB == heightC then
             return 1
         end
         local step = support.GRID_STEP
@@ -169,6 +356,12 @@ function support.buildTile(options)
         return 1
     end
 
+    local codeBytes = setmetatable({}, { -- Two bytes of each triangle code.
+        __index = function(known, triangleCode)
+            known[triangleCode] = string.char(triangleCode % 256, math.floor(triangleCode / 256))
+            return known[triangleCode]
+        end,
+    })
     local cellMap, records, recordCount = {}, {}, 0
     for groupZ = 0, 63 do
         for groupX = 0, 63 do
@@ -183,7 +376,7 @@ function support.buildTile(options)
                     for triangleType = 0, 3 do
                         local triangleCode = code(cellX + quadrant % 2, cellZ + math.floor(quadrant / 2), triangleType)
                         any = any or triangleCode ~= 0
-                        record[#record + 1] = string.char(triangleCode % 256, math.floor(triangleCode / 256))
+                        record[quadrant * 4 + triangleType + 1] = codeBytes[triangleCode]
                     end
                 end
                 if any then

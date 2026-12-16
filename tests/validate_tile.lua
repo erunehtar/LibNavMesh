@@ -1,4 +1,6 @@
 -- Check the structure of one generated tile: the cell map partition, the fine triangle records and the cluster graph.
+-- usage: lua tests\validate_tile.lua <generated-tile.lua>
+-- validate_map.lua runs this file on every tile of a map.
 local tile
 LibStub = function()
     return {
@@ -8,7 +10,7 @@ LibStub = function()
         end,
     }
 end
-assert(loadfile(assert(arg[1], "expected generated tile path")))()
+assert(loadfile(assert((...), "expected generated tile path")))()
 assert(tile.schemaVersion == 1, "tile has schema version " .. tostring(tile.schemaVersion))
 assert(type(tile.sourceProduct) == "string" and tile.sourceProduct ~= "" and type(tile.sourceBuild) == "string" and tile.sourceBuild ~= "",
     "tile does not name its source product and build")
@@ -227,6 +229,10 @@ if tile.clusterGraph then
     end
     -- Whether every bit of a 16-bit mask is also set in another, and how many bits two masks share.
     local function contains(outer, inner)
+        if inner == 0 or inner == outer then
+            return true
+        end
+
         for _ = 1, 16 do
             if inner % 2 == 1 and outer % 2 == 0 then
                 return false

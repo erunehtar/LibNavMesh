@@ -30,7 +30,7 @@ tools\lua51\bin\lua51.exe tools\benchmarks\measure.lua data\wowf\1.60.1.71427\az
 - **Initial footprint**: `collectgarbage("count")` after loading the library and every tile of the map, less the count before; in game, `GetAddOnMemoryUsage` before any search.
 - **Disk**: the total size of `data/`, for example `(Get-ChildItem data -Recurse -File | Measure-Object Length -Sum).Sum / 1MB`; `measure.lua` also prints the size of the map it loads.
 
-The benchmark routes are too few to catch rare faults. `tools\benchmarks\sweep.lua` runs many seeded random synchronous queries on one map (2,000 by default, each origin uniform over the registered tiles and each destination at most 600 yd away), counts each outcome and lists every route the search found but assembly could not walk. It exits nonzero if any exist, so the target is 0 on every map:
+The benchmark routes are too few to catch rare faults. `tools\benchmarks\sweep.lua` runs many seeded random synchronous queries on one map (2,000 by default, each origin uniform over the registered tiles and each destination at most 600 yd away), counts each outcome and lists every route the search found but assembly could not walk. It exits nonzero if any exist, so the target is 0 on every map. The queries are split among one process per logical processor and depend on the seed alone; the search time it prints is summed over busy cores, so use `measure.lua` to compare speed:
 
 ```powershell
 tools\lua51\bin\lua51.exe tools\benchmarks\sweep.lua data\wowf\1.60.1.71427\azeroth 0 2000 11 600
