@@ -95,13 +95,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "Compiler build failed with exit code $LASTEXITCODE."
 }
 
-# Compile one map in one run, so the cluster graph can follow portals across tile seams. The output is streamed so progress
-# shows while it runs; Output lines name the generated scripts, which are returned for the manifest.
-function Invoke-MapCompile($Map, [string] $MapPath, [string[]] $Extra) {
+# Run the compiler on one map. The output is streamed so progress shows while it runs; Output lines name the generated scripts,
+# which are returned for the manifest.
+function Invoke-MapCompiler($Map, [string[]] $Arguments) {
     $scripts = [System.Collections.Generic.List[string]]::new()
     $ErrorActionPreference = 'Continue'
-    & $compiler --map-input (Split-Path -Parent $Map.Tiles[0].FullName) --map-output $MapPath --map-id $Map.MapID `
-        --source-product $Map.Product --source-build $Map.Version --obstacle-rule surfaces --swim-depth $swimDepth @Extra 2>&1 | ForEach-Object {
+    & $compiler @Arguments --map-id $Map.MapID --source-product $Map.Product --source-build $Map.Version 2>&1 | ForEach-Object {
         $text = [string] $_
         if ($text -match '^Output: (.+)$') {
             $scripts.Add([System.IO.Path]::GetFileName($Matches[1]))
@@ -121,25 +120,57 @@ function Invoke-MapCompile($Map, [string] $MapPath, [string[]] $Extra) {
     return , $scripts
 }
 
+# Find a map's steep exceptions with one Lua process per CPU core, each testing its share of the tiles. The shares are joined
+# as they are: the compiler does not depend on the order of the exceptions' tiles.
+function Find-SteepExceptions($Map, [string] $MapPath, [string] $Path) {
+    $shareCount = [Environment]::ProcessorCount
+    $failures = @(1..$shareCount | ForEach-Object -ThrottleLimit $shareCount -Parallel {
+        $output = & $using:lua $using:steepExceptionsTool $using:MapPath ($using:Map).MapID "$using:Path.$_" $_ $using:shareCount 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            "share $_ (exit $LASTEXITCODE): $output"
+        }
+    })
+    if ($failures.Count) {
+        throw "Failed to find the steep exceptions of $($Map.Map): $($failures -join '; ')"
+    }
+    $joined = [System.IO.File]::Create($Path)
+    try {
+        foreach ($share in 1..$shareCount) {
+            $bytes = [System.IO.File]::ReadAllBytes("$Path.$share")
+            $joined.Write($bytes, 0, $bytes.Length)
+            Remove-Item -LiteralPath "$Path.$share"
+        }
+    }
+    finally {
+        $joined.Dispose()
+    }
+}
+
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $manifests = @()
 $total = 0
 $empty = 0
 foreach ($map in $maps) {
-    $mapPath = Join-Path (Join-Path (Join-Path $DataRoot $map.Product) $map.Version) $map.Map
+    $mapFolder = Join-Path (Join-Path $map.Product $map.Version) $map.Map
+    $mapPath = Join-Path $DataRoot $mapFolder
+    $stagingPath = Join-Path (Join-Path $build 'staging') $mapFolder
     [System.IO.Directory]::CreateDirectory($mapPath) | Out-Null
-    # Two passes: the first compile's data shows where the steep rule and route assembly disagree on steep triangles, and
-    # the second compile stores those exceptions and builds the cluster graph with them (see docs/navmesh-compiler.md).
-    Write-Host "Compiling $($map.Product) $($map.Version) $($map.Map): $($map.Tiles.Count) tiles, first pass"
-    $scripts = Invoke-MapCompile $map $mapPath @()
-    Write-Manifest (Join-Path $mapPath 'tiles.xml') 'Script' $scripts
+    if (Test-Path -LiteralPath $stagingPath) {
+        Remove-Item -LiteralPath $stagingPath -Recurse -Force
+    }
+    [System.IO.Directory]::CreateDirectory($stagingPath) | Out-Null
+
+    # The tiles are compiled without the cluster graph first. They show where the steep rule and route assembly disagree on
+    # steep triangles, and the graph is then built with those exceptions (see docs/navmesh-compiler.md).
+    Write-Host "Compiling $($map.Product) $($map.Version) $($map.Map): $($map.Tiles.Count) tiles"
+    $scripts = Invoke-MapCompiler $map @('--map-input', (Split-Path -Parent $map.Tiles[0].FullName), '--map-output', $stagingPath,
+        '--obstacle-rule', 'surfaces', '--swim-depth', $swimDepth, '--no-graph')
+    Write-Manifest (Join-Path $stagingPath 'tiles.xml') 'Script' $scripts
     $exceptions = Join-Path $build "steep_exceptions_$($map.Product)_$($map.Version)_$($map.Map).txt"
     Write-Host "Finding steep exceptions of $($map.Map)"
-    & $lua $steepExceptionsTool $mapPath $map.MapID $exceptions
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to find the steep exceptions of $($map.Map) (exit $LASTEXITCODE)."
-    }
-    Write-Host "Compiling $($map.Product) $($map.Version) $($map.Map): second pass"
-    $scripts = Invoke-MapCompile $map $mapPath @('--steep-exceptions', $exceptions)
+    Find-SteepExceptions $map $stagingPath $exceptions
+    Write-Host "Building the cluster graph of $($map.Map)"
+    $scripts = Invoke-MapCompiler $map @('--graph-input', $stagingPath, '--map-output', $mapPath, '--steep-exceptions', $exceptions)
     $empty += $map.Tiles.Count - $scripts.Count
     $total += $scripts.Count
     $manifests += [PSCustomObject]@{
@@ -161,4 +192,4 @@ foreach ($group in $manifests | Group-Object Product, Version) {
     Write-Manifest (Join-Path $versionPath 'tiles.xml') 'Include' $entries
 }
 Write-Manifest (Join-Path $DataRoot 'tiles.xml') 'Include' @("$ActiveProduct\$ActiveVersion\tiles.xml")
-Write-Host "Compiled $total tiles; skipped $empty empty tiles. Loading $ActiveProduct $ActiveVersion."
+Write-Host "Compiled $total tiles; skipped $empty empty tiles, in $($stopwatch.Elapsed.ToString('m\:ss')). Loading $ActiveProduct $ActiveVersion."

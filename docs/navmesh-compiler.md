@@ -14,7 +14,7 @@ cmake --build $build --config Release
 
 The build folder is ignored by Git.
 
-In VS Code, run **Tasks: Run Task**, then **Compile all exported terrain tiles** to build the compiler and compile every `export/<product>/<version>/maps/<map>/adt_*.obj`. Enter the product and version to load when prompted; all discovered builds are compiled, but only the selected build is included by `data/tiles.xml` because overlapping tiles from different builds cannot be registered together. Each map is compiled in map mode, so its cluster graph can follow portals across tile seams, with `--obstacle-rule surfaces` and in two passes: `tools/compiler/steep_exceptions.lua` reads the first pass's tiles, and the second pass compiles the map again with `--steep-exceptions` (see [Steep Exceptions](world-features.md#steep-exceptions)); the exceptions file is kept in the build folder. Output goes to `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`, preserving the source filename's coordinate order, with generated manifests at map and version level. The root addon XML loads the selected manifest, including when the library is embedded. The task requires PowerShell 7 (`pwsh`), CMake, and Visual Studio 2022 C++ build tools; it shows the compiler's progress, with estimated time remaining for the long phases, as it runs.
+In VS Code, run **Tasks: Run Task**, then **Compile all exported terrain tiles** to build the compiler and compile every `export/<product>/<version>/maps/<map>/adt_*.obj`. Enter the product and version to load when prompted; all discovered builds are compiled, but only the selected build is included by `data/tiles.xml` because overlapping tiles from different builds cannot be registered together. Each map is compiled in map mode, so its cluster graph can follow portals across tile seams, with `--obstacle-rule surfaces` and in three stages: the map form compiles the tiles without a cluster graph into `staging/` in the build folder, `tools/compiler/steep_exceptions.lua` finds the [steep exceptions](world-features.md#steep-exceptions) in those tiles with one process per CPU core, and the graph form adds the cluster graph and the exceptions and writes the finished tiles to `data/`. The staged tiles and the exceptions file are kept in the build folder, so the last two stages can be run again alone after a change to the graph or to the runtime's walk rules. Output goes to `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`, preserving the source filename's coordinate order, with generated manifests at map and version level. The root addon XML loads the selected manifest, including when the library is embedded. The task requires PowerShell 7 (`pwsh`), CMake, and Visual Studio 2022 C++ build tools; it shows the compiler's progress, with estimated time remaining for the long phases, as it runs.
 
 The task compiles every map directory under each exported version's `maps` folder. It uses map IDs 0 for the `azeroth` folder and 1 for `kalimdor`, and treats any folder named by a number (wow.export uses the map ID when the client gives a map no directory name) as that map ID. Any other folder name fails rather than guessing an ID; add its verified map ID to `$mapIDs` in `tools/compiler/compile_all_tiles.ps1`. Exports with neither vertices nor faces are reported and omitted; malformed or unsupported geometry stops the task. Existing Lua files not represented by the current exports are not deleted or included in the newly generated manifests.
 
@@ -29,19 +29,60 @@ Compile a whole map with its source product and build:
   --source-build 1.60.1.71427
 ```
 
-Map mode compiles every `adt_<Y>_<X>.obj` in the input directory on all CPU cores, builds the map's cluster graph, and writes one Lua file per tile, printing an `Output:` line for each. Tiles without geometry are reported and skipped. Regenerating every map took about 30 minutes on a 24-thread desktop before obstacles and needs about 5 GB of memory for Kalimdor; with obstacles, Azeroth alone takes about 13 minutes, most of it in the per-tile raster.
+Map mode compiles every `adt_<Y>_<X>.obj` in the input directory on all CPU cores, builds the map's cluster graph, and writes one Lua file per tile, printing an `Output:` line for each. Tiles without geometry are reported and skipped. See [Compile Time](#compile-time) for how long it takes.
+
+The graph form builds the cluster graph from tiles the map form compiled with `--no-graph`, and stores the steep exceptions:
+
+```powershell
+& "$build\Release\navmesh_compile.exe" `
+  --graph-input "<staged map folder>" `
+  --map-output ".\data\wowf\1.60.1.71427\azeroth" `
+  --steep-exceptions "<exceptions file>" `
+  --map-id 0 `
+  --source-product wowf `
+  --source-build 1.60.1.71427
+```
+
+It reads every `.lua` tile in the input folder, so the folder must hold one map and no stale tiles; a tile of another map, build or format stops it.
 
 A single tile can still be compiled with `--input <adt.obj> --output <tile.lua>` and the same `--map-id`, `--source-product` and `--source-build` options. Such a tile has no cluster graph, and a map with any tile lacking one is searched without the hierarchy (see below). Its obstacles come from its own placement file and those of its eight neighbors, so objects across a seam carve it too.
 
-Both forms take two obstacle options and two prototype options, for walkable surfaces and liquids; the map form also takes the steep exceptions:
+The tile and map forms take two obstacle options and two prototype options, for walkable surfaces and liquids; the last two options belong to the map and graph forms:
 
 - `--obstacle-rule none|any|medial|centroid|surfaces` chooses how blocked samples carve fine triangles (see [Obstacles](#obstacles)). `none` compiles terrain only, as before step 1. The default is `medial`; see [world-features.md](world-features.md#carving-current-data). `surfaces` replaces carving with the walkable-surfaces format of [Phase 2 Format](world-features.md#phase-2-format): ground masks, layer pieces and links, joined across tile seams in the map form and within the tile in the tile form. Ground that no step-height path joins to open ground is culled; the map form compiles the tiles holding such ground across a seam a second time (see [Sealed Ground](world-features.md#sealed-ground)), and the tile form keeps ground that reaches the tile's border. The runtime reads it since phase 3, and `data/` is generated with it since phase 4.
 - `--obstacle-debug <dir>` writes, for every tile with a blocked sample, `blocked_<Y>_<X>.bin`: a text header line `LNMBLOCKED 1 <originX> <originZ> <step> <side>`, then one bit per raster sample, row-major by Z then X, least significant bit first. `tools\benchmarks\route.lua --obstacles <dir>` checks routes against these bitmaps. The tile form also writes `obstacles_<Y>_<X>.obj`, in the terrain OBJ's frame, with the placed collision reaching the tile as object `collision` and the carved triangles, raised 0.05 yd, as object `carved`, to inspect over the terrain OBJ. Keep the directory outside `data/`, for example in a scratch folder; the Azeroth bitmaps take several hundred megabytes.
 - `--swim-depth <yards>` runs the terrain liquid prototype of [step 2](world-features.md#step-2-phases): it reads each tile's `liquid_<Y>_<X>.json` and the version's `LiquidType-enUS.csv`, prints every liquid type the tiles use with its class (water or hazard), and prints the area that is shallow, swum, deep or hazard. Water at least that deep is swum; shallower water is walked through like dry ground. With `--surfaces` or `--obstacle-rule surfaces`, swum water also becomes a floor of that heightfield, at the height of a swimmer's feet, replacing the bed below it, and hazards lose every floor under their surface (see [Phase 2 Results: Swim Floors](world-features.md#phase-2-results-swim-floors)). Under `--obstacle-rule surfaces` it writes the water into the tiles in the format of [Phase 3 Results](world-features.md#phase-3-results-format-and-per-class-lengths); under the other rules the compiled data is unchanged, and without the option liquids are not read. A liquid type missing from the table stops the compiler.
-- `--steep-exceptions <file>`, in the map form under `--obstacle-rule surfaces` only, reads the portal pairs of steep triangles whose walkability differs from the steep rule, one per line as `tileY tileX triangle fromSlot toSlot walkable`, as `lua tools\compiler\steep_exceptions.lua <data-map-dir> <map-id> <file>` writes them from a first compile of the same map. The cluster graph follows them, and each tile stores its own in `steepExceptions`. The compiler stops if an exception names a triangle that is not a steep fine one or a portal it lacks, which means the file comes from other data. Run the tool without a file on the second compile's output to check it: it must report no pair that disagrees with the data.
+- `--no-graph`, in the map form only, leaves the cluster graph to the graph form.
+- `--steep-exceptions <file>`, in the graph form only, reads the portal pairs of steep triangles whose walkability differs from the steep rule, one per line as `tileY tileX triangle fromSlot toSlot walkable`, as `lua tools\compiler\steep_exceptions.lua <data-map-dir> <map-id> <file>` writes them from the tiles the graph form reads. With a share and a share count after the file, the tool tests only that share of the tiles; the shares' files joined in any order are the whole map's exceptions. The cluster graph follows them, and each tile stores its own in `steepExceptions`. The compiler stops if an exception names a triangle that is not a steep fine one or a portal it lacks, which means the file comes from other data. Run the tool without a file on the finished tiles to check them: it must report no pair that disagrees with the data.
 - `--surfaces <dir>` also builds the column heightfield of phase 1 of [walkable surfaces](world-features.md#step-1-walkable-surfaces) for every tile and prints its totals; the compiled data is unchanged, so combine it with `--obstacle-rule none` to skip carving. It writes, for every tile with a sample whose ground has no walkable floor within step height, `blocked_<Y>_<X>.bin` in the `--obstacle-debug` bitmap format, so `route.lua --obstacles <dir>` checks routes against it. The tile form also writes `surfaces_<Y>_<X>.obj`, in the terrain OBJ's frame, with the walkable floors of every cell holding collision as objects `layer0`, `layer1` and up by their rank in their column from the bottom, and `surfaces_<Y>_<X>.bin`: a text header line `LNMSURFACES 1 <originX> <originZ> <step> <side>`, then per raster sample, row-major by Z then X, a float32 ground height (NaN over a terrain hole), a uint8 floor count, with `--swim-depth` a uint8 liquid class (0 shallow, 1 swum, 2 deep, 3 hazard, 255 none; the header then starts with `LNMSURFACES 2`) and, per floor from the bottom, a float32 height and a uint32 component number within the tile. A tile's dump takes about 40 to 60 MB and its OBJ up to about 350 MB.
 
 The tool writes one Lua file per tile. Keep compiled chunks under `data/<product>/<version>/<map>/` inside the LibNavMesh addon, using the source product, build, and map. The root XML loads the generated tile manifest after `LibNavMesh.lua`; separate load-on-demand data addons are deferred until load time is addressed. Generated data of another schema version is rejected and must be regenerated.
+
+## Compile Time
+
+`compile_all_tiles.ps1` regenerates the three maps in 4 min 39 s on a 12-core, 24-thread desktop (2026-12-16), against about 86 minutes before, with every file byte-identical. Seconds by map, the old pass having run twice:
+
+| Stage | Azeroth before | Azeroth | Kalimdor before | Kalimdor |
+| --- | --- | --- | --- | --- |
+| Load collision meshes | 49 | 0.4 | 27 | 0.2 |
+| Compile tiles | 596 | 39 | 743 | 50 |
+| Compile tiles again, culling sealed ground | 269 | 27 | 359 | 36 |
+| Build the cluster graph | 93 | 26 | 125 | 33 |
+| Write tiles | 17 | 0.6 | 22 | 0.8 |
+| Find steep exceptions | 131 | 22 | 261 | 38 |
+
+What made the difference, largest first:
+
+- **No streams in threads.** Constructing a C++ stream takes a lock shared by the whole process. One per OBJ line kept the threads waiting on each other: 24 terrain-only tiles took 0.7 s in 24 processes and over 20 s in 24 threads. OBJ files are now read whole and parsed with `std::from_chars`, and tiles are formatted into a string. Keep streams, and anything else that uses the C++ locale, out of code that runs per line or per value in the workers.
+- **One compile instead of two.** Only the cluster graph and the `steepExceptions` field depend on the exceptions, so the graph form rebuilds just those.
+- **Border runs, tile writing and the exceptions tool** run on all cores.
+- **The surface raster** skips columns without collision, rejects floors by height before measuring distances, and clips a triangle along X once per raster column. The arithmetic and its order are unchanged, so the data is too.
+
+The compiler prints each stage's time, and under `Thread time` how long all threads together spent in each part of the tile compile. What remains is spread evenly over the surface raster. Culling sealed ground still compiles about half the tiles a second time; keeping their rasters in memory would save most of that, at the cost of several gigabytes.
+
+Kalimdor needs the most memory, about 6.4 GB while compiling its tiles and 5.8 GB while building its graph.
+
+The four axes of path-search measurement are unchanged, since the data is byte-identical.
 
 ## Current Tile Schema
 

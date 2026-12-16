@@ -4,7 +4,9 @@
 -- or a mask leaves no downhill walk, the two disagree. This tool runs the runtime's own assembly code on every directed pair
 -- of portals of every steep triangle where that can happen, and writes each pair whose walkability differs from the rule, for
 -- navmesh_compile --steep-exceptions. Run on data compiled with the exceptions, it reports pairs the exceptions still miss.
--- usage: lua tools\compiler\steep_exceptions.lua <data-map-dir> <map-id> [output-file]
+-- With a share and a share count, it tests only every share-count-th tile, so that several processes can split a map; their
+-- output files joined in any order are the whole map's exceptions.
+-- usage: lua tools\compiler\steep_exceptions.lua <data-map-dir> <map-id> [output-file [share share-count]]
 local assert = assert
 local format = string.format
 local open = io.open
@@ -12,9 +14,12 @@ local print = print
 local sort = table.sort
 local tonumber = tonumber
 
-local dataDirectory = assert(arg[1], "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file]")
-local mapID = assert(tonumber(arg[2]), "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file]")
+local dataDirectory = assert(arg[1], "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file [share share-count]]")
+local mapID = assert(tonumber(arg[2]), "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file [share share-count]]")
 local outputPath = arg[3]
+local share = tonumber(arg[4] or 1) -- From 1 to shareCount.
+local shareCount = tonumber(arg[5] or 1)
+assert(share and shareCount and share >= 1 and share <= shareCount, "the share must be from 1 to the share count")
 
 local CELLS_PER_AXIS = 128 -- Fine cells per tile side.
 local TRIANGLES_PER_TYPE = CELLS_PER_AXIS * CELLS_PER_AXIS -- Triangle IDs of one triangle type in a tile.
@@ -96,7 +101,8 @@ for tileIndex in pairs(tiles) do
 end
 sort(tileIndices)
 
-for _, tileIndex in ipairs(tileIndices) do
+for position = share, #tileIndices, shareCount do
+    local tileIndex = tileIndices[position]
     local tile = tiles[tileIndex]
     local context = NewContext()
     for cellZ = 0, CELLS_PER_AXIS - 1 do
