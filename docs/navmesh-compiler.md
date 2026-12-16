@@ -16,7 +16,7 @@ The build folder is ignored by Git.
 
 In VS Code, run **Tasks: Run Task**, then **Compile all exported terrain tiles** to build the compiler and compile every `export/<product>/<version>/maps/<map>/adt_*.obj`. Enter the product and version to load when prompted; all discovered builds are compiled, but only the selected build is included by `data/tiles.xml` because overlapping tiles from different builds cannot be registered together. Each map is compiled in map mode, so its cluster graph can follow portals across tile seams, with `--obstacle-rule surfaces` and in three stages: the map form compiles the tiles without a cluster graph into `staging/` in the build folder, `tools/compiler/steep_exceptions.lua` finds the [steep exceptions](world-features.md#steep-exceptions) in those tiles with one process per CPU core, and the graph form adds the cluster graph and the exceptions and writes the finished tiles to `data/`. The staged tiles and the exceptions file are kept in the build folder, so the last two stages can be run again alone after a change to the graph or to the runtime's walk rules. Output goes to `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`, preserving the source filename's coordinate order, with generated manifests at map and version level. The root addon XML loads the selected manifest, including when the library is embedded. The task requires PowerShell 7 (`pwsh`), CMake, and Visual Studio 2022 C++ build tools; it shows the compiler's progress, with estimated time remaining for the long phases, as it runs.
 
-The task compiles every map directory under each exported version's `maps` folder. It uses map IDs 0 for the `azeroth` folder and 1 for `kalimdor`, and treats any folder named by a number (wow.export uses the map ID when the client gives a map no directory name) as that map ID. Any other folder name fails rather than guessing an ID; add its verified map ID to `$mapIDs` in `tools/compiler/compile_all_tiles.ps1`. Exports with neither vertices nor faces are reported and omitted; malformed or unsupported geometry stops the task. Existing Lua files not represented by the current exports are not deleted or included in the newly generated manifests.
+The task compiles every map directory under each exported version's `maps` folder. It uses map IDs 0 for the `azeroth` folder and 1 for `kalimdor`, and treats any folder named by a number (wow.export uses the map ID when the client gives a map no directory name) as that map ID. Any other folder name fails rather than guessing an ID; add its verified map ID to `$mapIDs` in `tools/compiler/map_ids.ps1`. Exports with neither vertices nor faces are reported and omitted; malformed or unsupported geometry stops the task. Existing Lua files not represented by the current exports are not deleted or included in the newly generated manifests.
 
 Compile a whole map with its source product and build:
 
@@ -161,6 +161,21 @@ Desktop tests and benchmarks should use Lua 5.1, the language version of the gam
 Run `lua tests\validate_map.lua <map-data-dir>` to run `validate_tile.lua` on every tile of a map and print the totals; it lists each invalid tile and exits nonzero if there is one.
 
 `validate_map.lua`, `tools\compiler\steep_exceptions.lua` and `tools\benchmarks\sweep.lua` run one process per logical processor through `support.runWorkers`; set the `NUMBER_OF_PROCESSORS` environment variable lower to leave cores free. Each worker takes items from its own list, then from the end of the others', claiming each by creating a file exclusively. Workers return their results through `support.finishWorker` when they end: one that printed as it went would fill its pipe and wait for the workers read before it.
+
+### Validate Compiled Data
+
+In VS Code, run **Tasks: Run Task**, then **Validate compiled data** to check whatever is in `data/`, without compiling. It runs `tools\compiler\validate_data.ps1`, which needs PowerShell 7 and the Lua 5.1 interpreter above, and finds every `data/<product>/<version>/<map>` folder, whether or not `data/tiles.xml` loads it. Pass `-DataRoot <dir>` to check another folder with the same layout. The checks are:
+
+| Check | Runs | Fails when |
+| --- | --- | --- |
+| Test suites | `tests\run.lua`, once | a suite fails |
+| Tiles | `tests\validate_map.lua`, per map | a tile is invalid |
+| Steep exceptions | `tools\compiler\steep_exceptions.lua --strict`, per map | a portal pair disagrees with the data |
+| Sweep | `tools\benchmarks\sweep.lua` with 2,000 queries, seed 11, up to 600 yd, per map | a found route fails verification |
+
+The checks run one after another, since each already uses every core. A failed check does not stop the others. The script ends with the result and time in milliseconds of each check, and exits with code 1 if any failed. Map folders get their IDs from `tools/compiler/map_ids.ps1`, as in the compile task; the steep exceptions and sweep checks of a folder with an unknown name fail.
+
+Without `--strict`, `steep_exceptions.lua` exits with code 0 however many pairs disagree. The compile task relies on that, because the staged tiles it examines have no exceptions yet.
 
 ### Check Time
 

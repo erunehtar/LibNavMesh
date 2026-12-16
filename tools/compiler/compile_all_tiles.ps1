@@ -14,10 +14,7 @@ if (-not $ExportRoot) {
 if (-not $DataRoot) {
     $DataRoot = Join-Path $PSScriptRoot '..\..\data'
 }
-$mapIDs = @{
-    azeroth = 0
-    kalimdor = 1
-}
+. (Join-Path $PSScriptRoot 'map_ids.ps1')
 $build = Join-Path $PSScriptRoot 'build'
 $compiler = Join-Path $build 'Release\navmesh_compile.exe'
 $lua = Join-Path $PSScriptRoot '..\lua51\bin\lua51.exe'
@@ -47,21 +44,11 @@ $maps = @(
                 foreach ($map in Get-ChildItem -LiteralPath $mapsPath -Directory | Sort-Object Name) {
                     $tiles = @(Get-ChildItem -LiteralPath $map.FullName -File -Filter 'adt_*.obj' | Sort-Object Name)
                     if ($tiles.Count -gt 0) {
-                        # Blizzard names a few maps (azeroth, kalimdor); every other folder is named by its numeric map ID.
-                        if ($mapIDs.ContainsKey($map.Name)) {
-                            $mapID = $mapIDs[$map.Name]
-                        }
-                        elseif ($map.Name -match '^\d+$') {
-                            $mapID = [int] $map.Name
-                        }
-                        else {
-                            throw "Unknown map '$($map.Name)'; name its folder by numeric map ID or add it to `$mapIDs in tools\compiler\compile_all_tiles.ps1."
-                        }
                         [PSCustomObject]@{
                             Product = $product.Name
                             Version = $version.Name
                             Map = $map.Name
-                            MapID = $mapID
+                            MapID = Get-MapID $map.Name
                             Tiles = $tiles
                         }
                     }

@@ -5,17 +5,20 @@
 -- of portals of every steep triangle where that can happen, and writes each pair whose walkability differs from the rule, for
 -- navmesh_compile --steep-exceptions. Run on data compiled with the exceptions, it reports pairs the exceptions still miss.
 -- The tiles are split among one process per logical processor.
--- usage: lua tools\compiler\steep_exceptions.lua <data-map-dir> <map-id> [output-file]
+-- With --strict, the tool exits nonzero if any pair disagrees with the data, as it must not on finished data.
+-- usage: lua tools\compiler\steep_exceptions.lua [--strict] <data-map-dir> <map-id> [output-file]
 local assert = assert
 local dofile = dofile
+local exit = os.exit
 local format = string.format
 local ipairs = ipairs
 local open = io.open
 local print = print
+local remove = table.remove
 local sort = table.sort
 local tonumber = tonumber
 
-local USAGE = "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file]"
+local USAGE = "usage: steep_exceptions.lua [--strict] <data-map-dir> <map-id> [output-file]"
 local CELLS_PER_AXIS = 128 -- Fine cells per tile side.
 local TRIANGLES_PER_TYPE = CELLS_PER_AXIS * CELLS_PER_AXIS -- Triangle IDs of one triangle type in a tile.
 local TRIANGLE_SLOTS = 65536 -- Triangle IDs per tile.
@@ -27,6 +30,12 @@ local OUTER_DELTA_Z = { [0] = 0, 1, 0, -1 }
 
 local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
 local worker = support.takeWorker()
+
+local strict = arg[1] == "--strict"
+if strict then
+    remove(arg, 1) -- The workers get the remaining arguments.
+end
+
 local dataDirectory = assert(arg[1], USAGE)
 local mapID = assert(tonumber(arg[2]), USAGE)
 local outputPath = arg[3]
@@ -67,7 +76,7 @@ if not worker then
         end
         file:close()
     end
-    return
+    exit(strict and totals[5] > 0 and 1 or 0)
 end
 
 local library = support.loadLibrary()

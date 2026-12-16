@@ -20,6 +20,22 @@
             "runOptions": {
                 "instanceLimit": 1
             }
+        },
+        {
+            "label": "Validate compiled data",
+            "type": "process",
+            "command": "pwsh",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}\\tools\\compiler\\validate_data.ps1"
+            ],
+            "problemMatcher": [],
+            "runOptions": {
+                "instanceLimit": 1
+            }
         }
     ],
     "inputs": [
