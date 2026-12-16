@@ -474,6 +474,30 @@ On the whole maps, with the same runtime:
 
 The footprint and disk grow by about 1% because pruning keeps more edges, 10% more on Azeroth. The search's estimate now exceeds the finished route by about 1% instead of 9 to 10%, and straightening adds 12 s to a 17 minute compile. `data/` holds all three maps compiled this way. Every tile passes `tests/validate_tile.lua`, no steep portal pair disagrees with the data, and 10,500 random queries over the three maps find the same number of routes as before, 0.2% faster in total, with no verification failure.
 
+**Lines along a cell edge (2026-12-16).** The compiler's segment test left out two checks of the runtime's `IsSegmentWalkable`: a segment along a cell line is also checked 0.005 yd to each side, and a piece on a leaf's diagonal against both triangles. Cluster borders are cell lines, so many edges were stored at the length of a line the runtime refuses, and the search chose moves that were far longer to walk. On Stormwind to Blackrock an edge of 4.2 yd near worldX −9600, worldY −1640 was walked as a loop of about 95 yd, which smoothing cut down to a visible curl. With both checks in the compiler the curl is gone and the route takes 785.0 s instead of 789.8 s at default speeds. Of the straight Azeroth edges along a line, in clusters without water, the runtime refuses 1,158 of 221,909 instead of 33,621 of 254,340. Walking about 1% of the edges of those clusters as the runtime does, 18 are over 10% plus 2 yd longer than stored instead of 177, the worst by 29 yd instead of 218. Giving the compiler the runtime's finer probe distances as well did not improve this meaningfully, so they were left alone.
+
+| Axis | Before | With both checks |
+| --- | --- | --- |
+| stormwind-blackrock | 257 ms, 20.64 MiB | 257 ms, 20.60 MiB |
+| stratholme-thandol | 387 ms, 28.71 MiB | 388 ms, 28.71 MiB |
+| plaguelands-stranglethorn | 1,752 ms, 85.37 MiB | 1,698 ms, 84.95 MiB |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 86.2 / 113.4 / 5.0 MiB | 86.8 / 114.1 / 5.0 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 224.4 / 293.5 / 12.1 MiB | 225.9 / 295.2 / 12.2 MiB |
+
+The footprint and disk grow by 0.6 to 0.7% because pruning can no longer drop an edge in favor of a route that cannot be walked at its stored length. Only `clusterGraph` changes in the data. Every tile passes `tests/validate_tile.lua`, and 8,000 random queries over the three maps have the same outcomes as before, with no verification failure.
+
+**Links touched without crossing (2026-12-16).** In the Eastern Plaguelands tunnel near worldX 2929, worldY −2696, the route from Stratholme to the Thandol Span overshot a link between two layer pieces by 4 yd and came back. The lengths there are right, and they make the search follow a row of links along a cell line, touching some without crossing. Smoothing let a segment end at such a link only on the piece the route had recorded for it, so it refused the straight line that arrives on the other piece. Route points at a link between two pieces now keep both, and `Surface.IsRouteSegmentWalkable`, which smoothing and verification share, accepts either. The route no longer doubles back there and takes 1,009.5 s instead of 1,010.3 s. Of 2,811 found routes in 4,500 random queries over the three maps, 25 get shorter, by up to 36 yd, one gets 0.5 yd longer, and no outcome changes. The compiler's straightening keeps the stricter rule, so a stored length can be slightly too long at such a link; the data is unchanged.
+
+| Axis (Azeroth) | Before | Either piece |
+| --- | --- | --- |
+| stormwind-blackrock | 271 to 273 ms, 20.60 MiB | 267 to 275 ms, 20.62 MiB |
+| stratholme-thandol | 413 to 416 ms, 28.71 MiB | 411 to 412 ms, 28.89 MiB |
+| plaguelands-stranglethorn | 1,802 to 1,804 ms, 84.95 MiB | 1,808 to 1,813 ms, 85.59 MiB |
+| Initial footprint | 86.8 MiB | 86.8 MiB |
+| Disk | 225.9 MiB | 225.9 MiB |
+
+Memory per query rises by up to 0.8%, for the second piece kept at each link point.
+
 Not solved: smoothing can drop a waypoint but not move one, so a route may still clip water that a small bend would avoid. From Light's Hope Chapel to the Thandol Span it swims 30 yd near worldX 1006, worldY −2889, and no penalty up to 30% changes that. Moving the points where a route enters and leaves water is the next step.
 
 ### Lava and Slime

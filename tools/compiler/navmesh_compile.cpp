@@ -123,6 +123,9 @@ constexpr double kOtherClassWeight = 3.0; // Weight of crossing water to a land 
 constexpr double kEdgePruneAllowance = 1.0; // Yards by which a route through another entrance may exceed a dropped edge.
 constexpr double kEdgePruneFactor = 0.01; // Fraction of a dropped edge's cost that such a route may also exceed it by.
 constexpr double kWalkProbe = 0.003; // Yards past a leaf boundary at which a segment walk looks up the next leaf.
+constexpr double kDiagonalTolerance = 0.000001; // Leaf half-sides within which a segment on a leaf's diagonal touches both triangles; as in the runtime.
+constexpr double kBoundaryTolerance = 0.003; // Yards within which a segment lies on a cell line, as in the runtime.
+constexpr double kBoundaryOffset = 0.005; // Yards to each side at which a segment on a cell line is also checked, as in the runtime.
 constexpr int kReachabilityHubs = 16; // Largest strongly connected entrance groups whose reachability each entrance records.
 
 // With liquids, an edge stores its length in each movement class, and the runtime takes the cheapest at the query's speeds. The
@@ -6365,9 +6368,9 @@ private:
         return false;
     }
 
-    // Whether a straight segment on the ground is walkable, as the runtime's IsSegmentWalkable tests it, adding its length in each
-    // movement class to lengths.
-    bool IsGroundSegmentWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths) const
+    // Whether a straight segment on the ground is walkable, as the runtime's IsSegmentInteriorWalkable tests it, adding its length
+    // in each movement class to lengths.
+    bool IsGroundLineWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths) const
     {
         const double deltaX = endX - startX;
         const double deltaY = endY - startY;
@@ -6433,18 +6436,30 @@ private:
                 const double middle = (cuts[piece] + cuts[piece + 1]) / 2.0 - probe;
                 const double x = offsetX + middle * slopeX;
                 const double z = offsetZ + middle * slopeZ;
-                const int type = std::abs(x) >= std::abs(z) ? (x >= 0 ? 0 : 2) : (z >= 0 ? 1 : 3);
-                const int index = view->leafIndex[type * kTrianglesPerType + leafZ * kCellsPerAxis + leafX];
-                if (index < 0)
+                // Triangle types 0 to 3 lie toward +x, +z, -x and -z; a piece on a diagonal is checked against both triangles.
+                const double tolerance = kDiagonalTolerance * size;
+                const bool inside[4] = {x >= std::abs(z) - tolerance, z >= std::abs(x) - tolerance,
+                    -x >= std::abs(z) - tolerance, -z >= std::abs(x) - tolerance};
+                int moveClass = 0;
+                for (int type = 0; type < 4; ++type)
                 {
-                    return false;
+                    if (!inside[type])
+                    {
+                        continue;
+                    }
+                    const int index = view->leafIndex[type * kTrianglesPerType + leafZ * kCellsPerAxis + leafX];
+                    if (index < 0)
+                    {
+                        return false;
+                    }
+                    const GraphLeaf& leaf = leaves_[index];
+                    if (leaf.steep && leaf.gradientX * deltaY + leaf.gradientZ * deltaX > 0)
+                    {
+                        return false;
+                    }
+                    moveClass = leaf.moveClass;
                 }
-                const GraphLeaf& leaf = leaves_[index];
-                if (leaf.steep && leaf.gradientX * deltaY + leaf.gradientZ * deltaX > 0)
-                {
-                    return false;
-                }
-                lengths[leaf.moveClass] += (cuts[piece + 1] - cuts[piece]) * length;
+                lengths[moveClass] += (cuts[piece + 1] - cuts[piece]) * length;
             }
 
             const int cell = leafZ * kCellsPerAxis + leafX;
@@ -6464,6 +6479,44 @@ private:
             progress = exit;
         }
         return true;
+    }
+
+    // Whether a straight segment on the ground is walkable, as the runtime's IsSegmentWalkable tests it: a segment along a cell
+    // line borders the leaves on both sides of it, so it is also checked slightly to each side. An edge priced by a line the
+    // runtime refuses sends routes on whatever detour the runtime then finds.
+    bool IsGroundSegmentWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths) const
+    {
+        if (!IsGroundLineWalkable(startX, startY, endX, endY, lengths))
+        {
+            return false;
+        }
+        const GraphTileView* view = ViewAt(startX, startY);
+        if (view == nullptr)
+        {
+            return true;
+        }
+        const auto onCellLine = [](double fromOrigin)
+        {
+            constexpr double kCellSide = kGridStep * 2.0;
+            return std::abs(fromOrigin - std::round(fromOrigin / kCellSide) * kCellSide) <= kBoundaryTolerance;
+        };
+        double offsetX = 0.0;
+        double offsetY = 0.0;
+        if (std::abs(endX - startX) <= kBoundaryTolerance)
+        {
+            offsetX = onCellLine(startX - view->tile->originZ) ? kBoundaryOffset : 0.0;
+        }
+        else if (std::abs(endY - startY) <= kBoundaryTolerance)
+        {
+            offsetY = onCellLine(startY - view->tile->originX) ? kBoundaryOffset : 0.0;
+        }
+        if (offsetX == 0.0 && offsetY == 0.0)
+        {
+            return true;
+        }
+        MoveLengths unused{}; // The segment itself is measured; its two sides are only checked.
+        return IsGroundLineWalkable(startX + offsetX, startY + offsetY, endX + offsetX, endY + offsetY, unused)
+            && IsGroundLineWalkable(startX - offsetX, startY - offsetY, endX - offsetX, endY - offsetY, unused);
     }
 
     // Whether a straight segment stays on layer pieces joined by links, as the runtime's IsLayerSegmentWalkable tests it.

@@ -528,6 +528,25 @@ while not asyncRamp do
 end
 assert(#assert(library.GetPathWaypoints(asyncRamp)) >= 2)
 
+-- A link point lies on both its pieces, so a segment may reach or leave it on either, and on no other piece.
+do
+    local surface = support.upvalue(support.upvalue(library.FindPath, "FindPathCore"), "Surface")
+    local tileIndex = ramp.tileY * 64 + ramp.tileX
+    local context = { tiles = { [tileIndex] = ramp }, paces = { 1, 1, 1 } }
+    local westPiece, eastPiece = surface.GetNodeLeafKey(tileIndex, 1, 0, 4), surface.GetNodeLeafKey(tileIndex, 2, 0, 4)
+    local function routePoint(gridX, piece, otherPiece)
+        local position = point(96, gridX, 0.6)
+        return { worldX = position.worldX, worldY = position.worldY, inSurface = piece, outSurface = piece, otherInSurface = otherPiece, otherOutSurface = otherPiece }
+    end
+    local west, east = routePoint(3, westPiece), routePoint(5, eastPiece)
+    for _, link in ipairs({ routePoint(4, eastPiece, westPiece), routePoint(4, westPiece, eastPiece) }) do
+        assert(surface.IsRouteSegmentWalkable(context, west, link) and surface.IsRouteSegmentWalkable(context, link, west))
+        assert(surface.IsRouteSegmentWalkable(context, east, link) and surface.IsRouteSegmentWalkable(context, link, east))
+    end
+    assert(not surface.IsRouteSegmentWalkable(context, west, routePoint(4, eastPiece)))
+    assert(not surface.IsRouteSegmentWalkable(context, west, routePoint(4, eastPiece, eastPiece + 1)))
+end
+
 -- Water: a lake of cells 20 to 29 lies between two points on its west and east shores, centered on them or reaching far north.
 local function lakeTile(mapID, lastCellZ, triangleCode, level)
     local water, levels = {}, {}

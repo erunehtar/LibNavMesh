@@ -2208,15 +2208,16 @@ end
 --- @param endY number Segment end on the horizontal-on-map axis.
 --- @param startLeafKey integer Layer piece the segment starts on.
 --- @param endLeafKey integer Layer piece the segment must end on.
+--- @param otherEndLeafKey integer? Another layer piece it may end on, when the end joins two.
 --- @return boolean walkable Whether the whole segment is allowed.
-function Surface.IsLayerSegmentWalkable(context, startX, startY, endX, endY, startLeafKey, endLeafKey)
+function Surface.IsLayerSegmentWalkable(context, startX, startY, endX, endY, startLeafKey, endLeafKey, otherEndLeafKey)
     local tiles = context.tiles
     local tileIndex, cellX, cellZ, node = Surface.DecodeLeafKey(startLeafKey)
     local tile = tiles[tileIndex]
     local deltaX, deltaY = endX - startX, endY - startY
     local length = sqrt(deltaX * deltaX + deltaY * deltaY)
     if not tile or length < PATH_SMOOTH_PROBE_STEP then
-        return tile ~= nil and startLeafKey == endLeafKey
+        return tile ~= nil and (startLeafKey == endLeafKey or startLeafKey == otherEndLeafKey)
     end
 
     -- Samples counted from the start tile's corner, continued across its edges; neighboring tiles' rasters line up with it to
@@ -2315,7 +2316,8 @@ function Surface.IsLayerSegmentWalkable(context, startX, startY, endX, endY, sta
             end
         end
     end
-    return Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, node) == endLeafKey
+    local reached = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, node)
+    return reached == endLeafKey or reached == otherEndLeafKey
 end
 
 ------------------------------------------------------------------------------------------------------------------------
@@ -3984,6 +3986,8 @@ end
 --- @field worldY number Position on the horizontal-on-map axis.
 --- @field inSurface integer Surface walked into the point: 0 for the ground, else the layer piece's leaf key.
 --- @field outSurface integer Surface walked out of the point.
+--- @field otherInSurface integer? At a link between two layer pieces, the piece that is not inSurface; a segment may reach the point on either.
+--- @field otherOutSurface integer? At a link between two layer pieces, the piece that is not outSurface; a segment may leave the point on either.
 
 --- Test whether a straight segment between two route points can be walked on one surface: the ground, or layer pieces joined by links.
 --- @param context LibNavMesh.SearchContext Query state.
@@ -3998,7 +4002,11 @@ function Surface.IsRouteSegmentWalkable(context, from, to)
     elseif startSurface == 0 or endSurface == 0 then
         return false
     end
-    if not Surface.IsLayerSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY, startSurface, endSurface) then
+    -- A link point lies on both its pieces, and the route may touch it without crossing, so the piece it was reached on does not bind.
+    local fromX, fromY, toX, toY = from.worldX, from.worldY, to.worldX, to.worldY
+    local otherStart, otherEnd = from.otherOutSurface, to.otherInSurface
+    if not Surface.IsLayerSegmentWalkable(context, fromX, fromY, toX, toY, startSurface, endSurface, otherEnd)
+        and not (otherStart and Surface.IsLayerSegmentWalkable(context, fromX, fromY, toX, toY, otherStart, endSurface, otherEnd)) then
         return false
     end
 
@@ -4092,6 +4100,14 @@ function Surface.BuildRoute(context, nodes, directHops)
     end
     points[1].inSurface = points[1].outSurface
     points[count].outSurface = points[count].inSurface
+    for index = 2, count - 1 do
+        local leafA, leafB = leaves[index][1], leaves[index][2]
+        if leafB and leafA >= SURFACE.PIECE_LEAF_BASE and leafB >= SURFACE.PIECE_LEAF_BASE then
+            local point = points[index]
+            point.otherInSurface = point.inSurface == leafA and leafB or leafA
+            point.otherOutSurface = point.outSurface == leafA and leafB or leafA
+        end
+    end
 
     local route = { points[1] }
     for index = 1, count - 1 do
