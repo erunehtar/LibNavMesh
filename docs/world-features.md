@@ -248,6 +248,42 @@ The route is found in 68 points and 5,612 yd, in 294 ms on the desktop and 504 m
 
 The benchmark routes do not retry, so their differences are noise. Queries that fail on overlapping floors take longer: the 2,000-query sweeps took 1.6%, 1.1% and 3.3% longer on Azeroth, Kalimdor and 2991. Over the 36,000 queries of [Phase 4 Results](#phase-4-results), 20,872 routes are found instead of 20,738, none is lost, and none fails verification.
 
+### Buried Cliffs
+
+Stairs and ramps often cover a cliff in the terrain. Where the cliff comes within step height of their floor, the floor counts as ground and is walked on the terrain triangle below it, which the compiler coded steep from the buried terrain's slope. The floor could then be walked down but not up. Found in game on 2026-12-16 at the gateway before Zul'Gurub's stairs (worldX −11908 to −11924, worldY −1066): the stairs climb at about 38° over a cliff rising from 69.8 to 77.3 yd, so eastbound routes left the gateway at its south edge and went around a pillar, while westbound ones went straight through.
+
+A steep triangle is now coded walkable when the floor of placed objects covers it, under three conditions:
+
+- **Covered:** the floor lies above the terrain at every walkable sample of the triangle, none of them swum.
+- **Gentle:** the plane fitted to the floor's heights is no steeper than the slope limit. The heightfield's own flags cannot tell, since the terrain's floor is always flagged walkable and merged floors share their flags.
+- **Even:** no sample's floor is more than step height from a walkable neighboring sample's, within the tile.
+
+Every other steep triangle keeps its code. The format and the runtime are unchanged. The compiler prints the counts:
+
+| Map | Coded walkable | Kept steep, floor steep or uneven | Kept steep, partly covered | Tiles changed |
+| --- | --- | --- | --- | --- |
+| Azeroth | 1,788 | 4,131 | 41,946 | 206 of 736 |
+| Kalimdor | 2,197 | 5,093 | 90,048 | 305 of 988 |
+| 2991 | 46 | 93 | 1,403 | 12 of 30 |
+
+Not solved: a triangle that is only partly covered, such as at the side of a staircase, stays steep over its whole area, so a floor may still be one-way there.
+
+The axes before and after, desktop Lua 5.1, medians of two `tools/benchmarks/measure.lua` runs on each data set:
+
+| Axis | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock | 246 to 251 ms, 20.62 MiB | 247 to 257 ms, 20.65 MiB |
+| stratholme-thandol | 369 to 371 ms, 28.89 MiB | 369 to 381 ms, 28.89 MiB |
+| plaguelands-stranglethorn | 1,613 to 1,624 ms, 85.59 MiB | 1,618 to 1,663 ms, 85.60 MiB |
+| Initial footprint, Azeroth | 86.8 MiB | 86.8 MiB |
+| Initial footprint, Kalimdor | 114.1 MiB | 114.1 MiB |
+| Initial footprint, 2991 | 5.0 MiB | 5.0 MiB |
+| Disk, all data | 533.2 MiB | 533.1 MiB |
+
+- The first pair of runs was level and the second up to 3% slower, which is within run-to-run noise. Memory per query rises by at most 0.03 MiB, as two of the routes change by a point.
+- The route from Stormwind to the stairs is 3,922 yd instead of 3,932 yd, and its last stretch, from worldX −11900, worldY −886, 282.8 yd instead of 292.4 yd. The user confirmed the route through the gateway in game.
+- Every tile passes `tests/validate_tile.lua` and no steep portal pair disagrees with the data. Over 12,000 random queries per map (seeds 11 and 23), no route fails verification, and 9,521 routes are found on Azeroth instead of 9,511, 9,299 on Kalimdor as before, and 4,037 on 2991 instead of 4,035.
+
 ### Measuring Step 1
 
 The baseline is the current `medial` data in [Measurements](#measurements). Phase 4 measures, before and after, on Azeroth with `tools/benchmarks/measure.lua`: search time and memory per query on every benchmark route, the initial footprint with all data loaded, and disk size, for Azeroth and for all generated data. Routes that should change:

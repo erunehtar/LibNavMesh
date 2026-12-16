@@ -15,8 +15,8 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Carved triangle**: a terrain triangle the compiler codes absent because placed-object collision blocks a player standing on it.
 - **Headroom band**: the heights above the ground, from the step height up to the player's height, where collision blocks a player standing on the ground. Collision below the band counts as ground; collision above it is walked under.
 - **Blocked sample**: a point of the compiler's 0.26 yd obstacle raster where collision within the player's radius reaches into the headroom band. The obstacle rule turns blocked samples into carved triangles.
-- **Steep triangle**: a triangle sloped more than 50 degrees. It may be crossed or walked down, but any move with an uphill component is blocked; the stored uphill direction decides which moves those are.
-- **Walkable triangle**: a present triangle that is not steep; every direction is allowed.
+- **Steep triangle**: a triangle sloped more than 50 degrees, unless the gentle floor of a placed object covers it. It may be crossed or walked down, but any move with an uphill component is blocked; the stored uphill direction decides which moves those are.
+- **Walkable triangle**: a present triangle that is not steep, or whose steep terrain is covered by a gentle floor; every direction is allowed.
 
 ## Adaptive Layout
 

@@ -124,7 +124,7 @@ end
 command("path add 1 0.1 0.2")
 command("path add 1 0.2 0.3")
 assert(clock == 10000)
-command("path close 2")
+command("path close")
 assert(messages[#messages - 1] == "LibNavMesh path 2: routed 1 legs, 2 points, 14.1 yd planar, 5.0 s of travel; found in 125 ms. Open the World Map to view it.")
 assert(messages[#messages] == "LibNavMesh path 2: sync search took 125 ms without frame scheduling; 0 coroutine yields.")
 

@@ -43,7 +43,7 @@ In game, the reference measurement is this macro, with debugging enabled locally
 /libnavmesh path mode sync
 /libnavmesh path add 1429 33.4 52.0
 /libnavmesh path add 1428 29.8 47.2
-/libnavmesh path close 1
+/libnavmesh path close
 ```
 
 The path mode applies to the next routing: `async` (the default) spreads the search across frames, `sync` runs it unsliced in one frame, and `sliced` resumes the coroutine immediately after each yield without frame delays. `sync` and `sliced` report search-only elapsed time and the yield count, and can freeze the client or hit its script time limit. Reload before each comparison so no warm caches carry over. `/libnavmesh path dump [id]` prints the input waypoints and route points with full-precision world coordinates; enable `/chatlog` first to save them to the client's chat log. Compare dumped waypoints as well as timings, since equal route lengths do not prove equal routes.

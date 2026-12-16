@@ -82,6 +82,7 @@ constexpr double kSnapSearchLimit = 512.0; // Yards searched for a present trian
 constexpr int kSnapWorstSites = 10; // Farthest carved triangles listed by the snap report.
 const char* const kPlayerRaceFlags = "0x600000"; // ChrRaces.Flags bits set exactly on the playable races (see ReadPlayerSize).
 constexpr unsigned long kPlayerRaceFlagMask = 0x600000;
+constexpr double kCoveringFloorTolerance = 0.01; // Yards a floor must lie above the terrain to cover it, beyond height rounding.
 constexpr double kWalkableSlopeDegrees = 50.0; // Steepest slope a player walks up; steeper terrain is coded steep.
 
 // Walkable surfaces prototype (docs/world-features.md#step-1-walkable-surfaces): a column heightfield on the obstacle raster.
@@ -2313,6 +2314,7 @@ struct SurfaceEncoding
     std::vector<SampleMask> majorMasks; // The samples of each triangle's largest walkable piece.
     std::vector<std::uint8_t> openSides; // Bit t: triangle t's outer side is open; bit 4 + t: its side to triangle t + 1.
     std::vector<bool> carvedSlots; // Present triangles without a walkable sample.
+    std::vector<bool> coveredSlots; // Steep triangles walked only on the gentle floor of placed collision that covers them.
     std::vector<std::uint8_t> moveClasses; // With liquids, the movement class of every triangle slot.
     std::vector<LayerPiece> pieces;
     std::vector<LayerLink> links;
@@ -2367,6 +2369,9 @@ struct TileSurfaces
     std::size_t objectLandings = 0; // Connections between swim floors and walkable ones where placed collision is involved.
     std::size_t maskedCells = 0; // Cells whose present triangles are partly blocked.
     std::size_t carvedTriangles = 0; // Present triangles without a walkable sample.
+    std::size_t coveredTriangles = 0; // Steep triangles under a gentle floor, coded walkable.
+    std::size_t coveredSteepTriangles = 0; // Steep triangles under a floor that is steep, uneven or too small to judge.
+    std::size_t partlyCoveredTriangles = 0; // Steep triangles with both covered and bare walkable samples.
     std::size_t splitTriangles = 0; // Triangles whose walkable samples form more than one piece.
     std::size_t minorSamples = 0; // Walkable samples outside their triangle's largest piece.
     std::size_t pieces = 0; // Layer pieces before unreachable ones are dropped.
@@ -3302,6 +3307,102 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             ++result.maskedCells;
         }
 
+        // Terrain buried under stairs or a ramp can be a cliff that comes within step height of them, so that their floor counts
+        // as ground there. A steep triangle walked only on such a floor takes the floor's slope instead of its own: that of the
+        // plane fitted to the floor. It stays steep where the floor is more than step height from a walkable neighboring sample.
+        const double steepestGradientSquared = std::pow(std::tan(kWalkableSlopeDegrees * (std::numbers::pi / 180.0)), 2.0);
+        out.coveredSlots.assign(kTriangleSlotCount, false);
+        std::vector<float> levelFloor(columnCount, std::numeric_limits<float>::quiet_NaN()); // Terrain-level floors read so far.
+        const auto levelFloorOf = [&](std::size_t column)
+        {
+            if (std::isnan(levelFloor[column]))
+            {
+                floorsOf(column, here);
+                for (const SurfaceFloor& floor : here)
+                {
+                    if (atTerrainLevel(column, floor.height))
+                    {
+                        levelFloor[column] = floor.height;
+                    }
+                }
+            }
+            return levelFloor[column];
+        };
+        for (int slot = 0; slot < kTriangleSlotCount; ++slot)
+        {
+            const int cell = slot % kTrianglesPerType;
+            const int type = slot / kTrianglesPerType;
+            double gradientX = 0.0;
+            double gradientZ = 0.0;
+            if (!touchedCells[cell] || !occupiedSlots[slot] || out.carvedSlots[slot]
+                || !TriangleGradient(heightBytes, heightMinimum, heightScale, cell % kCellsPerAxis, cell / kCellsPerAxis, 1, type, gradientX, gradientZ)
+                || gradientX * gradientX + gradientZ * gradientZ <= steepestGradientSquared)
+            {
+                continue;
+            }
+            int covered = 0;
+            int bare = 0;
+            bool even = true;
+            double sumX = 0.0, sumZ = 0.0, sumY = 0.0, sumXX = 0.0, sumZZ = 0.0, sumXZ = 0.0, sumXY = 0.0, sumZY = 0.0;
+            for (int sample = 0; sample < kCellSamples; ++sample)
+            {
+                const std::size_t column = columnOf(cell, sample);
+                if (sampleTriangle[sample] != type || !groundWalk[column])
+                {
+                    continue;
+                }
+                const double height = levelFloorOf(column);
+                if (isSwum(column) || height - base[column] <= kCoveringFloorTolerance)
+                {
+                    ++bare;
+                    continue;
+                }
+                ++covered;
+                const double x = sample % kRasterPerCell * kRasterStep;
+                const double z = sample / kRasterPerCell * kRasterStep;
+                const double y = height - heightMinimum;
+                sumX += x;
+                sumZ += z;
+                sumY += y;
+                sumXX += x * x;
+                sumZZ += z * z;
+                sumXZ += x * z;
+                sumXY += x * y;
+                sumZY += z * y;
+                for (int side = 0; side < 4; ++side)
+                {
+                    const int sampleX = static_cast<int>(column % kRasterSide) + kSideX[side];
+                    const int sampleZ = static_cast<int>(column / kRasterSide) + kSideZ[side];
+                    if (sampleX < 0 || sampleX >= kRasterSide || sampleZ < 0 || sampleZ >= kRasterSide)
+                    {
+                        continue;
+                    }
+                    const std::size_t neighbor = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
+                    even = even && (!groundWalk[neighbor] || std::abs(levelFloorOf(neighbor) - height) <= step);
+                }
+            }
+            if (covered == 0 || bare > 0)
+            {
+                result.partlyCoveredTriangles += covered > 0 ? 1 : 0;
+                continue;
+            }
+            const double varianceX = sumXX - sumX * sumX / covered;
+            const double varianceZ = sumZZ - sumZ * sumZ / covered;
+            const double covariance = sumXZ - sumX * sumZ / covered;
+            const double slopeX = sumXY - sumX * sumY / covered;
+            const double slopeZ = sumZY - sumZ * sumY / covered;
+            const double determinant = varianceX * varianceZ - covariance * covariance;
+            bool gentle = false;
+            if (even && determinant > kRasterStep * kRasterStep * kRasterStep * kRasterStep * 0.1) // Samples in one line span no plane.
+            {
+                const double floorX = (slopeX * varianceZ - slopeZ * covariance) / determinant;
+                const double floorZ = (slopeZ * varianceX - slopeX * covariance) / determinant;
+                gentle = floorX * floorX + floorZ * floorZ <= steepestGradientSquared;
+            }
+            out.coveredSlots[slot] = gentle;
+            ++(gentle ? result.coveredTriangles : result.coveredSteepTriangles);
+        }
+
         // Movement classes: a triangle takes the class most of its walkable samples have, water on a tie. A steep triangle that
         // is partly dry stays ground, since leaving the water there means climbing it.
         if (liquids != nullptr)
@@ -4230,7 +4331,7 @@ bool TriangleGradient(const std::vector<std::uint8_t>& heightBytes, double heigh
 // first, in cell-map order, and always have a record; the other records follow in cell-map order.
 void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, const std::vector<bool>& carvedSlots,
     const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale,
-    const std::vector<bool>& extendedCells = {}, std::vector<int>* extendedGroups = nullptr)
+    const std::vector<bool>& extendedCells = {}, std::vector<int>* extendedGroups = nullptr, const std::vector<bool>& coveredSlots = {})
 {
     // Same expression and evaluation order as the runtime's former tan(rad(50)) ^ 2.
     const double maxGradientSquared = std::pow(std::tan(kWalkableSlopeDegrees * (std::numbers::pi / 180.0)), 2.0);
@@ -4312,7 +4413,7 @@ void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, c
                             code = static_cast<std::uint16_t>(kTriangleWalkable + tile.MoveClass(triangle));
                             ++tile.walkableCount;
                         }
-                        else if (gradientX * gradientX + gradientZ * gradientZ > maxGradientSquared)
+                        else if (gradientX * gradientX + gradientZ * gradientZ > maxGradientSquared && (coveredSlots.empty() || !coveredSlots[triangle]))
                         {
                             code = EncodeSteepDirection(gradientX, gradientZ);
                             ++tile.steepCount;
@@ -4823,7 +4924,7 @@ void FinishSurfaceTile(CompiledTile& tile, const std::array<const SurfaceEncodin
     tile.levels = BuildAdaptiveLevelMap(tile.occupiedSlots, fineCells, tile.heightBytes, tile.heightMinimum, tile.heightScale, cellClasses);
     std::vector<int> groups;
     BuildFineData(tile, tile.occupiedSlots, encoding.carvedSlots, tile.heightBytes, tile.heightMinimum, tile.heightScale, extendedCells,
-        &groups);
+        &groups, encoding.coveredSlots);
     stats.extendedGroups = groups.size();
 
     std::map<std::array<std::uint8_t, kGroundMaskBytes>, std::uint32_t> groundIndex;
@@ -7441,6 +7542,9 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
     std::size_t unreachableLinks = 0;
     std::size_t masked = 0;
     std::size_t carved = 0;
+    std::size_t covered = 0;
+    std::size_t coveredSteep = 0;
+    std::size_t partlyCovered = 0;
     std::size_t split = 0;
     std::size_t minor = 0;
     std::size_t extended = 0;
@@ -7457,6 +7561,9 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         unreachableLinks += surfaces.unreachableLinks;
         masked += surfaces.maskedCells;
         carved += surfaces.carvedTriangles;
+        covered += surfaces.coveredTriangles;
+        coveredSteep += surfaces.coveredSteepTriangles;
+        partlyCovered += surfaces.partlyCoveredTriangles;
         split += surfaces.splitTriangles;
         minor += surfaces.minorSamples;
         extended += surfaces.extendedGroups;
@@ -7481,6 +7588,8 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         << keptPieces << " of " << pieces << " layer pieces reached from terrain level (" << layerMaskRecords
         << " distinct partial masks), " << keptLinks << " links (" << unreachableLinks
         << " floor connections within tiles dropped, their crossing outside the ground triangle), " << layerCells << " layer cells, " << extended << " extended groups\n";
+    std::cout << "Steep triangles under floors of placed objects: " << covered << " coded walkable, " << coveredSteep
+        << " kept steep under a steep or uneven floor, " << partlyCovered << " kept steep as only partly covered\n";
     const std::array<const char*, 8> names = {
         "cellMap", "fineTriangles", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks"};
     std::cout << "Surface format bytes:";
