@@ -1,6 +1,6 @@
 -- Measure the four performance axes on one map's generated data: synchronous query time and allocation per query on every
 -- benchmark route, the library's memory after loading every tile, and the map's data size on disk.
--- usage: lua tools\benchmarks\measure.lua <data-map-dir> [runs]
+-- usage: lua tools\benchmarks\measure.lua <data-map-dir>
 local assert = assert
 local clock = os.clock
 local collectgarbage = collectgarbage
@@ -17,8 +17,8 @@ local tonumber = tonumber
 local tostring = tostring
 local unpack = unpack
 
-local dataDirectory = assert(arg[1], "usage: measure.lua <data-map-dir> [runs]")
-local runs = tonumber(arg[2]) or 11
+local dataDirectory = assert(arg[1], "usage: measure.lua <data-map-dir>")
+local RUNS = 11 -- Warm runs of each route, whose median is reported.
 local ROUTES = {
     { name = "stormwind-blackrock", -9143.166, 376.158, -7952.633, -1139.558 },
     { name = "stratholme-thandol", 3278.867, -3379.094, -2238.133, -2454.267 },
@@ -30,7 +30,6 @@ collectgarbage("collect")
 local emptyMemory = collectgarbage("count")
 local library = support.loadLibrary()
 local core = support.upvalue(library.FindPath, "FindPathCore")
-local cost = library.PathCost.TRAVEL_TIME
 
 -- Size on disk of the map's tile files and manifest.
 local function fileSize(path)
@@ -74,7 +73,7 @@ for _, route in ipairs(ROUTES) do
     local path, errorCode, errorMessage = query(route)
     local outcome = path and format("%d points", #library.GetPathWaypoints(path)) or (tostring(errorCode) .. ": " .. tostring(errorMessage))
     local times, allocations = {}, {}
-    for run = 1, runs do
+    for run = 1, RUNS do
         collectgarbage("collect")
         collectgarbage("stop")
         local before = collectgarbage("count")

@@ -1,6 +1,6 @@
 # Navigation Glossary
 
-Terms used by the navmesh compiler, the generated tile data and the path search. Exported asset terms (ADT, WMO, doodad, …) are in the [docs README](README.md#glossary). Sizes are for one tile unless stated otherwise.
+Terms used by the navmesh compiler, the generated tile data and the path search. Exported asset terms (ADT, WMO, doodad, …) are in the [docs README](README.md#asset-terms). Sizes are for one tile unless stated otherwise.
 
 ## Terrain and Tiles
 
@@ -11,10 +11,13 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Cell**: a square of 2 by 2 grid steps (about 4.17 yd); a tile has 128 by 128 cells. Its two diagonals split it into four triangles that meet at its center.
 - **Triangle type**: which of a cell's four triangles is meant, 0 to 3, one per cell side.
 - **Canonical triangle ID**: a triangle's number within its tile, `type * 16,384 + cellZ * 128 + cellX`, from 0 to 65,535. Each ID is a triangle slot, whether or not terrain is there.
-- **Absent triangle**: a slot with no usable terrain, such as a terrain hole, a triangle missing a height, or a carved triangle. It cannot be entered.
-- **Carved triangle**: a terrain triangle the compiler codes absent because placed-object collision blocks a player standing on it.
-- **Headroom band**: the heights above the ground, from the step height up to the player's height, where collision blocks a player standing on the ground. Collision below the band counts as ground; collision above it is walked under.
-- **Blocked sample**: a point of the compiler's 0.26 yd obstacle raster where collision within the player's radius reaches into the headroom band. The obstacle rule turns blocked samples into carved triangles.
+- **Absent triangle**: a slot with no usable terrain, such as a terrain hole, a triangle missing a height, or a carved triangle. It cannot be entered from the ground.
+- **Raster sample**: one point of the compiler's 0.26 yd raster, 16 by 16 per cell. Where objects stand, walkability is decided and stored per sample.
+- **Floor**: a height at one raster sample where a player can stand, on the terrain, an object or the water. A sample can have several, one above the other.
+- **Terrain level**: within the step height of the terrain, or of the swim floor where the player swims. A floor there counts as ground.
+- **Carved triangle**: a terrain triangle the compiler codes absent because it has no walkable sample, as under a wall or in ground sealed inside a model.
+- **Headroom band**: the heights above a floor, from the step height up to the player's height, where collision within the player's radius blocks a player standing there. Collision below the band can be stepped on; collision above it is walked under.
+- **Blocked sample**: a raster sample with terrain but no walkable floor at terrain level.
 - **Steep triangle**: a triangle sloped more than 50 degrees, unless the gentle floor of a placed object covers it. It may be crossed or walked down, but any move with an uphill component is blocked; the stored uphill direction decides which moves those are.
 - **Walkable triangle**: a present triangle that is not steep, or whose steep terrain is covered by a gentle floor; every direction is allowed.
 
@@ -30,10 +33,20 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Fine record**: 32 bytes in the tile field `fineTriangles` holding the sixteen triangle codes of one fine group; only groups with at least one present triangle get one.
 - **Triangle code**: the 2-byte value of a fine triangle: 0 absent, 1 walkable, 2 swum water, 3 deep water, 64 or more steep with its uphill direction. Values 4 to 63 are reserved.
 
+## Walkable Surfaces
+
+- **Masked cell**: a fine cell that objects only partly block. Its ground mask holds one bit per raster sample, set where a player can stand at terrain level.
+- **Layer piece**: the connected floors away from terrain level within one cell, such as a piece of a bridge deck. Each has its own mask and is a leaf of its own.
+- **Layer link**: a stored connection between a layer piece and a neighboring piece or ground triangle, with the sample where it crosses.
+- **Sealed ground**: terrain enclosed by placed objects, which no walk from open ground reaches. The compiler drops it.
+- **Swim floor**: the height of a swimmer's feet, the water's surface minus the swim depth. It replaces the bed as the ground of water deep enough to swim in.
+- **Deep water**: water where the player fatigues, as the client's data marks it.
+- **Steep exception**: a pair of portals of a steep triangle for which the uphill rule, tested between their midpoints, gives the wrong answer; the data stores the right one.
+
 ## Search Graph
 
-- **Portal**: the shared edge between two adjacent leaves, used as a waypoint at its midpoint. When the leaves differ in size, the portal is the smaller leaf's whole side. The search moves from portal to portal, crossing one leaf at a time in a straight line.
-- **Portal key**: a number naming a portal, `owner leaf key * 4 + side`, where the owner is the leaf whose whole side the portal is and the side is 1 to 3.
+- **Portal**: the shared edge between two adjacent leaves, used as a waypoint at its midpoint, or a layer link. When the leaves differ in size, the portal is the smaller leaf's whole side. The search moves from portal to portal, crossing one leaf at a time in a straight line.
+- **Portal key**: a number naming a portal, `owner leaf key * 4 + side`, where the owner is the leaf whose whole side the portal is and the side is 1 to 3. Link portals have keys of their own from 2^30.
 - **Portal graph**: all portals of a map, connected through the leaves they border. It is not stored; the search discovers it from the cell map as it goes.
 - **Uphill rule**: a straight move across a steep leaf is allowed only if it has no uphill component. Because a slope can be walked down but not up, reachability is directional: A may reach B while B cannot reach A.
 
@@ -49,12 +62,12 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 ## Query Phases
 
 - **Endpoint location**: finding the leaf under the origin and the destination.
-- **Endpoint snap**: moving an endpoint that lies on no present triangle to the nearest point of one within the snap radius, so a route can start inside a building or against a tree.
+- **Endpoint snap**: moving an endpoint that lies on no floor to the nearest walkable ground within the snap radius, so a route can start inside a tree or a wall.
 - **Endpoint flood**: a portal search inside the origin's cluster (forward) and the destination's cluster (backward) that connects each endpoint to the entrances it can use.
 - **Abstract search**: A\* over the cluster graph from the origin's entrances to the destination's entrances.
 - **Refinement**: turning each abstract hop into real portals, by a portal search limited to that hop's cluster.
 - **Straight-line hop**: an abstract hop whose straight segment already passes the segment walk, so it needs no refinement.
-- **Flat search**: A\* over the whole portal graph, used when a map has no cluster graph or a hop cannot be refined.
+- **Flat search**: A\* over the whole portal graph, used when a map has no cluster graph or a hop cannot be refined. Neither happens on the bundled data; it also serves to check the cluster search.
 - **Segment walk**: the exact test of whether a straight segment is walkable: it follows the segment leaf by leaf and triangle by triangle and checks each one against the uphill rule.
 - **Smoothing**: removing waypoints by replacing runs of them with longer straight segments that pass the segment walk.
 - **Verification**: a final segment walk over every segment of the returned route; a failure makes the query return `NO_PATH`.
@@ -63,4 +76,4 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 - **Data source**: the client product and build the data was compiled from. Every tile names it, and the first tile registered fixes it for the session, so tiles from another build are refused.
 - **Schema version**: the version of the generated data format. The runtime rejects data of another version.
-- **Tile mode** and **map mode**: the compiler compiles either one tile, without a cluster graph, or a whole map at once, which is needed to build the cluster graph across seams.
+- **Map form**, **graph form** and **tile form**: the ways to run the compiler. The map form compiles a map's tiles into a staging folder, the graph form adds the cluster graph and writes the finished data, and the tile form inspects one tile.

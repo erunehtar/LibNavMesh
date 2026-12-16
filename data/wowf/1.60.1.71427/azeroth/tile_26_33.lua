@@ -449,7 +449,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
         "\16\34\0\0\1\0\0\0\2\0",
     }),
     layerPieces = table.concat({
-        "\1\0\253\255\254\255",
+        "\1\0",
     }),
     layerMasks = table.concat({
         "\0\0\0\0\0\0\0\0\2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",

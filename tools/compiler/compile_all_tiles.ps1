@@ -3,14 +3,11 @@ param(
     [string] $ActiveProduct,
     [Parameter(Mandatory = $true)]
     [string] $ActiveVersion,
-    [string] $ExportRoot,
     [string] $DataRoot
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $ExportRoot) {
-    $ExportRoot = Join-Path $PSScriptRoot '..\..\export'
-}
+$ExportRoot = Join-Path $PSScriptRoot '..\..\export'
 if (-not $DataRoot) {
     $DataRoot = Join-Path $PSScriptRoot '..\..\data'
 }
@@ -19,7 +16,6 @@ $build = Join-Path $PSScriptRoot 'build'
 $compiler = Join-Path $build 'Release\navmesh_compile.exe'
 $lua = Join-Path $PSScriptRoot '..\lua51\bin\lua51.exe'
 $steepExceptionsTool = Join-Path $PSScriptRoot 'steep_exceptions.lua'
-$swimDepth = '1.52' # Yards of water at which a player starts to swim; see docs/player-movement.md#swimming.
 
 function Write-Manifest([string] $Path, [string] $Element, [string[]] $Entries) {
     $lines = @('<Ui xmlns="http://www.blizzard.com/wow/ui/">')
@@ -124,8 +120,7 @@ foreach ($map in $maps) {
     # The tiles are compiled without the cluster graph first. They show where the steep rule and route assembly disagree on
     # steep triangles, and the graph is then built with those exceptions (see docs/navmesh-compiler.md).
     Write-Host "Compiling $($map.Product) $($map.Version) $($map.Map): $($map.Tiles.Count) tiles"
-    $scripts = Invoke-MapCompiler $map @('--map-input', (Split-Path -Parent $map.Tiles[0].FullName), '--map-output', $stagingPath,
-        '--obstacle-rule', 'surfaces', '--swim-depth', $swimDepth, '--no-graph')
+    $scripts = Invoke-MapCompiler $map @('--map-input', (Split-Path -Parent $map.Tiles[0].FullName), '--map-output', $stagingPath)
     Write-Manifest (Join-Path $stagingPath 'tiles.xml') 'Script' $scripts
     $exceptions = Join-Path $build "steep_exceptions_$($map.Product)_$($map.Version)_$($map.Map).txt"
     Write-Host "Finding steep exceptions of $($map.Map)"

@@ -68,7 +68,7 @@ $results = @(
             }
             continue
         }
-        Invoke-Check $name 'Steep exceptions' @($steepExceptions, '--strict', $map.FullName, $mapID)
+        Invoke-Check $name 'Steep exceptions' @($steepExceptions, $map.FullName, $mapID)
         Invoke-Check $name 'Sweep' @($sweep, $map.FullName, $mapID, $sweepQueries, $sweepSeed, $sweepRadius)
     }
 )

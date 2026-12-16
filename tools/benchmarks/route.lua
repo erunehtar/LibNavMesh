@@ -1,7 +1,7 @@
 -- Benchmark LibNavMesh's production pathfinder on compiled tiles and validate the route against the fine mesh.
--- usage: lua tools\benchmarks\route.lua <data-dir> <adaptive|flat> [originX originY goalX goalY] [--obstacles <debug-dir>]
--- adaptive uses the compiled cluster graph; flat drops it to measure the whole-map portal search fallback.
--- --obstacles names a navmesh_compile --obstacle-debug directory; each validation sample is then also checked against the
+-- usage: lua tools\benchmarks\route.lua <data-dir> [originX originY goalX goalY] [--flat] [--obstacles <debug-dir>]
+-- The search uses the compiled cluster graph; --flat drops it to search the whole map's portals, which gives the best portal route.
+-- --obstacles names a navmesh_compile --debug directory; each validation sample is then also checked against the
 -- compiler's blocked-sample bitmaps, and samples a player could not stand on are reported as obstacle violations.
 local abs = math.abs
 local assert = assert
@@ -30,23 +30,24 @@ local status = coroutine.status
 local tonumber = tonumber
 local tostring = tostring
 
-local arguments, obstacleDirectory = {}, nil
+local arguments, flat, obstacleDirectory = {}, false, nil
 do
     local index = 1
     while arg[index] do
         if arg[index] == "--obstacles" then
             obstacleDirectory = assert(arg[index + 1], "--obstacles expects a directory")
             index = index + 2
+        elseif arg[index] == "--flat" then
+            flat = true
+            index = index + 1
         else
             arguments[#arguments + 1] = arg[index]
             index = index + 1
         end
     end
 end
-local dataDirectory = assert(arguments[1], "usage: route.lua <data-dir> <adaptive|flat> [coordinates] [--obstacles <debug-dir>]")
-local mode = assert(arguments[2], "expected adaptive or flat mode")
-assert(mode == "adaptive" or mode == "flat", "mode must be adaptive or flat")
-local coordinateStart = 3
+local dataDirectory = assert(arguments[1], "usage: route.lua <data-dir> [coordinates] [--flat] [--obstacles <debug-dir>]")
+local coordinateStart = 2
 local origin = { mapID = 0, worldX = tonumber(arguments[coordinateStart]) or -9143.166, worldY = tonumber(arguments[coordinateStart + 1]) or 376.158 }
 local destination = {
     mapID = 0,
@@ -63,13 +64,12 @@ local upvalue = support.upvalue
 local core = upvalue(library.FindPath, "FindPathCore")
 local compiledTiles = upvalue(library.RegisterTile, "compiledTiles")
 local registerTile = library.RegisterTile
-if mode == "flat" then
+if flat then
     library.RegisterTile = function(tile)
         tile.clusterGraph = nil
         return registerTile(tile)
     end
 end
-local cost = library.PathCost.TRAVEL_TIME
 local loadStarted = clock()
 local loaded = support.loadMapData(dataDirectory)
 assert(loaded > 0 and compiledTiles[origin.mapID], "no map tiles loaded")
@@ -93,7 +93,7 @@ local peakMemory = initialMemory
 local expanded = 0
 local queryStarted = clock()
 local thread = create(function()
-    return core(origin, destination, cost, true, true)
+    return core(origin, destination, nil, true, true)
 end)
 local path
 while status(thread) ~= "dead" do
@@ -112,7 +112,7 @@ collectgarbage("collect")
 local retainedMemory = collectgarbage("count")
 local points = assert(library.GetPathWaypoints(path))
 print(format("%s route: %.3f yd; %d points; %d expanded; query %.3f s",
-    mode, routeLength(points), #points, expanded, clock() - queryStarted))
+    flat and "flat" or "hierarchical", routeLength(points), #points, expanded, clock() - queryStarted))
 print(format("  travel time %.1f s; longest deep water stretch %.1f s", library.GetPathTime(path)))
 print(format("  tiles %.3f s / %.1f MiB; query retained +%.1f MiB; sampled peak +%.1f MiB",
     loadSeconds, registeredMemory / 1024, (retainedMemory - initialMemory) / 1024, (peakMemory - initialMemory) / 1024))

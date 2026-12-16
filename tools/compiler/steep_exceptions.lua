@@ -5,8 +5,8 @@
 -- of portals of every steep triangle where that can happen, and writes each pair whose walkability differs from the rule, for
 -- navmesh_compile --steep-exceptions. Run on data compiled with the exceptions, it reports pairs the exceptions still miss.
 -- The tiles are split among one process per logical processor.
--- With --strict, the tool exits nonzero if any pair disagrees with the data, as it must not on finished data.
--- usage: lua tools\compiler\steep_exceptions.lua [--strict] <data-map-dir> <map-id> [output-file]
+-- Without an output file the tool checks finished data: it exits nonzero if any pair disagrees with the data.
+-- usage: lua tools\compiler\steep_exceptions.lua <data-map-dir> <map-id> [output-file]
 local assert = assert
 local dofile = dofile
 local exit = os.exit
@@ -14,11 +14,10 @@ local format = string.format
 local ipairs = ipairs
 local open = io.open
 local print = print
-local remove = table.remove
 local sort = table.sort
 local tonumber = tonumber
 
-local USAGE = "usage: steep_exceptions.lua [--strict] <data-map-dir> <map-id> [output-file]"
+local USAGE = "usage: steep_exceptions.lua <data-map-dir> <map-id> [output-file]"
 local CELLS_PER_AXIS = 128 -- Fine cells per tile side.
 local TRIANGLES_PER_TYPE = CELLS_PER_AXIS * CELLS_PER_AXIS -- Triangle IDs of one triangle type in a tile.
 local TRIANGLE_SLOTS = 65536 -- Triangle IDs per tile.
@@ -30,11 +29,6 @@ local OUTER_DELTA_Z = { [0] = 0, 1, 0, -1 }
 
 local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
 local worker = support.takeWorker()
-
-local strict = arg[1] == "--strict"
-if strict then
-    remove(arg, 1) -- The workers get the remaining arguments.
-end
 
 local dataDirectory = assert(arg[1], USAGE)
 local mapID = assert(tonumber(arg[2]), USAGE)
@@ -76,7 +70,7 @@ if not worker then
         end
         file:close()
     end
-    exit(strict and totals[5] > 0 and 1 or 0)
+    exit(not outputPath and totals[5] > 0 and 1 or 0)
 end
 
 local library = support.loadLibrary()
@@ -101,6 +95,21 @@ do
         end
         return held, gradientX, gradientZ
     end
+end
+
+--- Return whether the data lists an exception to the steep rule for a move between two portals of a leaf.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param leafKey integer Leaf crossed.
+--- @param fromSlot integer? Slot of the portal moved from.
+--- @param toSlot integer? Slot of the portal moved to.
+--- @return boolean? walkable The exception's walkability, or nil when none is listed.
+local function GetSteepException(context, leafKey, fromSlot, toSlot)
+    local leaf = context.leaves[leafKey]
+    if not leaf or not leaf[7] or not fromSlot or not toSlot then
+        return nil
+    end
+    local exceptions = leaf[8] or Surface.GetLeafExceptions(context, leafKey, leaf)
+    return exceptions[1][fromSlot * SURFACE.STEEP_SLOT_KEY + toSlot]
 end
 
 local tiles = support.loadMapDataOnDemand(library, mapID, dataDirectory) -- The tiles tested and the neighbors their seams read.
@@ -221,7 +230,7 @@ for item in support.claimItems(worker, #mapTiles) do
 
                                     local walkable = Surface.IsLeafHopWalkable(context, leafKey, fromKey, toKey)
                                     local effective = rule
-                                    local exception = Surface.GetSteepException(context, leafKey, slotOf[fromKey], slotOf[toKey])
+                                    local exception = GetSteepException(context, leafKey, slotOf[fromKey], slotOf[toKey])
                                     if exception ~= nil then
                                         effective = exception
                                     end

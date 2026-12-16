@@ -110,7 +110,7 @@ assert(lastExtended == extendedRecords - 1 and lastPlain == records - 1, "fine r
 -- own consecutive runs of pieces and links.
 local groundMasks, layerCells = tile.groundMasks or "", tile.layerCells or ""
 local layerPieces, layerMasks, layerLinks = tile.layerPieces or "", tile.layerMasks or "", tile.layerLinks or ""
-assert(#groundMasks % 33 == 0 and #layerCells % 10 == 0 and #layerPieces % 6 == 0 and #layerMasks % 32 == 0 and #layerLinks % 4 == 0,
+assert(#groundMasks % 33 == 0 and #layerCells % 10 == 0 and #layerPieces % 2 == 0 and #layerMasks % 32 == 0 and #layerLinks % 4 == 0,
     "surface field of a wrong size")
 local maskedCells, nextGroundMask, nextLayerCell, nextPiece, nextLink = 0, 1, 1, 0, 0
 for record = 0, extendedRecords - 1 do
@@ -137,10 +137,8 @@ for record = 0, extendedRecords - 1 do
             assert(firstPiece == nextPiece and firstLink == nextLink, "layer pieces or links not consecutive")
             assert(pieceCount > 0 or linkCount > 0, "empty layer cell")
             for piece = firstPiece, firstPiece + pieceCount - 1 do
-                local mask = u16(layerPieces, piece * 6)
-                local low, high = u16(layerPieces, piece * 6 + 2), u16(layerPieces, piece * 6 + 4)
-                low, high = low >= 32768 and low - 65536 or low, high >= 32768 and high - 65536 or high
-                assert(mask <= #layerMasks / 32 and low <= high, "invalid layer piece")
+                local mask = u16(layerPieces, piece * 2)
+                assert(mask <= #layerMasks / 32, "invalid layer piece")
             end
             local cellLinks = {}
             for link = firstLink, firstLink + linkCount - 1 do
@@ -180,7 +178,7 @@ for record = 0, extendedRecords - 1 do
     assert(any, "an extended group without surface data")
 end
 assert(nextGroundMask - 1 == #groundMasks / 33, "ground masks not referenced")
-assert(nextLayerCell - 1 == #layerCells / 10 and nextPiece == #layerPieces / 6 and nextLink == #layerLinks / 4,
+assert(nextLayerCell - 1 == #layerCells / 10 and nextPiece == #layerPieces / 2 and nextLink == #layerLinks / 4,
     "layer records not referenced")
 
 -- Steep exceptions: a triangle count, then per steep fine triangle in increasing ID order its ID and the offset of its pairs,

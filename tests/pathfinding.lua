@@ -180,16 +180,10 @@ expectPath(point(9, 1 / 3, 1), point(9, 5 / 3, 1), true)
 
 local routeOrigin, routeDestination = point(40, 3, 3), point(40, 17, 3)
 local defaultRoute = assert(library.GetPathWaypoints(assert(library.FindPath(routeOrigin, routeDestination))))
-local explicitRoute = assert(library.GetPathWaypoints(assert(library.FindPath(routeOrigin, routeDestination, library.PathCost.TRAVEL_TIME))))
+local explicitRoute = assert(library.GetPathWaypoints(assert(library.FindPath(routeOrigin, routeDestination, {}))))
 assert(#defaultRoute == #explicitRoute)
 local invalidPath, invalidCode = library.FindPath(routeOrigin, routeDestination, "unknown")
 assert(invalidPath == nil and invalidCode == "INVALID_ARGUMENT")
-local invalidTypePath, invalidTypeCode = library.FindPath(routeOrigin, routeDestination, {})
-assert(invalidTypePath == nil and invalidTypeCode == "INVALID_ARGUMENT")
-local removedCostPath, removedCostCode = library.FindPath(routeOrigin, routeDestination, "LEAST_ASCENT")
-assert(removedCostPath == nil and removedCostCode == "INVALID_ARGUMENT")
-removedCostPath, removedCostCode = library.FindPath(routeOrigin, routeDestination, "PLANAR_DISTANCE")
-assert(removedCostPath == nil and removedCostCode == "INVALID_ARGUMENT")
 local function makeFullTile(mapID, tileY, tileX)
     local tile = makeTile(mapID, 0, "all")
     tile.tileY, tile.tileX = tileY, tileX
@@ -217,7 +211,7 @@ local asyncOrigin, asyncDestination = crossPoint(100, 100), crossPoint(tileSpan 
 local syncWaypoints = assert(library.GetPathWaypoints(assert(library.FindPath(asyncOrigin, asyncDestination))))
 local asyncWaypoints
 local progress = {}
-library.FindPathAsync(asyncOrigin, asyncDestination, nil, function(result, errorCode, message)
+library.FindPathAsync(asyncOrigin, asyncDestination, function(result, errorCode, message)
     assert(result, tostring(errorCode) .. ": " .. tostring(message))
     asyncWaypoints = assert(library.GetPathWaypoints(result))
 end, function(expanded, distanceToGoal)
@@ -248,19 +242,19 @@ end
 local adaptiveTile = makeFullTile(70, 31, 31)
 assert(library.RegisterTile(adaptiveTile))
 local progressThread = coroutine.create(function()
-    return core(point(70, 20, 20), point(70, 200, 180), library.PathCost.TRAVEL_TIME, true, true)
+    return core(point(70, 20, 20), point(70, 200, 180), nil, true, true)
 end)
 local progressOK, adaptiveExpanded, adaptiveDistance = coroutine.resume(progressThread)
 assert(progressOK and adaptiveExpanded == 300 and adaptiveDistance > 0 and adaptiveDistance < 300 * gridStep)
 
 local concurrentCases = {
-    { origin = point(70, 20, 20), destination = point(70, 200, 180), cost = library.PathCost.TRAVEL_TIME },
-    { origin = point(70, 200, 20), destination = point(70, 20, 180), cost = library.PathCost.TRAVEL_TIME },
+    { origin = point(70, 20, 20), destination = point(70, 200, 180) },
+    { origin = point(70, 200, 20), destination = point(70, 20, 180) },
 }
 for _, case in ipairs(concurrentCases) do
-    case.expected = assert(library.GetPathWaypoints(assert(library.FindPath(case.origin, case.destination, case.cost))))
+    case.expected = assert(library.GetPathWaypoints(assert(library.FindPath(case.origin, case.destination))))
     local activeCase = case
-    case.thread = coroutine.create(function() return core(activeCase.origin, activeCase.destination, activeCase.cost, true, false) end)
+    case.thread = coroutine.create(function() return core(activeCase.origin, activeCase.destination, nil, true, false) end)
     case.yields = 0
 end
 local active = #concurrentCases
@@ -294,7 +288,7 @@ end
 assert(library.RegisterTile(makeTile(24, 0, corridor)))
 clock = 0
 local corridorExpanded, corridorDistance, corridorFinished
-library.FindPathAsync(point(24, 1 / 3, 1), point(24, 240 + 5 / 3, 1), nil, function(result)
+library.FindPathAsync(point(24, 1 / 3, 1), point(24, 240 + 5 / 3, 1), function(result)
     assert(result)
     corridorFinished = true
 end, function(expanded, distanceToGoal)
@@ -316,7 +310,7 @@ local isolated = makeTile(21, 0, "all", false, function(gridX, gridZ)
 end)
 assert(library.RegisterTile(isolated))
 local isolatedCode, isolatedMessage
-library.FindPathAsync(point(21, 1, 1), point(21, 11, 11), nil, function(result, errorCode, message)
+library.FindPathAsync(point(21, 1, 1), point(21, 11, 11), function(result, errorCode, message)
     assert(result == nil)
     isolatedCode, isolatedMessage = errorCode, message
 end)
@@ -339,7 +333,7 @@ assert(math.abs(missingEnd.worldY - 0.3 * gridStep) < gridStep and math.abs(miss
 
 local failureCode, failureMessage
 local brokenOrigin = setmetatable({}, { __index = function() error("forced async failure") end })
-library.FindPathAsync(brokenOrigin, point(21, 11, 11), nil, function(result, errorCode, message)
+library.FindPathAsync(brokenOrigin, point(21, 11, 11), function(result, errorCode, message)
     assert(result == nil)
     failureCode, failureMessage = errorCode, message
 end)
@@ -456,8 +450,7 @@ local function holeTile(mapID, tileY, firstCellX, lastCellX, firstCellZ, lastCel
     tile.originX = (31 - tileY) * (533 + 1 / 3)
     return tile
 end
-local snapRadius = upvalue(core, "LocateEndpoint")
-snapRadius = upvalue(snapRadius, "ENDPOINT_SNAP_RADIUS")
+local snapRadius = upvalue(core, "ENDPOINT_SNAP_RADIUS")
 assert(library.RegisterTile(holeTile(90, 31, 10, 14, 10, 14)))
 local hollow = point(90, 23, 25) -- Cells 10 to 14 are absent; the nearest present edge is grid X 20, 3 grid steps away.
 local snapped = assert(library.GetPathWaypoints(assert(library.FindPath(hollow, point(90, 60, 25)))))
@@ -475,6 +468,15 @@ assert(deepPath == nil and deepCode == "NO_PATH" and deepMessage:find("within " 
 deepPath, deepCode, deepMessage = library.FindPath(deep, point(91, 5, 5))
 assert(deepPath == nil and deepCode == "NO_PATH" and deepMessage:find("of the origin", 1, true))
 
+-- A query may set its own snap radius, and zero turns snapping off.
+assert(library.FindPath(hollow, point(90, 60, 25), { snapRadius = 3.1 * gridStep }))
+for _, radius in ipairs({ 0, 2.9 * gridStep }) do
+    local strictPath, strictCode = library.FindPath(hollow, point(90, 60, 25), { snapRadius = radius })
+    assert(strictPath == nil and strictCode == "NO_PATH")
+end
+assert(library.FindPath(point(90, 50, 25), point(90, 60, 25), { snapRadius = 0 }))
+assert(library.FindPath(point(91, 5, 5), deep, { snapRadius = 2 * snapRadius }))
+
 -- The nearest present triangle may lie in the neighboring tile across a seam.
 assert(library.RegisterTile(holeTile(92, 31, 115, 127, 0, 127)))
 assert(library.RegisterTile(holeTile(92, 30, 1, 0, 1, 0)))
@@ -486,8 +488,8 @@ assert(across[1].worldY > 256 * gridStep and across[1].worldY < 256 * gridStep +
 local uncovered, uncoveredCode = library.FindPath(crossPoint(100, 100), crossPoint(100, 2 * tileSpan + 10))
 assert(uncovered == nil and uncoveredCode == "NO_COVERAGE")
 
--- Where floors overlap, an endpoint without a height takes the floor that has a route. Cell 0 is open ground, cell 1 holds only
--- a ramp 10 yd up, and cell 2 holds ground cut off from cell 0 with the end of the ramp above it.
+-- Where floors overlap, an endpoint takes the floor that has a route. Cell 0 is open ground, cell 1 holds only
+-- a ramp, and cell 2 holds ground cut off from cell 0 with the end of the ramp above it.
 local function record(format, ...)
     local bytes, values = {}, { ... }
     for index = 1, #values do
@@ -509,20 +511,15 @@ ramp.groupExtras = record("22222222", 0, 0, 0, 0, 1, 2, 0, 0) .. record("2222222
 ramp.groundMasks, ramp.layerMasks = "", ""
 -- Cell, first piece, piece count, first link, link count.
 ramp.layerCells = record("22132", 0, 0, 0, 0, 1) .. record("22132", 1, 0, 1, 1, 2) .. record("22132", 2, 1, 1, 3, 1)
-ramp.layerPieces = record("222", 0, 80, 80) .. record("222", 0, 80, 80)
+ramp.layerPieces = record("2", 0) .. record("2", 0)
 -- Source node, target node * 8 + direction, crossing sample.
 ramp.layerLinks = record("121", 0, 4 * 8 + 1, 127) .. record("121", 4, 0 * 8 + 3, 112) .. record("121", 4, 4 * 8 + 1, 127) .. record("121", 4, 4 * 8 + 3, 112)
 assert(library.RegisterTile(ramp))
 local rampFoot, underRamp = point(96, 1, 0.6), point(96, 5, 0.6)
-local function atHeight(position, worldZ)
-    return { mapID = position.mapID, worldX = position.worldX, worldY = position.worldY, worldZ = worldZ }
-end
-expectPath(rampFoot, atHeight(underRamp, 10), true)
-expectPath(rampFoot, atHeight(underRamp, 0), false) -- A height names one floor, so no other is tried.
 expectPath(rampFoot, underRamp, true)
 expectPath(underRamp, rampFoot, true)
 local asyncRamp
-library.FindPathAsync(rampFoot, underRamp, nil, function(path) asyncRamp = path end)
+library.FindPathAsync(rampFoot, underRamp, function(path) asyncRamp = path end)
 while not asyncRamp do
     update()
 end
@@ -562,7 +559,7 @@ local function near(value, expected, tolerance)
     return math.abs(value - expected) <= (tolerance or 0.001)
 end
 local function travel(mapID, speeds, fromX, fromZ, toX, toZ)
-    local found = assert(library.FindPath(point(mapID, fromX or 36, fromZ or 35), point(mapID, toX or 64, toZ or 35), nil, speeds))
+    local found = assert(library.FindPath(point(mapID, fromX or 36, fromZ or 35), point(mapID, toX or 64, toZ or 35), speeds))
     local seconds, deepSeconds = library.GetPathTime(found)
     return seconds, deepSeconds, assert(library.GetPathWaypoints(found))
 end
@@ -602,15 +599,15 @@ local crossed, crossedDeep = travel(104, { groundSpeed = 7, swimSpeed = 7, deepW
 assert(near(crossedDeep, lakeSpan / 7, 0.05) and near(crossed, span / 7, 0.01) and shunned > crossed)
 local forced, forcedDeep = travel(103, walkSpeeds, 36, 110, 64, 110)
 assert(near(forcedDeep, lakeSpan / walkSpeeds.swimSpeed, 0.05) and near(forced, (span - lakeSpan) / 7 + lakeSpan / walkSpeeds.swimSpeed, 0.05))
--- Invalid speeds and handles are refused.
-for _, speeds in ipairs({ 7, { groundSpeed = 0 }, { swimSpeed = -1 }, { swimSpeed = "fast" }, { groundSpeed = math.huge }, { deepWaterPenalty = 0.5 } }) do
-    local refused, refusedCode = library.FindPath(point(100, 36, 35), point(100, 64, 35), nil, speeds)
+-- Invalid options and handles are refused.
+for _, speeds in ipairs({ 7, { groundSpeed = 0 }, { swimSpeed = -1 }, { swimSpeed = "fast" }, { groundSpeed = math.huge }, { deepWaterPenalty = 0.5 }, { snapRadius = -1 }, { snapRadius = "far" } }) do
+    local refused, refusedCode = library.FindPath(point(100, 36, 35), point(100, 64, 35), speeds)
     assert(refused == nil and refusedCode == "INVALID_ARGUMENT")
 end
 local noTime, noTimeCode = library.GetPathTime({})
 assert(noTime == nil and noTimeCode == "INVALID_ARGUMENT")
 local asyncTime
-library.FindPathAsync(point(100, 36, 100), point(100, 64, 100), nil, function(found) asyncTime = library.GetPathTime(found) end, nil, swimmer)
+library.FindPathAsync(point(100, 36, 100), point(100, 64, 100), function(found) asyncTime = library.GetPathTime(found) end, nil, swimmer)
 while not asyncTime do
     update()
 end

@@ -1,84 +1,97 @@
 # LibNavMesh
 
-LibNavMesh is a reusable library for World of Warcraft addons that provides real-time navigation mesh capabilities. It helps addons reason about traversable terrain and find paths through the game world.
-
-## Goals
-
-- Provide navigation and pathfinding capabilities that WoW addons can use.
-- Support real-time navigation queries within the constraints of the WoW addon environment.
-- Offer a reusable library that addon authors can integrate into their projects.
+LibNavMesh is a library for World of Warcraft addons that finds walking routes through the game world. It ships precompiled navigation data and searches it in game, around trees, walls and cliffs, over bridges, through buildings and across water, for the fastest route at the player's speed.
 
 ## Installation
 
-LibNavMesh requires LibStub to be loaded first. Install it as a standalone addon, or embed the library directory, including `data` and `textures`, at `Libs\LibNavMesh` inside your addon. For an embedded copy, add this line to your addon's TOC after LibStub and before code that uses LibNavMesh:
+Install LibNavMesh as a standalone addon, or embed the library directory, including `data` and `textures`, at `Libs\LibNavMesh` inside your addon. LibNavMesh needs LibStub: the standalone addon brings its own copy, and an embedded one loads after yours. For an embedded copy, add this line to your addon's TOC after LibStub and before code that uses LibNavMesh:
 
 ```text
 Libs\LibNavMesh\LibNavMesh.xml
 ```
 
-The XML loads the library and its bundled terrain tiles in order. The standalone addon uses the same XML. Retrieve the library through LibStub:
+The XML loads the library and its navigation data in order. Retrieve the library through LibStub:
 
 ```lua
 local LibNavMesh = LibStub("LibNavMesh")
 ```
 
-## Finding and displaying paths
+## Finding a path
 
 ```lua
 local origin = { mapID = 0, worldX = -9117.619, worldY = -443.988 }
 local destination = { mapID = 0, worldX = -9249.615, worldY = -505.066 }
 
-local path, err, message = LibNavMesh.FindPath(origin, destination)
-if not path then
-    print(err, message)
-    return
-end
-
-local display, displayErr, displayMessage = LibNavMesh.ShowPath(path)
-if not display then
-    print(displayErr, displayMessage)
-    return
-end
-
--- Optional: inspect or edit the actual waypoint list.
-local waypoints = LibNavMesh.GetPathWaypoints(path)
--- After making edits, redraw all displays of this path:
-local refreshed, refreshErr, refreshMessage = LibNavMesh.RefreshPath(path)
-if not refreshed then
-    print(refreshErr, refreshMessage)
-end
-
--- Later, remove this display without affecting any other displays.
-LibNavMesh.HidePath(display)
+LibNavMesh.FindPathAsync(origin, destination, function(path, errorCode, message)
+    if not path then
+        print(errorCode, message)
+        return
+    end
+    local display = LibNavMesh.ShowPath(path)
+    -- Later: LibNavMesh.HidePath(display)
+end)
 ```
 
-`FindPath` is synchronous and returns an opaque handle for an independent path, or `nil`, an error code (`INVALID_ARGUMENT`, `NO_COVERAGE`, or `NO_PATH`), and a diagnostic message. Pass the handle to other path APIs; do not inspect or modify the handle itself. `GetPathWaypoints(path)` returns the actual mutable array of `{ mapID, worldX, worldY }` positions, not a copy; an unknown handle returns `nil`, `INVALID_ARGUMENT`, and a message. `mapID` is the exported world map ID, not a UI map ID. `worldX` is the vertical-on-map world axis and `worldY` is the horizontal-on-map world axis; neither is elevation.
+A position is `{ mapID, worldX, worldY }`. `mapID` is the world map's ID (0 for the Eastern Kingdoms, 1 for Kalimdor), not a UI map ID. `worldX` is the vertical axis on the map and `worldY` the horizontal one; neither is elevation. [docs/coordinates.md](docs/coordinates.md) shows how to get them from the player's position or a map position.
 
-`FindPathAsync(origin, destination, cost, callback, progressCallback, speeds)` runs the same search over multiple frames and calls `callback(path, errorCode, message)` when it finishes. The optional `progressCallback(expanded, distanceToGoal)` reports the number of search nodes expanded and the current search point's straight-line distance to the destination at most once per second while the search is running. Distance can increase during detours and does not guarantee a route; the total work is unknown, so this is not a percentage. In addition to the errors above, `SEARCH_FAILED` reports an unexpected search error such as a script timeout; it does not mean that no route exists.
+| Function | Returns |
+| --- | --- |
+| `FindPathAsync(origin, destination, callback, progressCallback, options)` | Nothing; calls `callback(path, errorCode, message)` once when the search ends |
+| `FindPath(origin, destination, options)` | `path`, or `nil, errorCode, message` |
+| `GetPathWaypoints(path)` | The path's waypoints, an array of positions |
+| `GetPathTime(path)` | Travel time in seconds, and the longest single stretch of deep water in seconds |
+| `ShowPath(path)` | A display handle |
+| `RefreshPath(path)` | `true`, after redrawing every display of the path |
+| `HidePath(display)` | `true`, after removing that display |
 
-The optional third argument selects the cost criterion. Only `LibNavMesh.PathCost.TRAVEL_TIME`, the default, is supported; any other value returns `INVALID_ARGUMENT`. The search minimizes travel time over its graph of shared-edge midpoints, not over every possible path across the terrain.
+On failure, every function that returns something returns `nil`, an error code and a message. A path and a display are opaque handles: pass them to other functions, but do not read or change them.
 
-The optional `speeds` table, the fourth argument of `FindPath` and the last of `FindPathAsync`, sets `groundSpeed` and `swimSpeed` in yards per second and `deepWaterPenalty`, how many times more than other water the search counts deep water, where the player fatigues (default 4, at least 1). Speeds left out are the player's current run and swim speeds, read when the search starts, so mounts, forms and buffs count. An invalid value returns `INVALID_ARGUMENT`.
+`FindPathAsync` spreads the search over several frames. `FindPath` finishes in one call; it freezes the game while it searches and can hit the client's script time limit on long routes, so prefer `FindPathAsync`. The optional `progressCallback(expanded, distanceToGoal)` is called at most once per second with the number of search steps so far and the straight-line distance from the current one to the destination. That distance can grow during a detour, and the total work is unknown, so it is not a percentage.
 
-`GetPathTime(path)` returns the path's travel time in seconds at the speeds it was searched with, and its longest single stretch of deep water in seconds, both without the penalty. Fatigue kills after about a minute, so callers can warn about a long stretch. Editing the waypoints does not update either time.
+### Options
 
-The current terrain-only implementation searches present triangles across the loaded tiles of one map, crossing tile boundaries through shared edges and routing through the midpoints of those edges. Maps compiled with a cluster graph are searched hierarchically: a precomputed graph of cluster entrances finds the corridor, and short local searches refine it. For walking, it blocks uphill movement on surfaces whose steepest slope exceeds 50 degrees, while allowing downhill and level movement; jumping is not modeled. Placed objects that block a player standing on the terrain, such as trees, walls, fences and buildings, are carved out of the terrain by the compiler. An endpoint that is not on walkable terrain, for example inside a building, is moved to the nearest walkable point within 40 yd, and the route starts or ends there; farther away, the search reports `NO_PATH`. Every segment of the returned route is checked against the walking rules before it is returned. Midpoint routing can miss viable routes, especially near steep triangles; height quantization, surfaces above the terrain such as bridges and building floors, jumps, cross-map routes, and display simplification also limit accuracy. Treat it as a prototype rather than a guarantee that a character can follow the line.
+Every field of the optional `options` table is optional too:
 
-Newly compiled tiles include an adaptive cell layout: safely mergeable terrain is searched at lower resolution, while steep or incomplete areas remain at full resolution. This can change route lengths compared with older fine-only tiles. The returned route is smoothed: waypoints that a straight segment, validated exactly against the fine mesh and the movement rule, makes unnecessary are removed, so routes have far fewer waypoints than triangles crossed. The original height data is still loaded; the adaptive layout and cluster graph currently add to the data size.
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `groundSpeed` | Speed on the ground, in yards per second | The player's current run speed |
+| `swimSpeed` | Swim speed, in yards per second | The player's current swim speed |
+| `deepWaterPenalty` | How many times more than other water the search counts deep water, where the player fatigues; at least 1 | 4 |
+| `snapRadius` | How far, in yards, an endpoint off walkable ground may move to reach it; 0 never moves it | 40 |
 
-`ShowPath(path)` accepts a path handle and returns a unique display handle, or `nil`, `INVALID_ARGUMENT` or `UI_UNAVAILABLE`, and a diagnostic message. Each call creates an independent display, including repeated calls with the same path. A display retains its path until removed. `HidePath(display)` removes only that display and returns `true`; an unknown or already removed display handle returns `nil`, `INVALID_ARGUMENT`, and a message. The caller must retain and remove each display handle when finished.
+The speeds are read when the search starts, so mounts, forms and buffs count.
 
-After editing the actual waypoint list, call `RefreshPath(path)` to redraw all displays of that path. It returns `true`, or `nil`, `INVALID_ARGUMENT`, and a message for an unknown handle or invalid waypoints. The list must remain a contiguous array of at least two valid positions on the same world map. Invalid edits are not drawn; if a map redraw encounters them, the affected displays are hidden and a diagnostic is printed. Map changes, zooming, and other overlay redraws may also use the current waypoints before an explicit refresh. Display simplification and rounding do not change the waypoint list.
+### Errors
 
-For the older single-route convenience workflow, `SetPath(origin, destination)` finds and displays a route and replaces its previous convenience route; `SetDestination(destination)` does the same from the player's current position. Both return `true` or `nil`, an error code, and a message. `ClearDestination()` removes only the convenience route. These calls do not replace or remove displays created with `ShowPath`.
+| Code | Meaning |
+| --- | --- |
+| `INVALID_ARGUMENT` | A position, option or handle is not valid |
+| `NO_COVERAGE` | The data does not cover an endpoint, or the endpoints are on different maps |
+| `NO_PATH` | No route exists, or no walkable ground lies within `snapRadius` of an endpoint |
+| `SEARCH_FAILED` | `FindPathAsync` only: the search stopped on an error, such as a script timeout; a route may still exist |
+| `UI_UNAVAILABLE` | `ShowPath` only: the World Map is not available |
 
-The World Map route overlay uses standalone antialiased, outlined textures and keeps its width approximately constant as the map zoom changes. Its display geometry is simplified and gently rounded in screen space without changing the calculated path. Questie is not required.
+## What a route accounts for
 
-When OpenMap's stitched map is active, the overlay uses OpenMap API version 2 or newer for canvas coordinates and drawing above the stitched map art. OpenMap remains optional.
+- **Time.** A route is the fastest the search finds at the given speeds, not the shortest. It swims when that is faster, and avoids deep water unless nothing else comes close, because fatigue kills after about a minute there. `GetPathTime` reports the longest stretch so that you can warn about it.
+- **Slopes.** Surfaces steeper than 50 degrees can be walked down but not up.
+- **Objects.** Trees, fences, walls and buildings block the way, and their floors, stairs, bridges and ramps can be walked on. The data suits the largest player character, so every race fits.
+- **Floors.** A position has no height. Where floors overlap, an endpoint is on the ground, and on the floors above it only if the ground has no route.
+- **Endpoints off walkable ground,** for example inside a tree, move to the nearest walkable ground within `snapRadius`, and the route starts or ends there.
 
-## Technical documentation
+Every segment of a route is checked against these rules before it is returned.
 
-See [AGENTS.md](AGENTS.md) for repository-specific guidance for coding agents and [docs/README.md](docs/README.md) for the project map and technical documentation outline.
+Not modeled yet: jumps, drops, flight paths, boats, portals and other links between maps, and water inside world models such as the Undercity's canals. Lava is never crossed, but the lava inside world models, such as Ironforge's, is not known to the data.
+
+## Editing and displaying a path
+
+`GetPathWaypoints` returns the path's own list, not a copy, so you can edit it. Then call `RefreshPath` to redraw every display of that path. The list must remain a contiguous array of at least two valid positions on one map. Invalid edits are not drawn: `RefreshPath` refuses them, and a map redraw that meets them hides the display and prints a message. Editing does not update `GetPathTime`.
+
+Each `ShowPath` call creates an independent display on the World Map, also for a path that is already shown. Keep each display handle and pass it to `HidePath` when done. The line is simplified and rounded for drawing only; the waypoints do not change. When OpenMap's stitched map is active, the line is drawn on it through OpenMap's API, version 2 or newer; OpenMap is optional.
+
+## Documentation
+
+[docs/README.md](docs/README.md) is the project map and the index of the technical documentation. [AGENTS.md](AGENTS.md) holds the rules for coding agents.
 
 ## License
 

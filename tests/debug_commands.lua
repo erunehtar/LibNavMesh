@@ -43,7 +43,7 @@ local command = assert(SlashCmdList.LIBNAVMESH)
 local pending
 library.GetPathWaypoints = function(path) return path end
 library.GetPathTime = function() return 5, 0 end
-library.FindPathAsync = function(origin, destination, _, callback, progressCallback)
+library.FindPathAsync = function(origin, destination, callback, progressCallback)
     pending = { origin = origin, destination = destination, callback = callback, progress = progressCallback }
 end
 command("path new")
@@ -112,12 +112,12 @@ command("path mode sync")
 assert(messages[#messages] == "LibNavMesh path: no such path. Use /libnavmesh path new or /libnavmesh path list.")
 command("path new")
 command("path mode invalid")
-assert(messages[#messages] == "Usage: /libnavmesh path mode <async|sync|sliced>")
+assert(messages[#messages] == "Usage: /libnavmesh path mode <async|sync>")
 command("path mode sync")
 assert(messages[#messages]:find("may freeze", 1, true))
 clock = 10000
-library.FindPath = function(origin, destination, cost)
-    assert(cost == nil)
+library.FindPath = function(origin, destination, options)
+    assert(options == nil)
     clock = clock + 125
     return { origin, destination }
 end
@@ -126,63 +126,17 @@ command("path add 1 0.2 0.3")
 assert(clock == 10000)
 command("path close")
 assert(messages[#messages - 1] == "LibNavMesh path 2: routed 1 legs, 2 points, 14.1 yd planar, 5.0 s of travel; found in 125 ms. Open the World Map to view it.")
-assert(messages[#messages] == "LibNavMesh path 2: sync search took 125 ms without frame scheduling; 0 coroutine yields.")
-
-local upvalue = support.upvalue
-local handler = upvalue(command, "HandleDebugPathCommand")
-local refresh = upvalue(handler, "RefreshDebugPath")
-local originalCore, coreIndex = upvalue(refresh, "FindPathCore")
-debug.setupvalue(refresh, coreIndex, function(origin, destination, cost, sliced, reportProgress)
-    assert(cost == nil and sliced and reportProgress)
-    clock = clock + 40
-    coroutine.yield()
-    coroutine.yield()
-    clock = clock + 60
-    return { origin, destination }
-end)
-command("path new")
-command("path mode sliced")
-command("path add 1 0.1 0.2")
-command("path add 1 0.2 0.3")
-command("path close 3")
-assert(messages[#messages] == "LibNavMesh path 3: sliced search took 100 ms without frame scheduling; 2 coroutine yields.")
-command("path dump 3")
-assert(messages[#messages] == "route 2: 0 20 30")
-
-debug.setupvalue(refresh, coreIndex, function() error("forced sliced failure") end)
-command("path new")
-command("path mode sliced")
-command("path add 1 0.1 0.2")
-command("path add 1 0.2 0.3")
-command("path close 4")
-assert(messages[#messages]:find("SEARCH_FAILED", 1, true))
-assert(messages[#messages]:find("forced sliced failure", 1, true))
-debug.setupvalue(refresh, coreIndex, originalCore)
+assert(messages[#messages] == "LibNavMesh path 2: sync search took 125 ms without frame scheduling.")
 
 library.FindPath, library.GetPathWaypoints = realFindPath, realGetPathWaypoints
 assert(library.RegisterTile(support.flatTile()))
-local function routedPoints(mode, id)
-    command("path new")
-    command("path mode " .. mode)
-    command("path add 1 0.1 0.2")
-    command("path add 1 0.2 0.3")
-    command("path close " .. id)
-    local firstMessage = #messages
-    command("path dump " .. id)
-    local points = {}
-    for index = firstMessage + 1, #messages do
-        if messages[index]:find("^route %d+:") then
-            points[#points + 1] = messages[index]
-        end
-    end
-    return points
-end
-local syncPoints = routedPoints("sync", 5)
-local slicedPoints = routedPoints("sliced", 6)
-assert(#syncPoints >= 2 and #syncPoints == #slicedPoints)
-for index, point in ipairs(syncPoints) do
-    assert(point == slicedPoints[index])
-end
+command("path new")
+command("path mode sync")
+command("path add 1 0.1 0.2")
+command("path add 1 0.2 0.3")
+command("path close 3")
+command("path dump 3")
+assert(messages[#messages]:find("^route %d+:"))
 
 -- The movement recorder prints swimming transitions, window speeds and mirror timers.
 command("measure")
