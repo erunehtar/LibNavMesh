@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <optional>
 #include <queue>
 #include <regex>
 #include <unordered_map>
@@ -28,6 +29,8 @@
 #include <tuple>
 #include <unordered_set>
 #include <vector>
+
+#include <zlib.h>
 
 namespace {
 
@@ -51,6 +54,7 @@ constexpr std::uint16_t kMissingHeight = 65535; // Quantized height of an absent
 
 // Generated data schema; the runtime's TILE_SCHEMA_VERSION must match.
 constexpr int kSchemaVersion = 1;
+const std::string kByteEncoding = "zlib-base64"; // How the tile files encode packed bytes; must match the library's TILE_ENCODING.NAME.
 
 // Cell map: one uint16 per aligned 2-by-2 group of cells, row-major. Values below kCellMapFineBase name the merged leaf covering
 // the group: its level, 1 to 7, plus kCellMapClassStep times its triangle code minus one, so water merges too; kCellMapEmpty marks a fine group whose sixteen triangles are all absent; a value from kCellMapFineBase up is
@@ -621,40 +625,101 @@ std::string LuaQuote(const std::string& value)
     return output.str();
 }
 
-// Write packed bytes as short Lua string literals joined with table.concat, which keeps the WoW parser's syntax depth flat.
-// Printable bytes other than the backslash and the quote are written as themselves and the rest as decimal escapes, so the
-// file stays plain ASCII. An escape takes at most three digits, so it is padded to three only when a digit follows it.
+constexpr std::string_view kBase64Digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// Read a field that WriteByteString wrote, quotes included, or return nothing when it is corrupt.
+std::optional<std::vector<std::uint8_t>> DecodeByteString(std::string_view value)
+{
+    static const std::array<int, 256> digitValues = []
+    {
+        std::array<int, 256> values;
+        values.fill(-1);
+        for (std::size_t digit = 0; digit < kBase64Digits.size(); ++digit)
+        {
+            values[static_cast<unsigned char>(kBase64Digits[digit])] = static_cast<int>(digit);
+        }
+        return values;
+    }();
+    if (value.size() < 2 || value.front() != '"' || value.back() != '"' || value.size() % 4 != 2)
+    {
+        return std::nullopt;
+    }
+    value = value.substr(1, value.size() - 2);
+    for (int padding = 0; padding < 2 && !value.empty() && value.back() == '='; ++padding)
+    {
+        value.remove_suffix(1);
+    }
+    std::vector<std::uint8_t> compressed;
+    compressed.reserve(value.size() * 3 / 4);
+    std::uint32_t bits = 0;
+    int bitCount = 0;
+    for (const char character : value)
+    {
+        const int digit = digitValues[static_cast<unsigned char>(character)];
+        if (digit < 0)
+        {
+            return std::nullopt;
+        }
+        bits = (bits << 6 | static_cast<std::uint32_t>(digit)) & 0xFFFFFF;
+        bitCount += 6;
+        if (bitCount >= 8)
+        {
+            bitCount -= 8;
+            compressed.push_back(static_cast<std::uint8_t>(bits >> bitCount & 0xFF));
+        }
+    }
+    // Deflate expands at most about 1,032 times, so a larger buffer cannot help beyond that.
+    for (std::size_t capacity = compressed.size() * 4 + 64; capacity / 2200 <= compressed.size(); capacity *= 2)
+    {
+        std::vector<std::uint8_t> bytes(capacity);
+        uLongf size = static_cast<uLongf>(capacity);
+        const int status = uncompress(bytes.data(), &size, compressed.data(), static_cast<uLong>(compressed.size()));
+        if (status == Z_OK)
+        {
+            bytes.resize(size);
+            return bytes;
+        }
+        if (status != Z_BUF_ERROR)
+        {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+// Write packed bytes as one Lua string literal: compressed in the zlib format, then encoded as Base64 so the file stays plain
+// ASCII. The runtime undoes both with the client's C_EncodingUtil. The result is read back to prove it holds the same bytes.
 void WriteByteString(std::string& output, const char* fieldName, const std::vector<std::uint8_t>& bytes)
 {
-    constexpr std::size_t kBytesPerLiteral = 128;
-    output.append("    ").append(fieldName).append(" = table.concat({\n");
-    for (std::size_t offset = 0; offset < bytes.size(); offset += kBytesPerLiteral)
+    uLongf size = compressBound(static_cast<uLong>(bytes.size()));
+    std::vector<std::uint8_t> compressed(size);
+    if (compress2(compressed.data(), &size, bytes.data(), static_cast<uLong>(bytes.size()), Z_BEST_COMPRESSION) != Z_OK)
     {
-        const std::size_t end = std::min(bytes.size(), offset + kBytesPerLiteral);
-        output += "        \"";
-        for (std::size_t i = offset; i < end; ++i)
-        {
-            const unsigned int value = bytes[i];
-            if (value >= 32 && value <= 126 && value != '\\' && value != '"')
-            {
-                output += static_cast<char>(value);
-                continue;
-            }
-            const bool padded = i + 1 < end && bytes[i + 1] >= '0' && bytes[i + 1] <= '9';
-            output += '\\';
-            if (padded || value >= 100)
-            {
-                output += static_cast<char>('0' + value / 100);
-            }
-            if (padded || value >= 10)
-            {
-                output += static_cast<char>('0' + value / 10 % 10);
-            }
-            output += static_cast<char>('0' + value % 10);
-        }
-        output += "\",\n";
+        Fail(std::string("unable to compress the field ") + fieldName);
     }
-    output += "    }),\n";
+    compressed.resize(size);
+
+    std::string value = "\"";
+    value.reserve((compressed.size() + 2) / 3 * 4 + 2);
+    for (std::size_t offset = 0; offset < compressed.size(); offset += 3)
+    {
+        const std::size_t count = std::min<std::size_t>(3, compressed.size() - offset);
+        std::uint32_t bits = 0;
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            bits = bits << 8 | (i < count ? compressed[offset + i] : 0U);
+        }
+        for (std::size_t digit = 0; digit < 4; ++digit)
+        {
+            value += digit <= count ? kBase64Digits[bits >> (18 - 6 * digit) & 63] : '=';
+        }
+    }
+    value += '"';
+    if (DecodeByteString(value) != bytes)
+    {
+        Fail(std::string("the compressed field ") + fieldName + " does not decode to its bytes");
+    }
+    output.append("    ").append(fieldName).append(" = ").append(value).append(",\n");
 }
 
 // Encode the uphill direction of a steep triangle as a point on the unit square's boundary, walked counterclockwise from the
@@ -4066,7 +4131,8 @@ void WriteLuaFile(const fs::path& outputPath, const Options& options, const Comp
         "    tileY = ").append(std::to_string(tile.tileY)).append(",\n"
         "    tileX = ").append(std::to_string(tile.tileX)).append(",\n"
         "    originX = ").append(FormatNumber(tile.originX)).append(",\n"
-        "    originZ = ").append(FormatNumber(tile.originZ)).append(",\n");
+        "    originZ = ").append(FormatNumber(tile.originZ)).append(",\n"
+        "    encoding = ").append(LuaQuote(kByteEncoding)).append(",\n");
     WriteByteString(output, "cellMap", tile.cellMap);
     WriteByteString(output, "fineTriangles", tile.fineTriangles);
     if (!tile.clusterGraph.empty())
@@ -4151,49 +4217,14 @@ CompiledTile ReadLuaFile(const fs::path& path, const Options& options)
         {"layerLinks", &tile.layerLinks},
     }};
     std::map<std::string_view, std::string_view> values;
-    std::vector<std::uint8_t> dropped;
-    std::vector<std::uint8_t>* target = nullptr; // The byte field being read.
     std::string_view rest = text;
     bool complete = false;
     while (!rest.empty())
     {
         const std::size_t newline = rest.find('\n');
-        std::string_view line = rest.substr(0, newline);
+        const std::string_view line = rest.substr(0, newline);
         rest.remove_prefix(newline == std::string_view::npos ? rest.size() : newline + 1);
         complete = line == "end";
-        if (target != nullptr)
-        {
-            if (line == "    }),")
-            {
-                target = nullptr;
-                continue;
-            }
-            if (line.size() < 11 || line.substr(0, 9) != "        \"" || line.substr(line.size() - 2) != "\",")
-            {
-                invalid("has an unreadable string");
-            }
-            line = line.substr(9, line.size() - 11);
-            for (std::size_t index = 0; index < line.size();)
-            {
-                if (line[index] != '\\')
-                {
-                    target->push_back(static_cast<std::uint8_t>(line[index++]));
-                    continue;
-                }
-                const std::size_t first = ++index;
-                unsigned int value = 0;
-                for (; index < line.size() && index < first + 3 && line[index] >= '0' && line[index] <= '9'; ++index)
-                {
-                    value = value * 10 + static_cast<unsigned int>(line[index] - '0');
-                }
-                if (index == first || value > 255)
-                {
-                    invalid("has an unreadable escape");
-                }
-                target->push_back(static_cast<std::uint8_t>(value));
-            }
-            continue;
-        }
         const std::size_t equals = line.find(" = ");
         if (line.substr(0, 4) != "    " || equals == std::string_view::npos)
         {
@@ -4201,22 +4232,24 @@ CompiledTile ReadLuaFile(const fs::path& path, const Options& options)
         }
         const std::string_view name = line.substr(4, equals - 4);
         const std::string_view value = line.substr(equals + 3);
-        if (value == "table.concat({")
-        {
-            target = &dropped;
-            for (const auto& field : byteFields)
-            {
-                target = field.first == name ? field.second : target;
-            }
-            if (target == &dropped && name != "clusterGraph" && name != "steepExceptions")
-            {
-                invalid("has the unknown field " + std::string(name));
-            }
-        }
-        else if (!value.empty() && value.back() == ',')
+        if (!value.empty() && value.back() == ',')
         {
             values[name] = value.substr(0, value.size() - 1);
         }
+    }
+    for (const auto& field : byteFields)
+    {
+        const auto value = values.find(field.first);
+        if (value == values.end())
+        {
+            continue;
+        }
+        std::optional<std::vector<std::uint8_t>> bytes = DecodeByteString(value->second);
+        if (!bytes)
+        {
+            invalid("has an unreadable field " + std::string(field.first));
+        }
+        *field.second = std::move(*bytes);
     }
     int schemaVersion = 0;
     int mapID = 0;
@@ -4228,7 +4261,8 @@ CompiledTile ReadLuaFile(const fs::path& path, const Options& options)
     {
         invalid("is incomplete");
     }
-    if (schemaVersion != kSchemaVersion || mapID != options.mapID || values["sourceProduct"] != LuaQuote(options.sourceProduct)
+    if (schemaVersion != kSchemaVersion || values["encoding"] != LuaQuote(kByteEncoding) || mapID != options.mapID
+        || values["sourceProduct"] != LuaQuote(options.sourceProduct)
         || values["sourceBuild"] != LuaQuote(options.sourceBuild))
     {
         invalid("comes from another map, build or format");

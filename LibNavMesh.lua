@@ -65,6 +65,7 @@ local max = math.max
 local min = math.min
 local next = next
 local pairs = pairs
+local pcall = pcall
 local print = print
 local rad = math.rad
 local rep = string.rep
@@ -109,6 +110,16 @@ local TILE_CELLS_PER_AXIS = 128 -- Fine cells per side of a tile; each cell span
 local TILE_LAST_CELL = TILE_CELLS_PER_AXIS - 1 -- Highest cell coordinate of a tile.
 
 -- Compiled tile data layout (see docs/navmesh-compiler.md)
+--- How generated tile files encode their packed byte fields; one table, as Lua allows a file only 200 local variables.
+local TILE_ENCODING = {
+    NAME = "zlib-base64", -- Must match the compiler's kByteEncoding.
+    ZLIB = 1, -- Enum.CompressionMethod.Zlib.
+    FIELDS = {
+        "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "steepExceptions",
+    },
+    DecodeBase64 = C_EncodingUtil and C_EncodingUtil.DecodeBase64,
+    DecompressString = C_EncodingUtil and C_EncodingUtil.DecompressString,
+}
 local TILE_SCHEMA_VERSION = 1 -- Generated data schema this runtime reads; must match the compiler's kSchemaVersion.
 local TILE_TRIANGLE_SLOTS = 65536 -- Triangle IDs per tile: four triangle types for each cell.
 local TILE_TRIANGLES_PER_TYPE = TILE_CELLS_PER_AXIS * TILE_CELLS_PER_AXIS -- Triangle IDs of each triangle type.
@@ -335,6 +346,7 @@ LibNavMesh.DEBUG = false
 --- @field tileX integer Export filename's second tile coordinate.
 --- @field originX number Exported terrain X coordinate at grid origin.
 --- @field originZ number Exported terrain Z coordinate at grid origin.
+--- @field encoding string? Encoding of the packed byte fields, "zlib-base64" in generated files; nil when they hold their bytes directly.
 --- @field cellMap string One little-endian uint16 per 2-by-2 cell group: a merged leaf's level and class, or the group's fine record.
 --- @field fineTriangles string Fine records of 16 little-endian uint16 triangle codes.
 --- @field clusterGraph string? Packed cluster entrances and intra-cluster lengths for hierarchical search.
@@ -351,6 +363,7 @@ LibNavMesh.DEBUG = false
 ---| "INVALID_ARGUMENT"
 ---| "DUPLICATE_TILE"
 ---| "DATA_SOURCE_CONFLICT"
+---| "UNSUPPORTED_CLIENT"
 
 local dataSource --- @type LibNavMesh.DataSource? Source of the first registered tile.
 --- Registered tiles indexed by map ID, then tile key.
@@ -458,9 +471,44 @@ local function GetTriangleWeights(x, z, a, b, c)
     return weightA, weightB, weightC
 end
 
+--- Replace a tile's encoded byte fields with the bytes they hold.
+--- @param tile LibNavMesh.CompiledTile Tile with an encoding, which is cleared on success.
+--- @return boolean? success True on success; nil on failure, which leaves the tile unchanged.
+--- @return LibNavMesh.RegisterTileErrorCode? errorCode Stable failure code, or nil on success.
+--- @return string? message Diagnostic for a failure, or nil on success.
+function TILE_ENCODING.DecodeTile(tile)
+    if tile.encoding ~= TILE_ENCODING.NAME then
+        return nil, "INVALID_ARGUMENT", "generated data has the unknown encoding " .. tostring(tile.encoding)
+    end
+    local DecodeBase64, DecompressString = TILE_ENCODING.DecodeBase64, TILE_ENCODING.DecompressString
+    if not DecodeBase64 or not DecompressString then
+        return nil, "UNSUPPORTED_CLIENT", "this client lacks C_EncodingUtil, which the generated data needs"
+    end
+
+    local decoded = {}
+    for _, field in ipairs(TILE_ENCODING.FIELDS) do
+        local value = tile[field]
+        if value ~= nil then
+            local success, bytes = pcall(DecodeBase64, value)
+            if success and bytes then
+                success, bytes = pcall(DecompressString, bytes, TILE_ENCODING.ZLIB)
+            end
+            if not success or type(bytes) ~= "string" then
+                return nil, "INVALID_ARGUMENT", "the generated field " .. field .. " cannot be decoded"
+            end
+            decoded[field] = bytes
+        end
+    end
+    for field, bytes in pairs(decoded) do
+        tile[field] = bytes
+    end
+    tile.encoding = nil
+    return true
+end
+
 --- Register one generated terrain tile, accepting identical repeated registrations.
 --- Every tile must come from the same source product and build as the first one registered, so embedded copies of
---- different data versions cannot mix.
+--- different data versions cannot mix. A tile with an encoding is decoded in place.
 --- @param tile LibNavMesh.CompiledTile Tile data emitted by navmesh_compile.
 --- @return boolean? success True on success; nil when validation fails.
 --- @return LibNavMesh.RegisterTileErrorCode? errorCode Stable failure code, or nil on success.
@@ -469,6 +517,12 @@ function LibNavMesh.RegisterTile(tile)
     if type(tile) == "table" and tile.schemaVersion ~= TILE_SCHEMA_VERSION then
         return nil, "INVALID_ARGUMENT", "generated data has schema version " .. tostring(tile.schemaVersion)
             .. "; this library reads version " .. TILE_SCHEMA_VERSION
+    end
+    if type(tile) == "table" and tile.encoding ~= nil then
+        local decoded, errorCode, message = TILE_ENCODING.DecodeTile(tile)
+        if not decoded then
+            return nil, errorCode, message
+        end
     end
     -- Packed contents are trusted like the rest of the generated data; only their shapes are checked.
     local invalidTile = type(tile) ~= "table"

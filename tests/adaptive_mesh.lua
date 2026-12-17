@@ -120,4 +120,15 @@ assert(fresh.RegisterTile(support.flatTile({ tileX = 10, sourceBuild = "second" 
 local mixed, mixedCode = fresh.RegisterTile(support.flatTile({ tileX = 11 }))
 assert(mixed == nil and mixedCode == "DATA_SOURCE_CONFLICT")
 
+-- A tile with an encoding is decoded in place; an unknown encoding or an unreadable field is refused.
+local encoded = support.flatTile({ tileX = 12, sourceBuild = "second" })
+local plainTriangles = encoded.fineTriangles
+encoded.encoding = "unknown"
+local _, encodingCode = fresh.RegisterTile(encoded)
+assert(encodingCode == "INVALID_ARGUMENT")
+encoded.encoding = "zlib-base64"
+encoded.cellMap = "not Base64!"
+_, encodingCode = fresh.RegisterTile(encoded)
+assert(encodingCode == "INVALID_ARGUMENT" and encoded.fineTriangles == plainTriangles)
+
 print("adaptive mesh tests passed")

@@ -1,4 +1,4 @@
-# Desktop Lua 5.1.5 interpreter for running tests and benchmarks outside the game.
+# Desktop Lua 5.1.5 interpreter for running tests and benchmarks outside the game, with the game's C_EncodingUtil decoders.
 # Configure and build:
 #   cmake -S tools/lua51 -B tools/lua51/build
 #   cmake --build tools/lua51/build --config Release
@@ -13,6 +13,8 @@ FetchContent_Declare(lua51_source
 )
 FetchContent_MakeAvailable(lua51_source) # The archive has no CMakeLists.txt, so this only downloads and extracts it.
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/../zlib.cmake)
+
 set(LUA_SRC ${lua51_source_SOURCE_DIR}/src)
 set(LUA_CORE
     lapi.c lcode.c ldebug.c ldo.c ldump.c lfunc.c lgc.c llex.c lmem.c lobject.c lopcodes.c
@@ -21,7 +23,9 @@ set(LUA_CORE
 )
 list(TRANSFORM LUA_CORE PREPEND ${LUA_SRC}/)
 
-add_executable(lua51 ${LUA_CORE} ${LUA_SRC}/lua.c)
+add_executable(lua51 ${LUA_CORE} ${LUA_SRC}/lua.c encoding_util.c)
+set_source_files_properties(${LUA_SRC}/lua.c PROPERTIES COMPILE_DEFINITIONS luaL_openlibs=OpenLibrariesWithEncoding)
+target_link_libraries(lua51 PRIVATE zlib_static)
 target_include_directories(lua51 PRIVATE ${LUA_SRC})
 if(MSVC)
     target_compile_definitions(lua51 PRIVATE _CRT_SECURE_NO_WARNINGS)

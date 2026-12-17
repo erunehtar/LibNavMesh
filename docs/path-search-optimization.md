@@ -76,6 +76,23 @@ Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 - **Routes are identical,** to the last digit of every waypoint, on 3,000 random queries per map up to 1,200 yd, the three benchmark routes and the Blackrock Mountain ramp.
 - Not measured in game. The last in-game figures, from 2026-12-14, are 580 ms for stratholme-thandol and 2,680 ms for plaguelands-stranglethorn.
 
+### Compressed Tile Files (2026-12-16)
+
+Packed fields are stored as zlib data in Base64 instead of escaped Lua strings, and decoded by `RegisterTile` as each tile loads. Desktop Lua 5.1, the medians of three alternating rounds before and after, on a busier machine than the figures above:
+
+| Axis | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock | 289 to 302 ms, 20.65 MiB | 275 to 299 ms, 20.65 MiB |
+| stratholme-thandol | 419 to 448 ms, 28.89 MiB | 416 to 462 ms, 28.89 MiB |
+| plaguelands-stranglethorn | 1,890 to 2,019 ms, 85.60 MiB | 1,822 to 1,975 ms, 85.60 MiB |
+| Initial footprint, Azeroth | 84.9 MiB | 85.0 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 221.0 / 289.1 / 11.9 MiB | 52.4 / 71.5 / 3.3 MiB |
+| Disk, all data | 521.9 MiB | 127.2 MiB |
+| Loading all three maps | 4,657 to 5,483 ms | 2,499 to 2,605 ms |
+
+- **The data is the same:** every field of all 1,754 tiles decodes to its former bytes, so search speed and memory differ only by noise. The footprint grows by under 0.1 MiB, for the decoding code.
+- **Confirmed working in game,** where the client's own decoder does the work; load time there was not measured.
+
 ## Findings
 
 ### In-Game Operation Costs (2026-12-12)

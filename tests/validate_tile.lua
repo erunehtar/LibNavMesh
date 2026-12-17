@@ -6,6 +6,14 @@ LibStub = function()
     return {
         RegisterTile = function(value)
             tile = value
+            assert(tile.encoding == "zlib-base64", "tile has the encoding " .. tostring(tile.encoding))
+            for _, field in ipairs({ "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces",
+                "layerMasks", "layerLinks", "steepExceptions" }) do
+                if tile[field] then
+                    local compressed = assert(C_EncodingUtil.DecodeBase64(tile[field]), field .. " is not Base64")
+                    tile[field] = assert(C_EncodingUtil.DecompressString(compressed, 1), field .. " does not decompress")
+                end
+            end
             return true
         end,
     }

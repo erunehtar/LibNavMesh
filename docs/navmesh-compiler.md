@@ -57,6 +57,7 @@ The generated data has schema version 1. Each tile file calls `LibNavMesh.Regist
 - `schemaVersion`, `sourceProduct` and `sourceBuild`: the data format and the client product and build the tile was compiled from. The runtime rejects another schema version, and the first registered tile sets the data source: a tile from another product or build is refused with `DATA_SOURCE_CONFLICT`, so embedded copies of different data versions cannot mix. Registering the same tile again succeeds, so several embedded copies can coexist; different data for a registered tile is refused.
 - `mapID`, `tileY` and `tileX`: the exported map ID and tile `Y_X` identity.
 - `originX` and `originZ`: the exported `X,Z` grid origin. WoW planar `worldX` maps to exported `Z`; `worldY` maps to exported `X`. The grid spacing is the constant 533⅓/256 yd.
+- `encoding`: `"zlib-base64"`, how the packed fields that follow are encoded. Without it, `RegisterTile` takes the fields as plain bytes, as the tests do.
 - `cellMap`: 4,096 little-endian uint16 values, one per aligned 2-by-2 group of cells in row-major order (`groupZ * 64 + groupX`). Values below 24 name a merged leaf covering the group, an aligned square of 2 to 128 cells per side: its level, 1 to 7, plus 8 for swum water or 16 for deep water. 0 marks a fine group whose sixteen triangles are all absent. A value of 24 or more is 24 plus the index of the group's record in `fineTriangles`.
 - `fineTriangles`: one 32-byte record per fine group that has a present triangle or [surface fields](#surface-fields), holding sixteen little-endian uint16 triangle codes indexed by `(cellZ % 2 * 2 + cellX % 2) * 4 + type`.
 - The [surface fields](#surface-fields), in tiles that have any.
@@ -66,7 +67,7 @@ A triangle code is 0 for an absent triangle, including one with a missing height
 
 The canonical triangle ID is `type * 16,384 + cellZ * 128 + cellX`, with four fixed triangle types in each 128-by-128 cell grid. Neighbor relationships are implicit and verified during compilation rather than stored.
 
-Packed strings are written as short Lua string literals joined with `table.concat`, which avoids deeply nested concatenation expressions that exceed the WoW Lua parser's syntax-depth limit. Printable bytes other than the backslash and the quote are written as themselves and every other byte as a decimal escape, so the files stay plain ASCII text for Git and addon-host scanners. An escape is padded to three digits only when a digit follows it, because Lua reads up to three digits; this was verified in game.
+Each packed field is compressed in the zlib format (Deflate with a checksum) at the highest level, then written as one Base64 string literal, so the files stay plain ASCII text for Git and addon-host scanners. The compiler decodes every field again as it writes it and stops if the bytes differ. `RegisterTile` decodes the fields as the tile loads, with the client's native `C_EncodingUtil.DecodeBase64` and `C_EncodingUtil.DecompressString`, so searches read the same plain bytes as if they had been stored directly. On a client without `C_EncodingUtil` it returns `UNSUPPORTED_CLIENT`. The byte layouts below describe the decoded fields.
 
 ### Adaptive Cell Merging
 
@@ -101,7 +102,7 @@ A cluster may have at most 512 entrances and an edge's first length may be at mo
 
 ### Field Budget
 
-Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Bytes per tile, averaged over Azeroth's 736 tiles (2026-12-16):
+Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles (2026-12-16):
 
 | Field | Bytes per tile | Read by |
 | --- | --- | --- |
@@ -119,7 +120,7 @@ Generated data is loaded in full when the addon loads, so every byte of a tile c
 | | Azeroth | Kalimdor | 2991 |
 | --- | --- | --- | --- |
 | Memory once loaded | 85.1 MiB | 111.7 MiB | 4.9 MiB |
-| Disk | 221.0 MiB | 289.1 MiB | 11.9 MiB |
+| Disk | 52.4 MiB | 71.5 MiB | 3.3 MiB |
 
 A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](path-search-optimization.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate. Triangle codes are 2 bytes; 1-byte codes would halve `fineTriangles`, but would leave 192 steep directions, about 1.9 degrees apart, which changes routes.
 
