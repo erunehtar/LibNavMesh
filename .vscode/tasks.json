@@ -2,7 +2,7 @@
     "version": "2.0.0",
     "tasks": [
         {
-            "label": "Compile all exported terrain tiles",
+            "label": "Compile exported terrain tiles",
             "type": "process",
             "command": "pwsh",
             "args": [
@@ -11,10 +11,10 @@
                 "Bypass",
                 "-File",
                 "${workspaceFolder}\\tools\\compiler\\compile_all_tiles.ps1",
-                "-ActiveProduct",
-                "${input:activeProduct}",
-                "-ActiveVersion",
-                "${input:activeVersion}"
+                "-Product",
+                "${input:product}",
+                "-Version",
+                "${input:version}"
             ],
             "problemMatcher": [],
             "runOptions": {
@@ -30,7 +30,11 @@
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
-                "${workspaceFolder}\\tools\\compiler\\validate_data.ps1"
+                "${workspaceFolder}\\tools\\compiler\\validate_data.ps1",
+                "-Product",
+                "${input:product}",
+                "-Version",
+                "${input:version}"
             ],
             "problemMatcher": [],
             "runOptions": {
@@ -40,14 +44,14 @@
     ],
     "inputs": [
         {
-            "id": "activeProduct",
+            "id": "product",
             "type": "promptString",
-            "description": "Product to load from the compiled exports (for example, wowf)"
+            "description": "Product to compile or validate, as named in export/ and data/ (for example, wowf)"
         },
         {
-            "id": "activeVersion",
+            "id": "version",
             "type": "promptString",
-            "description": "Version to load from the compiled exports (for example, 1.60.1.71427)"
+            "description": "Version to compile or validate, as named under the product folder (for example, 1.60.1.71427)"
         }
     ]
 }

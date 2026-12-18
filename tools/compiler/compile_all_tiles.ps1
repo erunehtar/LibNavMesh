@@ -1,8 +1,9 @@
+# Compile every map of one exported build and make data/tiles.xml load that build.
 param(
     [Parameter(Mandatory = $true)]
-    [string] $ActiveProduct,
+    [string] $Product,
     [Parameter(Mandatory = $true)]
-    [string] $ActiveVersion,
+    [string] $Version,
     [string] $DataRoot
 )
 
@@ -32,33 +33,40 @@ if (-not (Test-Path -LiteralPath $ExportRoot -PathType Container)) {
     throw "Export directory does not exist: $ExportRoot"
 }
 
+# Match the folder names exactly, so the generated paths and source metadata keep the export's spelling.
+$builds = @(
+    foreach ($productFolder in Get-ChildItem -LiteralPath $ExportRoot -Directory | Sort-Object Name) {
+        foreach ($versionFolder in Get-ChildItem -LiteralPath $productFolder.FullName -Directory | Sort-Object Name) {
+            [PSCustomObject]@{ Product = $productFolder.Name; Version = $versionFolder.Name; Path = $versionFolder.FullName }
+        }
+    }
+)
+$selected = $builds | Where-Object { $_.Product -ceq $Product -and $_.Version -ceq $Version }
+if (-not $selected) {
+    $available = ($builds | ForEach-Object { "$($_.Product) $($_.Version)" }) -join ', '
+    throw "No export found for product '$Product' and version '$Version'. Available: $available."
+}
+
+$mapsPath = Join-Path $selected.Path 'maps'
+if (-not (Test-Path -LiteralPath $mapsPath -PathType Container)) {
+    throw "Export has no maps directory: $mapsPath"
+}
 $maps = @(
-    foreach ($product in Get-ChildItem -LiteralPath $ExportRoot -Directory | Sort-Object Name) {
-        foreach ($version in Get-ChildItem -LiteralPath $product.FullName -Directory | Sort-Object Name) {
-            $mapsPath = Join-Path $version.FullName 'maps'
-            if (Test-Path -LiteralPath $mapsPath -PathType Container) {
-                foreach ($map in Get-ChildItem -LiteralPath $mapsPath -Directory | Sort-Object Name) {
-                    $tiles = @(Get-ChildItem -LiteralPath $map.FullName -File -Filter 'adt_*.obj' | Sort-Object Name)
-                    if ($tiles.Count -gt 0) {
-                        [PSCustomObject]@{
-                            Product = $product.Name
-                            Version = $version.Name
-                            Map = $map.Name
-                            MapID = Get-MapID $map.Name
-                            Tiles = $tiles
-                        }
-                    }
-                }
+    foreach ($map in Get-ChildItem -LiteralPath $mapsPath -Directory | Sort-Object Name) {
+        $tiles = @(Get-ChildItem -LiteralPath $map.FullName -File -Filter 'adt_*.obj' | Sort-Object Name)
+        if ($tiles.Count -gt 0) {
+            [PSCustomObject]@{
+                Product = $Product
+                Version = $Version
+                Map = $map.Name
+                MapID = Get-MapID $map.Name
+                Tiles = $tiles
             }
         }
     }
 )
-
 if ($maps.Count -eq 0) {
-    throw "No terrain tiles found under $ExportRoot."
-}
-if (-not @($maps | Where-Object { $_.Product -ceq $ActiveProduct -and $_.Version -ceq $ActiveVersion }).Count) {
-    throw "No exported tiles found for active product '$ActiveProduct' and version '$ActiveVersion'."
+    throw "No terrain tiles found under $mapsPath."
 }
 
 # A build tree configured from another source folder, such as the compiler's former location, cannot be reused.
@@ -135,8 +143,6 @@ foreach ($map in $maps) {
     $manifests += [PSCustomObject]@{
         Path = Join-Path $mapPath 'tiles.xml'
         Entries = @($scripts)
-        Product = $map.Product
-        Version = $map.Version
         Map = $map.Map
     }
 }
@@ -144,11 +150,7 @@ foreach ($map in $maps) {
 foreach ($manifest in $manifests) {
     Write-Manifest $manifest.Path 'Script' $manifest.Entries
 }
-foreach ($group in $manifests | Group-Object Product, Version) {
-    $first = $group.Group[0]
-    $versionPath = Join-Path (Join-Path $DataRoot $first.Product) $first.Version
-    $entries = @($group.Group | ForEach-Object { "$($_.Map)\tiles.xml" })
-    Write-Manifest (Join-Path $versionPath 'tiles.xml') 'Include' $entries
-}
-Write-Manifest (Join-Path $DataRoot 'tiles.xml') 'Include' @("$ActiveProduct\$ActiveVersion\tiles.xml")
-Write-Host "Compiled $total tiles; skipped $empty empty tiles, in $($stopwatch.Elapsed.ToString('m\:ss')). Loading $ActiveProduct $ActiveVersion."
+$versionPath = Join-Path (Join-Path $DataRoot $Product) $Version
+Write-Manifest (Join-Path $versionPath 'tiles.xml') 'Include' @($manifests | ForEach-Object { "$($_.Map)\tiles.xml" })
+Write-Manifest (Join-Path $DataRoot 'tiles.xml') 'Include' @("$Product\$Version\tiles.xml")
+Write-Host "Compiled $total tiles; skipped $empty empty tiles, in $($stopwatch.Elapsed.ToString('m\:ss')). Loading $Product $Version."

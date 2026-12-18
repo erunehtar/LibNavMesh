@@ -1,6 +1,10 @@
-# Check every map of the generated data: the test suites once, then per map the tile validation, the steep exceptions and a sweep
+# Check every map of one compiled build: the test suites once, then per map the tile validation, the steep exceptions and a sweep
 # of random queries. A failed check does not stop the others; the exit code is 1 if any failed.
 param(
+    [Parameter(Mandatory = $true)]
+    [string] $Product,
+    [Parameter(Mandatory = $true)]
+    [string] $Version,
     [string] $DataRoot
 )
 
@@ -28,15 +32,22 @@ if (-not (Test-Path -LiteralPath $lua -PathType Leaf)) {
 }
 $DataRoot = (Resolve-Path -LiteralPath $DataRoot).ProviderPath
 
-$maps = @(
-    foreach ($product in Get-ChildItem -LiteralPath $DataRoot -Directory | Sort-Object Name) {
-        foreach ($version in Get-ChildItem -LiteralPath $product.FullName -Directory | Sort-Object Name) {
-            Get-ChildItem -LiteralPath $version.FullName -Directory | Sort-Object Name
+$builds = @(
+    foreach ($productFolder in Get-ChildItem -LiteralPath $DataRoot -Directory | Sort-Object Name) {
+        foreach ($versionFolder in Get-ChildItem -LiteralPath $productFolder.FullName -Directory | Sort-Object Name) {
+            [PSCustomObject]@{ Product = $productFolder.Name; Version = $versionFolder.Name; Path = $versionFolder.FullName }
         }
     }
 )
+$selected = $builds | Where-Object { $_.Product -ceq $Product -and $_.Version -ceq $Version }
+if (-not $selected) {
+    $available = ($builds | ForEach-Object { "$($_.Product) $($_.Version)" }) -join ', '
+    throw "No compiled data found for product '$Product' and version '$Version'. Available: $available."
+}
+
+$maps = @(Get-ChildItem -LiteralPath $selected.Path -Directory | Sort-Object Name)
 if ($maps.Count -eq 0) {
-    throw "No maps found under $DataRoot."
+    throw "No maps found under $($selected.Path)."
 }
 
 # Run one Lua check, showing its output, and return its result.

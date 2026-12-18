@@ -79,7 +79,7 @@ constexpr int kSteepSide = kSteepHalfSide * 2; // Direction steps per side of th
 // (ReadPlayerSize); the values below are not in client data. Sources are recorded in docs/player-movement.md.
 constexpr double kSwimDepth = 1.52; // Yards of water at which a player starts to swim; shallower water is walked through like dry ground.
 constexpr double kStepHeight = 1.15; // Yards a player walks up without jumping: between the highest rise walked in game (1.134) and the lowest blocked (1.169).
-constexpr int kRasterPerCell = 16; // Raster samples per cell side: kGridStep / 8, about 0.26 yd, as the emulators' voxel.
+constexpr int kRasterPerCell = 16; // Raster samples per cell side: kGridStep / 8, about 0.26 yd.
 constexpr int kRasterSide = kCellsPerAxis * kRasterPerCell; // Raster samples per tile side.
 constexpr double kRasterStep = kTileSize / kRasterSide; // Yards between raster samples.
 constexpr double kPlacementOffset = 17066.666666666666; // Placement PositionX and PositionZ are this minus terrain X and Z.

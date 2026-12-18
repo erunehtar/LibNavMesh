@@ -4,7 +4,7 @@
 
 ## Build and Run
 
-In VS Code, run **Tasks: Run Task**, then **Compile all exported terrain tiles**, and enter the product and version to load. The task needs PowerShell 7 (`pwsh`), CMake, the Visual Studio 2022 C++ build tools and the [Lua 5.1 interpreter](#testing-compiled-tiles). It runs `tools/compiler/compile_all_tiles.ps1`, which builds the compiler and compiles every `export/<product>/<version>/maps/<map>/adt_*.obj` in three stages per map:
+In VS Code, run **Tasks: Run Task**, then **Compile exported terrain tiles**, and enter the product and version to compile. The task needs PowerShell 7 (`pwsh`), CMake, the Visual Studio 2022 C++ build tools and the [Lua 5.1 interpreter](#testing-compiled-tiles). It runs `tools/compiler/compile_all_tiles.ps1`, which builds the compiler and compiles every `maps/<map>/adt_*.obj` of `export/<product>/<version>/` in three stages per map:
 
 1. The **map form** of the compiler writes the tiles without a cluster graph into `staging/` in the build folder.
 2. `tools/compiler/steep_exceptions.lua` finds the [steep exceptions](world-features.md#steep-exceptions) in those tiles.
@@ -12,7 +12,7 @@ In VS Code, run **Tasks: Run Task**, then **Compile all exported terrain tiles**
 
 The staged tiles and the exceptions file stay in the build folder, so the last two stages can be run again alone after a change to the graph or to the runtime's walk rules.
 
-Every exported build is compiled, but `data/tiles.xml` includes only the selected one, because overlapping tiles of different builds cannot be registered together. The script also takes `-DataRoot <dir>`, to compile into another folder and compare it with `data/`. Map IDs come from `tools/compiler/map_ids.ps1`: 0 for `azeroth`, 1 for `kalimdor`, and the number itself for a folder named by one, as wow.export does when the client gives a map no directory name. Any other folder name fails; add its verified ID there. Exports with neither vertices nor faces are reported and skipped; malformed or unsupported geometry stops the task. Lua files that no current export represents are neither deleted nor included in the manifests.
+Only the selected build is compiled, and `data/tiles.xml` then includes only that build, because overlapping tiles of different builds cannot be registered together. Other builds in `export/` and `data/` are left untouched. The script also takes `-DataRoot <dir>`, to compile into another folder and compare it with `data/`. Map IDs come from `tools/compiler/map_ids.ps1`: 0 for `azeroth`, 1 for `kalimdor`, and the number itself for a folder named by one, as wow.export does when the client gives a map no directory name. Any other folder name fails; add its verified ID there. Exports with neither vertices nor faces are reported and skipped; malformed or unsupported geometry stops the task. Lua files that no current export represents are neither deleted nor included in the manifests.
 
 To build the compiler by hand:
 
@@ -149,7 +149,7 @@ The last three run one process per logical processor through `support.runWorkers
 
 ### Validate Compiled Data
 
-In VS Code, run **Tasks: Run Task**, then **Validate compiled data** to check whatever is in `data/`, without compiling. It runs `tools\compiler\validate_data.ps1`, which finds every `data/<product>/<version>/<map>` folder, whether or not `data/tiles.xml` loads it. Pass `-DataRoot <dir>` to check another folder with the same layout. The checks are:
+In VS Code, run **Tasks: Run Task**, then **Validate compiled data**, and enter the product and version to check, without compiling. It runs `tools\compiler\validate_data.ps1`, which checks every map folder of `data/<product>/<version>/`, whether or not `data/tiles.xml` loads that build. Pass `-DataRoot <dir>` to check another folder with the same layout. The checks are:
 
 | Check | Runs | Fails when |
 | --- | --- | --- |

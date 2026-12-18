@@ -134,7 +134,7 @@ Jumps that rely on movement exploits, such as climbing steep slopes by repeated 
 
 ## Step 3: Off-Mesh Links
 
-Flight paths need data the export lacks: the `TaxiNodes`, `TaxiPath` and `TaxiPathNode` DB2 tables.
+Flight paths need the `TaxiNodes`, `TaxiPath` and `TaxiPathNode` DB2 tables, which the [export](README.md#re-exporting-the-source-data) includes but the compiler does not read yet.
 
 Each flight master becomes a link between the leaves at its position, with an edge per `TaxiPath` route. Flight time is not stored in the data and speed varies along a flight; a model fitted from logged flights, for example a fixed takeoff and landing overhead plus the flown length from `TaxiPathNode` over a cruise speed, or a cost per path segment if speed follows segment length, may avoid measuring every route. Which flight paths a character knows is only visible in game while the flight map is open, so the runtime needs the caller or a recorder to supply the usable nodes. Faction comes from the node data.
 

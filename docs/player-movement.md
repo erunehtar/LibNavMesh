@@ -8,7 +8,7 @@ The player's size, speeds, climbing limits, jumps and falls, as far as they matt
 | --- | --- | --- | --- |
 | Collision radius | 0.3472 yd | Client data, read per version by the compiler | Compiler |
 | Collision height | 2.4274 yd | Client data, read per version by the compiler | Compiler |
-| Slope limit | 50° | Emulator reference | Compiler |
+| Slope limit | 50° | Measured in game | Compiler |
 | Step height | 1.15 yd: 1.134 walked, 1.169 blocked; lower for gnomes, see below | Measured in game | Compiler |
 | Swim depth | 1.52 yd | Measured in game | Compiler |
 | Run speed | 7.0 yd/s | Measured; the client reports the current speed | Search |
@@ -16,11 +16,12 @@ The player's size, speeds, climbing limits, jumps and falls, as far as they matt
 | Fatigue | About 60 s, then death about 10 s later | Measured | Search, through the deep water penalty |
 | Jump reach on flat ground | About 5.8 yd at run speed | Measured | Nothing yet |
 | Jump height | About 1.64 yd | Computed from unverified constants; to measure | Nothing yet |
-| Safe fall height | 13 yd, 30 yd with perks | Player experience; to confirm | Nothing yet |
+| Safe fall height | 13 yd, 30 yd with perks | Confirmed in game | Nothing yet |
+| Survivable fall height | 65 yd, 82 yd with perks | Confirmed in game | Nothing yet |
 
 ## Collision Cylinder
 
-The client collides the player as an upright cylinder. Its width and height come from the DB2 tables each export carries at its version root, `export/<product>/<version>/`, and the compiler reads them there for every build it compiles rather than using built-in values:
+The client collides the player as an upright cylinder. Its width and height come from DB2 tables [exported with the maps](README.md#re-exporting-the-source-data) to the version root, `export/<product>/<version>/`, and the compiler reads them there for every build it compiles rather than using built-in values:
 
 1. The playable races are the `ChrRaces` rows whose `Flags` hold both bits of `0x600000`. The bits' meaning is inferred: they select exactly races 1 to 8, 95 and 96 and no other row. The compiler prints the races it selected and fails if none match; if a later build breaks the match, the rule is revisited rather than replaced by a fixed list.
 2. `ChrRaceXChrModel` links each race to its `ChrModel` rows, one per sex (rows 1 to 16, 218 and 219 here).
@@ -46,17 +47,17 @@ Compiled routes must suit every race, so the compiler uses the largest values:
 
 The radius was checked in game on 2026-12-13 with a level 1 human female, whose listed radius is 0.3056 yd: walked head-on into the north wall of the Lion's Pride Inn in Goldshire at 11 points between worldY 9.4 and −6.1, she stopped 0.29 to 0.38 yd from the exported wall collision, 0.31 yd at the median, with the reported positions rounded to 0.1 yd. The client therefore collides with the exported collision mesh at the listed radius, and a gap is passable when it is wider than twice the player's radius. The same test with a level 1 gnome male, the widest player at a listed radius of 0.3472 yd, against a straight wall on the lower floor of Anvilmar in Coldridge Valley (worldY 368.5, worldX −6051.1 to −6061.1): at the 7 of 9 points where the floor under him is exported he stopped 0.35 yd from the wall collision; at the other two the floor mesh has an opening and his height is unknown. The compiled 0.6944 yd gap width is therefore the client's.
 
-The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary](glossary.md#terrain-and-tiles)), so a gap the player fits through can be narrower than one triangle. The compiler therefore decides where a player can stand on a raster of about a quarter of a yard (grid step / 8, 0.26 yd, close to the emulators' 0.2667 yd voxel); see [Walkable Surfaces](world-features.md#step-1-walkable-surfaces).
+The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary](glossary.md#terrain-and-tiles)), so a gap the player fits through can be narrower than one triangle. The compiler therefore decides where a player can stand on a raster of about a quarter of a yard (grid step / 8, 0.26 yd); see [Walkable Surfaces](world-features.md#step-1-walkable-surfaces).
 
 ## Walking
 
 ### Slope Limit
 
-A player cannot walk up a surface steeper than 50 degrees but can walk down or across it. The compiler marks such triangles steep and stores their uphill direction, and the search forbids any move with an uphill component on them (see [path-search.md](path-search.md) and the [uphill rule](glossary.md#search-graph)). The 50° figure follows the CMaNGOS source, whose comment describes 50 to 60° as "walkable for mobs, unwalkable for players"; it has not been measured against the client. Climbing steep slopes by repeated jumping is an exploit and is out of scope.
+A player cannot walk up a surface steeper than 50 degrees but can walk down or across it. The compiler marks such triangles steep and stores their uphill direction, and the search forbids any move with an uphill component on them (see [path-search.md](path-search.md) and the [uphill rule](glossary.md#search-graph)). The 50° limit was measured in game. Climbing steep slopes by repeated jumping is an exploit and is out of scope.
 
 ### Step Height
 
-The step height is the largest rise a player walks onto without jumping, such as a stair riser or a curb. It is not in the client data; it is built into the movement code. Emulator references disagree: CMaNGOS uses a `walkableClimb` of 1.067 yd, TrinityCore 1.6 yd ("allows npcs to walk over some fences").
+The step height is the largest rise a player walks onto without jumping, such as a stair riser or a curb. It is not in the client data; it is built into the movement code.
 
 It is derived in two steps:
 
@@ -76,7 +77,7 @@ Measured on 2026-12-13 with a level 1 human female (collision height 2.0313 yd) 
 | Same wall, north-east edge | −9345.9, 188.2 | 1.134 yd | Walked up, facing south-west |
 | Same wall, south-west edge | −9346.1, 188.4 | 1.169 yd | Blocked, facing north |
 
-The decisive pair is one wall segment (`elwynnstonefence`, placement 353184), 0.5 yd thick on flat ground, whose top tilts 5° across its width: its north-east edge is 1.134 yd above the ground and its south-west edge 1.169 yd. For a human female the step height therefore lies between 1.134 and 1.169 yd; the compiler uses 1.15 yd, a round value inside that range. It is above CMaNGOS's 1.067 yd and below TrinityCore's 1.6 yd.
+The decisive pair is one wall segment (`elwynnstonefence`, placement 353184), 0.5 yd thick on flat ground, whose top tilts 5° across its width: its north-east edge is 1.134 yd above the ground and its south-west edge 1.169 yd. For a human female the step height therefore lies between 1.134 and 1.169 yd; the compiler uses 1.15 yd, a round value inside that range.
 
 The test was repeated on 2026-12-13 with a level 1 gnome female (collision height 1.1002 yd) at the stone fence south of Kharanos:
 
@@ -140,7 +141,7 @@ The commonly cited constants, not yet verified against the client, agree with th
 
 | Quantity | Value | Formula |
 | --- | --- | --- |
-| Gravity `g` | 19.29 yd/s² (TrinityCore: 19.2911) | |
+| Gravity `g` | 19.29 yd/s² | |
 | Launch speed `v` | 7.96 yd/s | |
 | Time to apex | 0.413 s | `v / g` |
 | Airtime on flat ground | 0.825 s | `2v / g` |
@@ -162,14 +163,15 @@ Jumps and drops should cost more than walking the same distance, so routes do no
 
 ## Falling
 
-Falls of up to 13 yd do no damage, and a fall of about 65 yd costs about 99% of a character's health. Rogues with Safe Fall and druids with Feline Grace get 17 yd more on both thresholds. These figures come from player experience; confirm them in game.
+Falls of up to 13 yd do no damage. A character at full health survives a fall of up to 65 yd, which costs about 99% of its health. Rogues with Safe Fall, and druids with Feline Grace while in cat form, get 17 yd more on both thresholds: 30 yd without damage and 82 yd without dying. These figures are confirmed in game, the survivable heights by the game's own falling achievement.
 
-| Drop height | Without the perks | With Safe Fall or Feline Grace |
+| Drop height | Without the perks | With Safe Fall, or Feline Grace in cat form |
 | --- | --- | --- |
 | Up to 13 yd | No damage | No damage |
 | 13 to 30 yd | Damage | No damage |
-| 30 to 65 yd | Heavy damage | Damage |
-| Over 65 yd | Fatal or nearly so | Heavy damage, up to about 82 yd |
+| 30 to 65 yd | Heavy damage, about 99% of health at 65 yd | Damage |
+| 65 to 82 yd | Fatal | Heavy damage, about 99% of health at 82 yd |
+| Over 82 yd | Fatal | Fatal |
 
 Skyborne have the racial Walk on Air, which acts like a slow fall; its effect on these thresholds is still to measure in game, and it belongs with Safe Fall and Feline Grace as a per-query perk. Drops up to 13 yd are safe for everyone and can be compiled as plain one-way moves; storing a bucket per drop, about 2 bits, would let a query pick its limit at runtime.
 
@@ -179,5 +181,4 @@ Skyborne have the racial Walk on Air, which acts like a slow fall; its effect on
 - Jump reach onto ledges of known height, to check the ballistic model.
 - Swim depth of a gnome, dwarf or female troll, with `/libnavmesh measure`, to check that it scales with height (see [Swimming](#swimming)). Optional: one depth serves everyone.
 - Whether a player jumping on land is also lifted onto ledges higher than the feet rise, as seems to happen from the water (see [Swimming](#swimming)).
-- Safe fall thresholds, with and without the perks, and Walk on Air.
-- The 50° slope limit against the client.
+- The effect of Walk on Air on the fall thresholds.

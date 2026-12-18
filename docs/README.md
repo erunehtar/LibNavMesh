@@ -27,7 +27,7 @@ The rest of this document describes the exported assets.
 
 ## Exported Assets
 
-The files in `export/` are extracted and converted from a World of Warcraft client build by `wow.export`. They are geometry and placement data, **not a completed navmesh**. The details below are based on the exporter implementation and the current export snapshot; asset availability and optional sidecars vary with the client build and export settings.
+The files in `export/` are extracted and converted from a World of Warcraft client build by `wow.export-cli` (see [Re-exporting the Source Data](#re-exporting-the-source-data)). They are geometry and placement data, **not a completed navmesh**. The details below are based on the exporter implementation and the current export snapshot; asset availability and optional sidecars vary with the client build and export settings.
 
 ### Asset Terms
 
@@ -52,11 +52,12 @@ The directory patterns, OBJ records, CSV headers and delimiters, JSON `fileType`
 ```text
 export/
 └── <product>/<version>/
-    ├── <Table>-enUS.csv
+    ├── <Table>-<locale>.csv
     ├── maps/<map-directory>/
     │   ├── adt_<tileY>_<tileX>.obj
-    │   └── adt_<tileY>_<tileX>_ModelPlacementInformation.csv
-    ├── models/unknown/<generated-name>/
+    │   ├── adt_<tileY>_<tileX>_ModelPlacementInformation.csv
+    │   └── liquid_<tileY>_<tileX>.json
+    ├── models/<category>/<generated-name>/
     │   ├── <fileDataID>.obj
     │   ├── <fileDataID>.phys.obj
     │   └── <fileDataID>.json
@@ -67,13 +68,14 @@ export/
         └── <model>_ModelPlacementInformation.csv
 ```
 
-- The CLI treats `--out` as a root and appends the selected build's product ID and version. For example, `--out "...\LibNavMesh\export"` produces `export/<product>/<version>/`; the `maps/`, `models/`, and `world/` directories go inside that version folder.
-- `maps/` contains tile geometry and per-tile placements. The map directory name is the exporter's map name (for example, `azeroth`). Filenames use the exporter's internal `Y_X` order, while wow.export displays tile coordinates as `(X,Y)`; viewer `(X,Y)` corresponds to filename `adt_<X>_<Y>.obj` because the axes are transposed during conversion.
+- The CLI treats `--out` as a root and appends the selected build's product ID and version. For example, `--out "<addon folder>\export"` produces `export/<product>/<version>/`; the tables and the `maps/`, `models/`, `world/` and other asset directories go inside that version folder.
+- `maps/` contains tile geometry and per-tile placements. The map directory name is the exporter's map name (for example, `azeroth`). Filenames are `adt_<tileY>_<tileX>` in the exporter's own naming, where `tileY` is the horizontal position on the map and `tileX` the vertical one. The wow.export map viewer swaps the two names, so the tile it shows as `(X,Y)` is `adt_<X>_<Y>.obj`: the numbers are in the same order (see [coordinates.md](coordinates.md#world-coordinates-to-tile-indices)).
 - `world/` preserves known game asset paths. A WMO exported for a particular doodad set is named with a `_set<number>` suffix.
-- `models/unknown/` is used when the exporter cannot resolve a useful asset path. Generated names include the CASC `FileDataID`.
-- `<Table>-enUS.csv` files at the version root are DB2 tables exported as semicolon-delimited CSV with a header row; fields may be double-quoted. The compiler reads the player's collision size from `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo` and `CreatureModelData` (see [player-movement.md](player-movement.md#collision-cylinder)).
-- A WMO's doodads are placed by `<wmo>_set<sets>_ModelPlacementInformation.csv` beside the WMO's `<wmo>_set<sets>.obj`, where `<sets>` names the exported doodad sets, for example `20690_set1-2-3-4-5`. Only some WMOs have one in the current snapshot (map 2991 and one Azeroth WMO).
-- A `.phys.obj` is a sibling of its model OBJ when collision geometry is available and collision export is enabled. Not every model has one.
+- `models/` holds models whose original game path is not known. `<category>` is often `unknown`, but can be another folder such as `creature` or `world`, and generated names include the CASC `FileDataID`. These paths come from the exporter's list of file names, which it downloads from the wow.export server, or from GitHub when that server is not available. The two lists name some models differently, so the same model can be in another folder in another export. Find models through `ModelFile` in the placement files, not by a fixed path.
+- `<Table>-<locale>.csv` files at the version root are DB2 tables exported as semicolon-delimited CSV with a header row; fields may be double-quoted. There is one file per table and exported locale, such as `ChrRaces-enUS.csv`, and one export can include several locales. The compiler reads only the `enUS` files: the player's collision size from `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo` and `CreatureModelData` (see [player-movement.md](player-movement.md#collision-cylinder)), and the kind of each liquid from `LiquidType`.
+- `liquid_<tileY>_<tileX>.json` holds the liquids of a tile that has any (see [world-features.md](world-features.md#inputs-found)).
+- A WMO's doodads are placed by `<wmo>_set<sets>_ModelPlacementInformation.csv` beside the WMO's `<wmo>_set<sets>.obj`, where `<sets>` names the exported doodad sets, for example `20690_set1-2-3-4-5`. Not every WMO has one.
+- A `.phys.obj` is a sibling of its model OBJ when collision geometry is available and collision export is enabled, which is the default. Not every model has one.
 
 ### File Formats
 
@@ -137,7 +139,7 @@ Per-ADT rows hold Euler angles in degrees, with `RotationW` empty or 0; WMO dood
 
 #### Model Metadata JSON (`.json`)
 
-JSON sidecars are descriptive metadata, not geometry:
+The JSON sidecars of models are descriptive metadata, not geometry:
 
 - M2 metadata (`"fileType": "m2"`) includes the `FileDataID`, source name, internal name, texture and material references, skeleton/skin information, and model bounds where available.
 - WMO metadata (`"fileType": "wmo"`) includes the `FileDataID`, source name, version and counts, groups, materials, doodad sets, and related references.
@@ -153,10 +155,15 @@ Texture references in JSON do not mean the texture image was exported. The curre
 
 ### Re-exporting the Source Data
 
-To regenerate these assets, export the required maps from the desired local WoW installation with collision export and skip-existing enabled. Set the output to this add-on's `export` directory, and keep each game's exported data separate so files from different installations or builds are not mixed.
-
-Use this command as a template, replacing each placeholder with the matching installation, build, maps, and output directory:
+The assets are exported with `wow.export-cli`, the command-line tool in the `cli` folder of [this wow.export fork](https://github.com/erunehtar/wow.export/tree/cli/cli); its README covers the setup. Run it without arguments to choose everything in an interactive dialog, which also shows the command that does the same, or pass the options directly:
 
 ```powershell
-.\nw.exe --auto-export --source local --local-path "<WoW installation root>" --product "<product>" --version "<version>" --maps "<map IDs>" --export-collision --skip-existing --out "<add-on export directory>"
+wow.export-cli export --source local --local-path "<WoW installation root>" --product <product> --maps 0,1,2991 --tables ChrRaces,CreatureDisplayInfo,CreatureModelData,ChrModel,ChrRaceXChrModel,LiquidType,LiquidMaterial,TaxiNodes,TaxiPath,TaxiPathNode,PlayerCondition --locale enUS --format csv --out "<addon folder>\export"
 ```
+
+- `wow.export-cli builds --source local --local-path "<WoW installation root>"` lists the installed products and versions, and `wow.export-cli maps` with the same options and `--product <product>` lists the maps. `--maps` takes map IDs, folder names or names. Add `--version <version>` to select one of several builds of a product.
+- The compiler needs `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo`, `CreatureModelData` and `LiquidType`, as CSV in the `enUS` locale. `--locale` also takes a comma-separated list or `all`, but must include `enUS`. The compiler does not read the other tables: the `Taxi` tables are for the planned [flight paths](world-features.md#step-3-off-mesh-links), and `LiquidMaterial` and `PlayerCondition` are for reference.
+- Keep the terrain defaults, which include collision meshes, liquids, placements, WMOs with their doodad sets, M2 models and terrain holes.
+- Add `--skip-existing` to continue an export that was stopped or had failures. `wow.export-cli --help` lists every option.
+
+Each build goes to its own `export/<product>/<version>/` folder, so builds are never mixed. Then compile the new build as described in [navmesh-compiler.md](navmesh-compiler.md#build-and-run).

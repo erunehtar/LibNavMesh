@@ -30,7 +30,7 @@ References: [C_Map.GetBestMapForUnit](https://warcraft.wiki.gg/wiki/API:C_Map.Ge
 
 ## World Coordinates to Tile Indices
 
-The exporter names files in its internal `Y_X` order, but the wow.export viewer shows tile coordinates as `(X,Y)`, transposed. With `TILE_SIZE = 533.333333...`:
+The exporter names files `<tileY>_<tileX>`, where `tileY` is the horizontal position on the map and `tileX` the vertical one. The wow.export map viewer swaps the two names and shows the same numbers, in the same order, as `(X,Y)`. With `TILE_SIZE = 533.333333...`:
 
 - `viewerTileX = floor(32 - worldY / TILE_SIZE)`
 - `viewerTileY = floor(32 - worldX / TILE_SIZE)`
