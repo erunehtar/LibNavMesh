@@ -19,7 +19,7 @@ local SUCCESS_MARK = "PROCESS_SUCCEEDED" -- Printed by the shell after a process
 local DEFAULT_WORKERS = 8 -- Worker processes where NUMBER_OF_PROCESSORS is not set.
 
 local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square, as in navmesh_compile.
-local MAX_GRADIENT_SQUARED = math.tan(math.rad(50)) ^ 2 -- Squared gradient above which a triangle is steep.
+local MAX_GRADIENT_SQUARED = math.tan(math.rad(50)) ^ 2 -- Squared gradient from which a triangle is steep.
 -- Runtime triangle vertex patterns, in units of half the leaf side.
 local PATTERNS = {
     { { 1, 1 }, { 2, 0 }, { 2, 2 } },
@@ -350,7 +350,7 @@ function support.buildTile(options)
         local determinant = ax * bz - bx * az
         local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
         local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
-        if gradientX * gradientX + gradientZ * gradientZ > MAX_GRADIENT_SQUARED then
+        if gradientX * gradientX + gradientZ * gradientZ >= MAX_GRADIENT_SQUARED then
             return support.encodeSteepDirection(gradientX, gradientZ)
         end
         return 1

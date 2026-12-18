@@ -28,7 +28,7 @@ For every entrance the compiler runs Dijkstra over the portal graph inside each 
 
 ## Reachability Hubs
 
-Steep slopes make many moves one-way: a slope can be walked down but not up. Reachability between entrances is therefore directed, and an unreachable destination would otherwise make the abstract search exhaust everything the origin can reach, which can be half a continent. The compiler finds the strongly connected groups of entrances (sets that can all reach each other) and takes the 16 largest of each map as hubs. Each entrance records a 16-bit mask of the hubs it can reach and a mask of the hubs that can reach it; an entrance whose two masks share a bit belongs to that hub.
+Steep slopes make many moves one-way: a slope can be descended but not climbed. Reachability between entrances is therefore directed, and an unreachable destination would otherwise make the abstract search exhaust everything the origin can reach, which can be half a continent. The compiler finds the strongly connected groups of entrances (sets that can all reach each other) and takes the 16 largest of each map as hubs. Each entrance records a 16-bit mask of the hubs it can reach and a mask of the hubs that can reach it; an entrance whose two masks share a bit belongs to that hub.
 
 ## Walkable Surfaces
 

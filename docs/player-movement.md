@@ -8,7 +8,7 @@ The player's size, speeds, climbing limits, jumps and falls, as far as they matt
 | --- | --- | --- | --- |
 | Collision radius | 0.3472 yd | Client data, read per version by the compiler | Compiler |
 | Collision height | 2.4274 yd | Client data, read per version by the compiler | Compiler |
-| Slope limit | 50° | Measured in game | Compiler |
+| Slope limit | 50°: under it is walkable, at or over it is not | Measured in game, to within 0.01° | Compiler |
 | Step height | 1.15 yd: 1.134 walked, 1.169 blocked; lower for gnomes, see below | Measured in game | Compiler |
 | Swim depth | 1.52 yd | Measured in game | Compiler |
 | Run speed | 7.0 yd/s | Measured; the client reports the current speed | Search |
@@ -53,7 +53,28 @@ The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary]
 
 ### Slope Limit
 
-A player cannot walk up a surface steeper than 50 degrees but can walk down or across it. The compiler marks such triangles steep and stores their uphill direction, and the search forbids any move with an uphill component on them (see [path-search.md](path-search.md) and the [uphill rule](glossary.md#search-graph)). The 50° limit was measured in game. Climbing steep slopes by repeated jumping is an exploit and is out of scope.
+A player walks on slopes under 50 degrees in any direction. A slope of 50 degrees or more blocks the way up, and going down or across it makes the player [slide](#sliding). The compiler marks such triangles steep and stores their uphill direction, and the search forbids any move with an uphill component on them (see [path-search.md](path-search.md) and the [uphill rule](glossary.md#search-graph)). It still allows moves down and across them as if they were walked: slides and their falls are not modeled yet. Climbing steep slopes by repeated jumping is an exploit and is out of scope.
+
+Measured on 2026-12-18 in Elwynn Forest, with slopes computed from the exported terrain:
+
+| Slope | Direction | Result |
+| --- | --- | --- |
+| 49.4°, 49.5°, 49.9967°, 50.0006° | Up | Walked |
+| 50.0027°, 50.0072°, 50.0088°, 50.0229°, 50.0429°, 50.3–50.4°, 55.5° | Up | Blocked |
+| 51.37°, climbing 43.8° along the path | Diagonally up | Blocked |
+| 51.5°, 54.6°, 59.5° | Down | Slid, at every angle and speed tried |
+| 58° | Across | Slid |
+
+The limit is therefore 50° as closely as it can be measured. The walked 50.0006° does not contradict it: one 32-bit rounding of a world coordinate this far from the origin moves a triangle's slope by up to about 0.007°, so the client may see that triangle just under 50°. For the same reason no test on terrain can tell whether exactly 50° walks; it is counted as steep. The diagonal climb shows that the triangle's own slope decides, not the slope along the path. The compiler counted exactly 50° as walkable before 2026-12-18; no surface in the export sits exactly there, so the change left every data file byte for byte the same, and with it the search speed, memory per query, footprint and disk size.
+
+### Sliding
+
+Measured in the same session, and not used by the compiler or the search yet:
+
+- **A slide follows the steepest line down.** Holding forward across the slope did not steer it: the player stopped within 0.5 yd of the end of that line.
+- **It stops on the first ground under 50 degrees.** Three slides ended on slopes of 49.2° to 49.6°, at the foot of the steep ground.
+- **The whole slide is one fall,** measured from where the slope reaches 50 degrees to where it is under 50 again. One slide of about 24 yd did 10 damage to a character with 52 health; the [thresholds below](#falling), taken as a straight line between them, predict 10.9.
+- **The edge is safe to stand on.** The player stood with its center up to 0.2 yd past a steep edge without sliding, probably because its radius still rested on the gentle side.
 
 ### Step Height
 

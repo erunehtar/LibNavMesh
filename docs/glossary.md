@@ -18,7 +18,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Carved triangle**: a terrain triangle the compiler codes absent because it has no walkable sample, as under a wall or in ground sealed inside a model.
 - **Headroom band**: the heights above a floor, from the step height up to the player's height, where collision within the player's radius blocks a player standing there. Collision below the band can be stepped on; collision above it is walked under.
 - **Blocked sample**: a raster sample with terrain but no walkable floor at terrain level.
-- **Steep triangle**: a triangle sloped more than 50 degrees, unless the gentle floor of a placed object covers it. It may be crossed or walked down, but any move with an uphill component is blocked; the stored uphill direction decides which moves those are.
+- **Steep triangle**: a triangle sloped 50 degrees or more, unless the gentle floor of a placed object covers it. A route may cross or descend it, but any move with an uphill component is blocked; the stored uphill direction decides which moves those are.
 - **Walkable triangle**: a present triangle that is not steep, or whose steep terrain is covered by a gentle floor; every direction is allowed.
 
 ## Adaptive Layout
@@ -48,7 +48,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Portal**: the shared edge between two adjacent leaves, used as a waypoint at its midpoint, or a layer link. When the leaves differ in size, the portal is the smaller leaf's whole side. The search moves from portal to portal, crossing one leaf at a time in a straight line.
 - **Portal key**: a number naming a portal, `owner leaf key * 4 + side`, where the owner is the leaf whose whole side the portal is and the side is 1 to 3. Link portals have keys of their own from 2^30.
 - **Portal graph**: all portals of a map, connected through the leaves they border. It is not stored; the search discovers it from the cell map as it goes.
-- **Uphill rule**: a straight move across a steep leaf is allowed only if it has no uphill component. Because a slope can be walked down but not up, reachability is directional: A may reach B while B cannot reach A.
+- **Uphill rule**: a straight move across a steep leaf is allowed only if it has no uphill component. Because a steep slope can be descended but not climbed, reachability is directional: A may reach B while B cannot reach A.
 
 ## Hierarchy
 

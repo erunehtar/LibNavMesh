@@ -63,7 +63,8 @@ expectPath(point(2, 1 / 3, 1), point(2, 5 / 3, 1), true)
 
 local boundaryScale = math.tan(math.rad(50)) * gridStep / 10000
 assert(library.RegisterTile(makeTile(8, 50, allTriangles, false, nil, boundaryScale)))
-expectPath(point(8, 1 / 3, 1), point(8, 5 / 3, 1), true)
+expectPath(point(8, 1 / 3, 1), point(8, 5 / 3, 1), false) -- Exactly 50 degrees already blocks.
+expectPath(point(8, 5 / 3, 1), point(8, 1 / 3, 1), true)
 
 assert(library.RegisterTile(makeTile(7, 50.01, allTriangles)))
 expectPath(point(7, 1 / 3, 1), point(7, 5 / 3, 1), false)

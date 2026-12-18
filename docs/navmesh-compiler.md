@@ -58,16 +58,104 @@ The generated data has schema version 1. Each tile file calls `LibNavMesh.Regist
 - `mapID`, `tileY` and `tileX`: the exported map ID and tile `Y_X` identity.
 - `originX` and `originZ`: the exported `X,Z` grid origin. WoW planar `worldX` maps to exported `Z`; `worldY` maps to exported `X`. The grid spacing is the constant 533⅓/256 yd.
 - `encoding`: `"zlib-base64"`, how the packed fields that follow are encoded. Without it, `RegisterTile` takes the fields as plain bytes, as the tests do.
-- `cellMap`: 4,096 little-endian uint16 values, one per aligned 2-by-2 group of cells in row-major order (`groupZ * 64 + groupX`). Values below 24 name a merged leaf covering the group, an aligned square of 2 to 128 cells per side: its level, 1 to 7, plus 8 for swum water or 16 for deep water. 0 marks a fine group whose sixteen triangles are all absent. A value of 24 or more is 24 plus the index of the group's record in `fineTriangles`.
-- `fineTriangles`: one 32-byte record per fine group that has a present triangle or [surface fields](#surface-fields), holding sixteen little-endian uint16 triangle codes indexed by `(cellZ % 2 * 2 + cellX % 2) * 4 + type`.
-- The [surface fields](#surface-fields), in tiles that have any.
-- `clusterGraph`: the tile's clusters of the map-wide search graph; see [Cluster Graph Layout](#cluster-graph-layout).
+- The packed fields below.
 
-A triangle code is 0 for an absent triangle, including one with a missing height or without a walkable sample; 1 for a present triangle that is not steep, or whose steep terrain lies under a gentle floor (see [Buried Cliffs](world-features.md#buried-cliffs)); 2 for water the player swims in; and 3 for deep water, where the player fatigues. Codes 4 to 63 are reserved, and the runtime reads them as absent. A code of 64 or more marks a steep triangle and records its uphill direction: the code minus 64 is a position on the boundary of the unit square, walked counterclockwise from the bottom of the `x = 1` edge in 16,368 steps per side, so the direction is kept to within 0.004 degrees. The runtime uses only the sign of the direction's dot product with a move, so the gradient's length is not stored.
+| Field | Record | Stores |
+| --- | --- | --- |
+| [`cellMap`](#cellmap) | 2 bytes per 2-by-2 group of cells | Whether the group is merged into a larger leaf, or where its triangle codes are |
+| [`fineTriangles`](#finetriangles) | 32 bytes per fine group | The code of each triangle: absent, walkable, water, or steep with its uphill direction |
+| [`groupExtras`](#groupextras) | 16 bytes per extended group | Which ground mask and layer cell each of the group's cells uses |
+| [`groundMasks`](#groundmasks) | 33 bytes per distinct mask | Where a player can stand on the ground of a cell, and which triangle sides are open |
+| [`layerCells`](#layercells) | 10 bytes per cell with layers or links | Where the cell's layer pieces and links are |
+| [`layerPieces`](#layerpieces) | 2 bytes per piece | The shape of a floor above or below the ground |
+| [`layerMasks`](#layermasks) | 32 bytes per distinct mask | The samples a partial layer piece covers |
+| [`layerLinks`](#layerlinks) | 4 bytes per link | Where a player can step between the ground and a piece, or between two pieces |
+| [`steepExceptions`](#steepexceptions) | variable | Crossings of steep triangles for which the uphill rule gives the wrong answer |
+| [`clusterGraph`](#cluster-graph-layout) | variable | The tile's part of the map-wide search graph |
 
-The canonical triangle ID is `type * 16,384 + cellZ * 128 + cellX`, with four fixed triangle types in each 128-by-128 cell grid. Neighbor relationships are implicit and verified during compilation rather than stored.
+The fields from `groupExtras` to `steepExceptions` are left out of a tile that has no records for them. In every layout below, numbers of more than one byte are little-endian, byte offsets count from 0, and bit 0 is the least significant bit.
+
+### Cells, Triangles and Samples
+
+A tile has 128 by 128 cells, with `cellX` growing along exported X and `cellZ` along exported Z. The layouts share these numbers:
+
+- **Group:** an aligned 2-by-2 block of cells, numbered `groupZ * 64 + groupX`, where `groupX` is `cellX / 2` rounded down.
+- **Quadrant:** a cell's place in its group, `cellZ % 2 * 2 + cellX % 2`.
+- **Triangle type:** a cell's two diagonals split it into four triangles, numbered by the cell side they touch: 0 is +X, 1 is +Z, 2 is −X and 3 is −Z.
+- **Canonical triangle ID:** `type * 16,384 + cellZ * 128 + cellX`, 16 bits: `cellX` in bits 0–6, `cellZ` in bits 7–13 and the type in bits 14–15. A triangle of a merged leaf has the ID of the leaf's origin cell, the one with the lowest `cellX` and `cellZ`.
+- **Sample:** a cell has 16 by 16 raster samples, about 0.26 yd apart, numbered `sampleZ * 16 + sampleX`. A sample belongs to the triangle that contains its center, and a sample on a diagonal to the lower type of the two.
+- **Node:** a surface of a cell: 0 to 3 are its ground triangles by type, and 4 and up its layer pieces from the bottom up.
+
+Which triangles are neighbors follows from these numbers, so it is not stored; the compiler checks it. The sides of a triangle are numbered 1 to 3, and each leads to one neighbor:
+
+| Type | Side 1 | Side 2 | Side 3 |
+| --- | --- | --- | --- |
+| 0 (+X) | type 1, same cell | type 3, same cell | type 2, +X cell |
+| 1 (+Z) | type 0, same cell | type 2, same cell | type 3, +Z cell |
+| 2 (−X) | type 0, −X cell | type 1, same cell | type 3, same cell |
+| 3 (−Z) | type 1, −Z cell | type 0, same cell | type 2, same cell |
+
+### Field Encoding
 
 Each packed field is compressed in the zlib format (Deflate with a checksum) at the highest level, then written as one Base64 string literal, so the files stay plain ASCII text for Git and addon-host scanners. The compiler decodes every field again as it writes it and stops if the bytes differ. `RegisterTile` decodes the fields as the tile loads, with the client's native `C_EncodingUtil.DecodeBase64` and `C_EncodingUtil.DecompressString`, so searches read the same plain bytes as if they had been stored directly. On a client without `C_EncodingUtil` it returns `UNSUPPORTED_CLIENT`. The byte layouts below describe the decoded fields.
+
+### cellMap
+
+8,192 bytes: one uint16 per group, in group order, so a group's value is at byte `group * 2`. It is the first thing read for any position.
+
+| Value | Meaning |
+| --- | --- |
+| 0 | Fine group whose sixteen triangles are all absent; it has no record |
+| 1–7 | Part of a merged leaf of walkable ground |
+| 9–15 | Part of a merged leaf of swum water |
+| 17–23 | Part of a merged leaf of deep water |
+| 24 and up | Fine group; the value minus 24 is the index of its record in `fineTriangles` |
+
+Values 8 and 16 are unused. For a merged leaf, the value splits into bits:
+
+| Bits | Meaning |
+| --- | --- |
+| 0–2 | Level, 1 to 7: the leaf is a square of `2 ^ level` cells per side |
+| 3–4 | Class: 0 ground, 1 swum water, 2 deep water. The leaf's four triangles all have the code `class + 1` |
+
+Every group a merged leaf covers holds the same value. The leaf's origin cell is the cell's coordinates rounded down to a multiple of the leaf's size. See [Adaptive Cell Merging](#adaptive-cell-merging) for what may merge.
+
+### fineTriangles
+
+32 bytes per record: sixteen uint16 triangle codes. The code of a triangle is at byte `record * 32 + quadrant * 8 + type * 2`:
+
+| Bytes | Cell of the group | Codes |
+| --- | --- | --- |
+| 0–7 | Quadrant 0: even `cellX`, even `cellZ` | Types 0, 1, 2, 3 |
+| 8–15 | Quadrant 1: odd `cellX`, even `cellZ` | Types 0, 1, 2, 3 |
+| 16–23 | Quadrant 2: even `cellX`, odd `cellZ` | Types 0, 1, 2, 3 |
+| 24–31 | Quadrant 3: odd `cellX`, odd `cellZ` | Types 0, 1, 2, 3 |
+
+A group has a record when it is fine and has a present triangle or [surface fields](#surface-fields). The triangle code says whether a player can be on the triangle and how they move there:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Absent: no terrain, a missing height, or no sample a player can stand on |
+| 1 | Walkable in every direction: not steep, or steep terrain under a gentle floor (see [Buried Cliffs](world-features.md#buried-cliffs)) |
+| 2 | Water the player swims in |
+| 3 | Deep water, where the player fatigues |
+| 4–63 | Reserved; the runtime reads them as absent |
+| 64–65,535 | Steep, 50 degrees or more: the code minus 64 is the uphill direction |
+
+**Uphill direction.** The direction takes the whole range from 64 up, 65,472 values, rather than bits of its own. It is a point on the boundary of the square from −1 to 1, seen from its center, with 16,368 steps along each side:
+
+- `side = floor((code - 64) / 16368)`
+- `step = (code - 64) % 16368`
+- `u = step / 8184 - 1`, from −1 up to just under 1
+
+| Side | Codes | Direction along X | Direction along Z |
+| --- | --- | --- | --- |
+| 0 | 64–16,431 | 1 | `u` |
+| 1 | 16,432–32,799 | `-u` | 1 |
+| 2 | 32,800–49,167 | −1 | `-u` |
+| 3 | 49,168–65,535 | `u` | −1 |
+
+For example, the bytes `28 60` are code 24,616: side 1, step 8,184, `u = 0`, so the triangle climbs straight along +Z. The direction is kept to within 0.004 degrees. The steepness is not stored: the search only takes the dot product of the direction with a move, and blocks the move when it is positive, which means uphill.
 
 ### Adaptive Cell Merging
 
@@ -77,26 +165,142 @@ The runtime relies on this rule: a merged leaf has no stored code and is treated
 
 ### Surface Fields
 
-The groups of cells with a ground mask, layer pieces or links are *extended*. They always have a record in `fineTriangles`, even over a terrain hole, and their records come first, in cell-map order, before the other records in cell-map order. The runtime tells an extended record by its index: it is below `#groupExtras / 16`. All numbers are little-endian.
+These fields describe what the terrain triangles cannot: walls and objects standing on the ground, and floors above or below it. The groups of cells with a ground mask, layer pieces or links are *extended*. They always have a record in `fineTriangles`, even over a terrain hole, and their records come first, in cell-map order, before the other records in cell-map order. The runtime tells an extended record by its index: it is below `#groupExtras / 16`.
 
-- **`groupExtras`:** 16 bytes per extended record: for its four cells in quadrant order (`cellZ % 2 * 2 + cellX % 2`), a uint16 ground mask number, then a uint16 layer cell number; 0 means none, otherwise the 1-based record number in `groundMasks` or `layerCells`.
-- **`groundMasks`:** 33 bytes per distinct mask of the tile: 32 bytes with one bit per sample, bit `sampleX % 8` of byte `sampleZ * 2 + sampleX / 8`, set where a player can stand at terrain level; then one byte of open sides: bit `t` when triangle `t`'s outer side (type 0 faces +X, 1 +Z, 2 −X, 3 −Z) connects to the neighboring cell's facing triangle, and bit `4 + t` when triangle `t` connects to triangle `t + 1` (mod 4) of the same cell. A side is open only where the largest walkable pieces of its two triangles touch. In a cell without a mask every present triangle is walkable throughout. A sample belongs to the triangle containing its center, and a sample on a diagonal to the lower triangle type of the two.
-- **`layerCells`:** 10 bytes per cell with layer pieces or links, numbered in the order the extended groups name them: uint16 cell (`cellZ * 128 + cellX`), uint16 first piece (0-based in `layerPieces`), uint8 piece count, uint24 first link (0-based in `layerLinks`), uint16 link count.
-- **`layerPieces`:** 2 bytes per piece, bottom up within its cell: a uint16 mask number, 0 for every sample of the cell, else 1-based in `layerMasks`.
-- **`layerMasks`:** 32 bytes per distinct partial piece mask, laid out as a ground mask.
-- **`layerLinks`:** 4 bytes per link, grouped by cell and sorted: uint8 source node, uint16 holding the direction in its low 3 bits (0 same cell, 1 +X, 2 +Z, 3 −X, 4 −Z) and the target node above them, uint8 crossing sample (`sampleZ * 16 + sampleX` in the source cell). A cell's nodes are its ground triangles 0 to 3 and its layer pieces as 4 and up, so a cell holds at most 252 pieces. Both cells store the link, and a link to the neighboring tile names the node in the neighbor's cell. A ground triangle's link crosses inside the triangle: half a sample from its sample's center toward the neighbor lies in the triangle's closed region.
-- **`steepExceptions`:** a uint16 count of triangles, then per triangle in increasing ID order a uint16 canonical triangle ID and a uint16 byte offset of its pairs within the field; at that offset a uint8 pair count, then per pair a uint8 from slot, plus 128 when the pair is walkable, and a uint8 to slot. A slot names a portal of the triangle: 1 to 3 its sides, as the runtime numbers them, and 4 + k the link in the k-th record of its cell's layer links. Tiles without exceptions omit the field.
+A cell's surface data is reached in steps: `cellMap` gives the group's record, the same record index in `groupExtras` gives the cell's ground mask and layer cell, and the layer cell gives its pieces and links.
+
+#### groupExtras
+
+16 bytes per extended record, eight uint16 numbers: first the ground masks of the group's four cells, then their layer cells.
+
+| Bytes | Meaning |
+| --- | --- |
+| 0–1, 2–3, 4–5, 6–7 | Ground mask number of quadrants 0, 1, 2 and 3 |
+| 8–9, 10–11, 12–13, 14–15 | Layer cell number of quadrants 0, 1, 2 and 3 |
+
+A number is the 1-based record in `groundMasks` or `layerCells`. Ground mask 0 means that every present triangle of the cell is walkable throughout, and layer cell 0 that the cell has no pieces or links.
+
+#### groundMasks
+
+33 bytes per distinct mask of the tile; cells with the same mask share a record.
+
+**Bytes 0–31, standing room.** One bit per sample, set where a player can stand at terrain level. Sample (`sampleX`, `sampleZ`) is bit `sampleX % 8` of byte `sampleZ * 2 + floor(sampleX / 8)`, so each row of samples along X takes two bytes: the even byte holds `sampleX` 0–7 and the odd byte 8–15. A segment may cross the cell only over set samples, and an endpoint on a clear sample is moved.
+
+**Byte 32, open sides.** One bit per pair of neighboring triangles, set where a player can walk between them: the largest walkable pieces of the two touch. The portal search reads this byte instead of the samples.
+
+| Bit | Side |
+| --- | --- |
+| 0 | Type 0 to the +X cell |
+| 1 | Type 1 to the +Z cell |
+| 2 | Type 2 to the −X cell |
+| 3 | Type 3 to the −Z cell |
+| 4 | Type 0 to type 1 of the same cell |
+| 5 | Type 1 to type 2 |
+| 6 | Type 2 to type 3 |
+| 7 | Type 3 to type 0 |
+
+#### layerCells
+
+10 bytes per cell with layer pieces or links, in the order the extended records name them.
+
+| Bytes | Type | Meaning |
+| --- | --- | --- |
+| 0–1 | uint16 | The cell, `cellZ * 128 + cellX`: `cellX` in bits 0–6, `cellZ` in bits 7–13, bits 14–15 zero |
+| 2–3 | uint16 | Index of its first piece in `layerPieces`, from 0 |
+| 4 | uint8 | Number of pieces, at most 252 |
+| 5–7 | uint24 | Index of its first link in `layerLinks`, from 0 |
+| 8–9 | uint16 | Number of links |
+
+The cell is stored so that a link's cell can be found from the link's index alone, which a link portal key needs.
+
+#### layerPieces
+
+2 bytes per piece: a uint16 mask number. 0 means that the piece covers every sample of its cell; any other number is the 1-based record in `layerMasks`. A piece is one connected floor of a cell away from terrain level, such as a bridge deck. The pieces of a cell are stored from the bottom up, and the k-th, from 0, is the cell's node `4 + k`. Pieces are always walkable in every direction and never water, so they need no code; their heights are not stored.
+
+#### layerMasks
+
+32 bytes per distinct partial piece: one bit per sample, set where the piece has floor, laid out as bytes 0–31 of a [ground mask](#groundmasks).
+
+#### layerLinks
+
+4 bytes per link, grouped by cell and sorted by source, direction and target within it. A link is a place where a player can step between two nodes, at least one of which is a layer piece.
+
+| Bytes | Type | Meaning |
+| --- | --- | --- |
+| 0 | uint8 | Source node, in the link's own cell |
+| 1–2 | uint16 | Bits 0–2: direction to the target's cell. Bits 3–15: target node in that cell |
+| 3 | uint8 | Sample of the source's cell where the link crosses: `sampleX` in bits 0–3, `sampleZ` in bits 4–7 |
+
+| Direction | 0 | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- | --- |
+| Target's cell | same cell | +X | +Z | −X | −Z |
+
+Directions 5 to 7 are unused. The other sample of a crossing is the facing one in the target's cell. Both cells store the link, each as its own source, also across a tile border. A ground triangle's link crosses inside the triangle: half a sample from its sample's center toward the neighbor lies in the triangle's closed region.
+
+#### steepExceptions
+
+The search decides whether a steep triangle can be crossed from one portal to another by the line between their midpoints, which is sometimes wrong (see [Steep Exceptions](world-features.md#steep-exceptions)). This field lists the pairs whose answer differs. It starts with a directory sorted by triangle ID, for binary search:
+
+| Bytes | Type | Meaning |
+| --- | --- | --- |
+| 0–1 | uint16 | Number of triangles, `n` |
+| `2 + 4i` to `3 + 4i` | uint16 | Canonical ID of triangle `i` |
+| `4 + 4i` to `5 + 4i` | uint16 | Byte offset of its pairs, from the start of the field |
+
+The pairs follow the directory. At a triangle's offset are:
+
+| Bytes | Type | Meaning |
+| --- | --- | --- |
+| 0 | uint8 | Number of pairs |
+| `1 + 2j` | uint8 | Bits 0–6: slot the move comes from. Bit 7: 1 when the move is walkable, 0 when it is not |
+| `2 + 2j` | uint8 | Slot the move goes to |
+
+A slot names a portal of the triangle: 1 to 3 are its sides, numbered as in [Cells, Triangles and Samples](#cells-triangles-and-samples), and `4 + k` is the k-th link of its cell, from 0.
 
 ### Cluster Graph Layout
 
-`clusterGraph` starts with sixteen little-endian uint32 byte offsets, one per cluster in row-major order within the tile, each measured from the start of the string. A cluster block holds:
+The tile is divided into 4 by 4 clusters of 32 by 32 cells, numbered `floor(cellZ / 32) * 4 + floor(cellX / 32)`. For each, `clusterGraph` stores its entrances and the lengths of the paths between them, which the abstract search follows instead of single triangles.
 
-1. A uint16 with the entrance count in its low 12 bits and the edge mode above them.
-2. One uint32 portal key per entrance: `ownerLeafKey * 4 + side`, with side 1 to 3, or a link portal's key from 2^30 (see [Walkable Surfaces](path-search.md#walkable-surfaces)).
-3. Two uint16 hub masks per entrance: the hubs it can reach, then the hubs that can reach it (see [Reachability Hubs](path-search.md#reachability-hubs)).
-4. For each entrance, a uint16 edge count followed by that many edges.
+**Bytes 0–63** are sixteen uint32 byte offsets, one per cluster in order, from the start of the field to the cluster's block. A block holds, in this order, for `n` entrances:
 
-An edge starts with 3 bytes, the target's index within the cluster in the low 9 bits and a length in eighths of a yard in the high 15 bits. In edge modes 0, 1 and 2 that is the whole edge, and its length is walked, swum or in deep water. In mode 3 the length is the walked part, followed by a uint16 swum length; mode 4 adds a uint16 length of deep water after that. Several edges may lead to the same target where the cheapest path depends on the player's speeds.
+| Size | Type | Meaning |
+| --- | --- | --- |
+| 2 bytes | uint16 | Bits 0–11: number of entrances, `n`. Bits 12–15: edge mode, 0 to 4 |
+| 4 × `n` bytes | uint32 each | Portal key of each entrance |
+| 4 × `n` bytes | two uint16 each | Hub masks of each entrance: the hubs it can reach, then the hubs that can reach it |
+| the rest | | For each entrance, a uint16 number of edges, then its edges |
+
+**Portal key.** Bit 30 tells the two kinds apart; bit 31 is zero.
+
+| Bits | Triangle side (bit 30 is 0) | Link (bit 30 is 1) |
+| --- | --- | --- |
+| 0–1 | Side, 1 to 3 | Bits 0–17: index of the link in the tile's `layerLinks` |
+| 2–17 | Canonical ID of the triangle that owns the portal | (as above) |
+| 18–23 | `tileX` of the owner | `tileX` of the owner |
+| 24–29 | `tileY` of the owner | `tileY` of the owner |
+
+Two leaves share a portal, and one owns it: the smaller triangle, or the one with the lower key when both have the same size; for a link, the layer piece, or the lower-keyed of two pieces. An entrance lies on the border of two clusters and is listed in both, so its owner can be in a neighboring tile. See [Walkable Surfaces](path-search.md#walkable-surfaces).
+
+**Hub masks.** Bit `h` stands for the map's `h`-th largest hub, from 0. The search compares the masks of two entrances to tell whether a route between them exists; an entrance whose own two masks share a bit belongs to that hub (see [Reachability Hubs](path-search.md#reachability-hubs)).
+
+**Edges.** An edge is a one-way path from the entrance to another one of the cluster. Its first 3 bytes are a uint24:
+
+| Bits | Meaning |
+| --- | --- |
+| 0–8 | Target: index of the entrance in this block, from 0 |
+| 9–23 | Length, in eighths of a yard |
+
+The cluster's edge mode says what the length measures and what follows it:
+
+| Mode | Bytes per edge | Bytes 0–2: target and length | Bytes 3–4 | Bytes 5–6 |
+| --- | --- | --- | --- | --- |
+| 0 | 3 | Walked | | |
+| 1 | 3 | Swum | | |
+| 2 | 3 | In deep water | | |
+| 3 | 5 | Walked | Swum, uint16 | |
+| 4 | 7 | Walked | Swum, uint16 | In deep water, uint16 |
+
+All lengths are in eighths of a yard. The search multiplies each by the player's pace for that kind of movement. Several edges may lead to the same target where the cheapest path depends on the player's speeds.
 
 A cluster may have at most 512 entrances and an edge's first length may be at most 32,767 eighths (4,095.875 yd); the compiler stops with an error naming the tile and cluster if either limit is exceeded. The largest cluster has 241 entrances on Azeroth, 446 on Kalimdor and 179 on map 2991, so Kalimdor is within 15% of the limit. A map is searched hierarchically only when every registered tile of it carries a cluster graph.
 

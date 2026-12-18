@@ -74,7 +74,7 @@ The speeds are read when the search starts, so mounts, forms and buffs count.
 ## What a route accounts for
 
 - **Time.** A route is the fastest the search finds at the given speeds, not the shortest. It swims when that is faster, and avoids deep water unless nothing else comes close, because fatigue kills after about a minute there. `GetPathTime` reports the longest stretch so that you can warn about it.
-- **Slopes.** Surfaces steeper than 50 degrees can be walked down but not up.
+- **Slopes.** Surfaces of 50 degrees or more are never climbed, but a route may go down or across them. The player slides there, and the fall is not accounted for yet.
 - **Objects.** Trees, fences, walls and buildings block the way, and their floors, stairs, bridges and ramps can be walked on. The data suits the largest player character, so every race fits.
 - **Floors.** A position has no height. Where floors overlap, an endpoint is on the ground, and on the floors above it only if the ground has no route.
 - **Endpoints off walkable ground,** for example inside a tree, move to the nearest walkable ground within `snapRadius`, and the route starts or ends there.

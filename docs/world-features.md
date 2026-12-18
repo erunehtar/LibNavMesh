@@ -58,7 +58,7 @@ Endpoints once took an optional height and tiles stored each layer piece's. It w
 Stairs and ramps often cover a cliff in the terrain. Where the cliff comes within step height of their floor, the floor counts as ground and takes the code of the terrain triangle below it, so a steep code there made the floor one-way. Found in game at the gateway before Zul'Gurub's stairs (worldX −11908 to −11924, worldY −1066). A steep triangle is coded walkable when the floor of placed objects covers it, under three conditions:
 
 - **Covered:** the floor lies above the terrain at every walkable sample of the triangle, none of them swum.
-- **Gentle:** the plane fitted to the floor's heights is no steeper than the slope limit. The heightfield's flags cannot tell, since the terrain's floor is always flagged walkable and merged floors share their flags.
+- **Gentle:** the plane fitted to the floor's heights is under the slope limit. The heightfield's flags cannot tell, since the terrain's floor is always flagged walkable and merged floors share their flags.
 - **Even:** no sample's floor is more than step height from a walkable neighboring sample's, within the tile.
 
 This recodes 1,788 triangles on Azeroth, 2,197 on Kalimdor and 46 on map 2991. Not solved: a triangle that is only partly covered, such as at the side of a staircase, stays steep over its whole area, so a floor may still be one-way there (41,946 on Azeroth).
@@ -120,7 +120,7 @@ Lava is compiled as blocking (decided 2026-12-13). Making it a choice per query 
 
 ## Jumps and Drops
 
-Players can jump over low, thin obstacles such as fences, jump up ledges and oversized stairs that are too high to walk up, and drop down from any height, taking fall damage past some height. A route that uses these is shorter, and without them some places are unreachable on the data even though players reach them easily.
+Players can jump over low, thin obstacles such as fences, jump up ledges and oversized stairs that are too high to walk up, and drop down from any height, taking fall damage past some height. Going down steep terrain is such a drop too: the player [slides](player-movement.md#sliding), which the search does not know yet. A route that uses these is shorter, and without them some places are unreachable on the data even though players reach them easily.
 
 The rules, which have the same shape as the steep rule, are in [player-movement.md](player-movement.md#rules), with the measured and reference values for jump height, reach and fall damage. What the implementation can build on:
 
