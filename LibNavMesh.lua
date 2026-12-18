@@ -115,7 +115,7 @@ local TILE_ENCODING = {
     NAME = "zlib-base64", -- Must match the compiler's kByteEncoding.
     ZLIB = 1, -- Enum.CompressionMethod.Zlib.
     FIELDS = {
-        "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "steepExceptions",
+        "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "slides",
     },
     DecodeBase64 = C_EncodingUtil and C_EncodingUtil.DecodeBase64,
     DecompressString = C_EncodingUtil and C_EncodingUtil.DecompressString,
@@ -127,12 +127,10 @@ local TILE_GROUPS_PER_AXIS = TILE_CELLS_PER_AXIS / 2 -- Aligned 2-by-2 cell grou
 local CELL_MAP_BYTE_COUNT = TILE_GROUPS_PER_AXIS * TILE_GROUPS_PER_AXIS * 2 -- Bytes of a cell map.
 local CELL_MAP_EMPTY = 0 -- Cell map value of a fine group whose triangles are all absent.
 local CELL_MAP_FINE_BASE = 24 -- Cell map values from this up index a fine record; the values below are merged leaves.
-local FINE_RECORD_BYTES = 32 -- Bytes of a fine record: 16 uint16 triangle codes, (cellZ % 2 * 2 + cellX % 2) * 4 + type.
-local TRIANGLE_ABSENT = 0 -- Fine triangle code: no terrain, or a missing height.
-local TRIANGLE_WALKABLE = 1 -- Fine triangle code: present and not steep. Codes 2 and 3 are water (see SURFACE); 4 to 63 are reserved and read as absent.
-local TRIANGLE_STEEP_BASE = 64 -- Fine triangle codes from this up are steep; the rest is the uphill direction.
-local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square.
-local STEEP_DIRECTION_SIDE = STEEP_DIRECTION_HALF_SIDE * 2 -- Steep direction steps per side of the unit square.
+local FINE_RECORD_BYTES = 4 -- Bytes of a fine record: one per cell, cellZ % 2 * 2 + cellX % 2, with 2 bits per triangle, type 0 lowest.
+local TRIANGLE_CODE_STEPS = { [0] = 1, 4, 16, 64 } -- Value of one unit of each triangle type's code in its cell's byte.
+local TRIANGLE_ABSENT = 0 -- Fine triangle code: no terrain, a missing height, or steep ground, which a player only slides down.
+local TRIANGLE_WALKABLE = 1 -- Fine triangle code: present and not steep. Codes 2 and 3 are water (see SURFACE).
 
 -- Walkable surfaces: water classes, ground masks and layers (see docs/navmesh-compiler.md#surface-fields). One table, since the main chunk is
 -- near Lua 5.1's limit of 200 locals; functions on the search's hot path copy the fields they read into locals.
@@ -140,6 +138,7 @@ local SURFACE = {
     DEEP_WATER = 3, -- Triangle code of deep water, where the player fatigues; 2 is other water the player swims in.
     CELL_MAP_CLASS_STEP = 8, -- Cell map values of merged leaves are level + this * (triangle code - 1), for ground and both kinds of water.
     CLUSTER_MODE_STEP = 4096, -- The entrance count of a cluster holds its edge mode from this bit up.
+    CLUSTER_TIERED_FLAG = 32768, -- Added to the entrance count of a cluster whose entrances have an edge count per fall tier.
     SAMPLES_PER_CELL = 16, -- Raster samples per cell side.
     LAST_SAMPLE = 15, -- Highest sample coordinate within a cell.
     WALK_LINK_RADIUS = 1, -- Samples around a hop's end sample, along each axis, that a leaf walk may link straight to the end.
@@ -158,10 +157,7 @@ local SURFACE = {
     LINK_PORTAL_BASE = 1073741824, -- 2^30: portal keys of links, above every triangle portal key; must match navmesh_compile.
     LINK_PORTAL_TILE_SLOTS = 262144, -- 2^18: link portal keys per tile, one per link record.
     LINK_PORTAL_SIDE = 4, -- Side under which a leaf lists its link portals; no triangle side has it.
-    LINK_ENTERED_SIDE = 5, -- Side through which a leaf is entered from a link, so that none of its portals is skipped.
-    STEEP_LINK_SLOT_BASE = 4, -- Steep exception slot of a triangle's first link record; slots 1 to 3 are its sides.
-    STEEP_ALLOWED_FLAG = 128, -- Added to a steep exception's from slot when the pair is walkable.
-    STEEP_SLOT_KEY = 256, -- Multiplier of the from slot in a steep exception's pair key.
+    LINK_ENTERED_SIDE = 5, -- Side through which a leaf is entered from a link or a slide, so that none of its portals is skipped.
     MASK_BIT_VALUES = { [0] = 1, 2, 4, 8, 16, 32, 64, 128 }, -- Value of each bit of a mask byte.
     -- Cell offset of each link direction (1 +X, 2 +Z, 3 -X, 4 -Z), and the reverse of each direction; 0 stays in the cell.
     LINK_DELTA_X = { 1, 0, -1, 0 },
@@ -189,11 +185,19 @@ for sampleZ = 0, SURFACE.LAST_SAMPLE do
     end
 end
 
--- Uphill direction on each side of the unit square, by side + 1: x = base + scale * u and z = base + scale * u for u in [-1, 1).
-local STEEP_DIRECTION_X_BASE = { 1, 0, -1, 0 }
-local STEEP_DIRECTION_X_SCALE = { 0, -1, 0, 1 }
-local STEEP_DIRECTION_Z_BASE = { 0, 1, 0, -1 }
-local STEEP_DIRECTION_Z_SCALE = { 1, 0, -1, 0 }
+-- Slides: one-way moves down steep ground, from a mouth to a landing (see docs/navmesh-compiler.md#slides).
+local SLIDE = {
+    HEADER_BYTES = 32, -- Bytes of the slides field's header: a uint16 index of the first slide of each cluster.
+    BYTES = 6, -- Bytes of a slide.
+    DROP_SCALE = 32, -- Units of a stored drop per yard.
+    CLUSTER_SAMPLES = 512, -- Raster samples per cluster side.
+    PORTAL_BASE = 2147483648, -- 2^31: portal keys of slides, above every link portal key; must match navmesh_compile.
+    TILE_SLOTS = 262144, -- 2^18: slide portal keys per tile.
+    CLUSTER_SLOTS = 16384, -- 2^14: slide portal keys per cluster.
+    FALL_TIERS = { [0] = 13, 30, 65, 82 }, -- Fall limits the cluster graph is built for, in yards; must match navmesh_compile.
+    LAST_TIER = 3, -- Highest index in FALL_TIERS.
+    DEFAULT_MAX_FALL = 13, -- Default fall limit in yards: shorter falls do no damage.
+}
 
 -- Adaptive quadtree levels
 local ADAPTIVE_LEVEL_SIZES = { [0] = 1, 2, 4, 8, 16, 32, 64, 128 } -- Leaf side length in cells for each adaptive level.
@@ -277,6 +281,7 @@ local CLUSTER_GRAPH_HEADER_BYTES = CLUSTERS_PER_TILE * 4 -- Bytes of a cluster g
 local CLUSTER_COST_SCALE = 1 / 8 -- Yards per unit of a stored intra-cluster length.
 local CLUSTER_EDGE_BYTES = { [0] = 3, 3, 3, 5, 7 } -- Bytes of an edge by edge mode: all walked, all swum, all deep, walked and swum, any mix with deep.
 local CLUSTER_HUB_BITS = 16 -- Reachability hubs recorded per cluster entrance.
+local CLUSTER_MASK_BYTES = 16 -- Bytes of an entrance's hub masks: two uint16 per fall tier.
 
 -- Segment walkability and path smoothing
 local PATH_SMOOTH_PROBE_STEP = 0.0001 -- Yards past a leaf boundary used to identify the next leaf.
@@ -327,6 +332,7 @@ local PATH_OVERLAY = {
 --- @field swimSpeed number? Yards per second in water the player swims in.
 --- @field deepWaterPenalty number? Cost of deep water, where the player fatigues, as a multiple of swimming elsewhere; at least 1, default 4.
 --- @field snapRadius number? Yards an endpoint off walkable ground may move to reach it; default 40, and 0 fails such a query instead.
+--- @field maxFallHeight number? Yards; a route slides down steep ground only where each single fall is shorter. At least 13, the default.
 
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
 LibNavMesh.DEBUG = false
@@ -348,7 +354,7 @@ LibNavMesh.DEBUG = false
 --- @field originZ number Exported terrain Z coordinate at grid origin.
 --- @field encoding string? Encoding of the packed byte fields, "zlib-base64" in generated files; nil when they hold their bytes directly.
 --- @field cellMap string One little-endian uint16 per 2-by-2 cell group: a merged leaf's level and class, or the group's fine record.
---- @field fineTriangles string Fine records of 16 little-endian uint16 triangle codes.
+--- @field fineTriangles string Fine records of 16 triangle codes of 2 bits.
 --- @field clusterGraph string? Packed cluster entrances and intra-cluster lengths for hierarchical search.
 --- @field groupExtras string? Per extended record: four uint16 ground mask numbers, then four uint16 layer cell numbers.
 --- @field groundMasks string? Ground masks of 33 bytes: walkable samples at terrain level, then the open sides of the triangles.
@@ -356,7 +362,7 @@ LibNavMesh.DEBUG = false
 --- @field layerPieces string? Layer pieces of 2 bytes, the mask number, bottom up within a cell.
 --- @field layerMasks string? Partial layer piece masks of 32 bytes.
 --- @field layerLinks string? Links of 4 bytes between a cell's nodes and those of the same or a neighboring cell.
---- @field steepExceptions string? Portal pairs of steep triangles whose walkability differs from the steep rule, by triangle.
+--- @field slides string? Ways down steep ground: the first slide of each cluster, then slides of 6 bytes.
 
 --- Stable registration errors returned for generated data.
 --- @alias LibNavMesh.RegisterTileErrorCode
@@ -421,9 +427,9 @@ local function GetLeafCode(tile, triangleID)
     local value = low + high * 256
     if value >= CELL_MAP_FINE_BASE then
         local triangleType = (triangleID - localTriangleID) / TILE_TRIANGLES_PER_TYPE
-        offset = (value - CELL_MAP_FINE_BASE) * FINE_RECORD_BYTES + (oddZ * 2 + oddX) * 8 + triangleType * 2
-        low, high = byte(tile.fineTriangles, offset + 1, offset + 2)
-        return low + high * 256
+        local codes = byte(tile.fineTriangles, (value - CELL_MAP_FINE_BASE) * FINE_RECORD_BYTES + oddZ * 2 + oddX + 1)
+        local step = TRIANGLE_CODE_STEPS[triangleType]
+        return (codes % (step * 4) - codes % step) / step
     elseif value == CELL_MAP_EMPTY then
         return TRIANGLE_ABSENT
     end
@@ -433,18 +439,6 @@ local function GetLeafCode(tile, triangleID)
         return nil
     end
     return TRIANGLE_WALKABLE + (value - value % SURFACE.CELL_MAP_CLASS_STEP) / SURFACE.CELL_MAP_CLASS_STEP
-end
-
---- Return the uphill direction of a steep triangle code, as a gradient whose length is not meaningful.
---- @param code integer Steep triangle code, at least TRIANGLE_STEEP_BASE.
---- @return number gradientX Uphill direction along exported X.
---- @return number gradientZ Uphill direction along exported Z.
-local function DecodeSteepDirection(code)
-    local value = code - TRIANGLE_STEEP_BASE
-    local step = value % STEEP_DIRECTION_SIDE
-    local side = (value - step) / STEEP_DIRECTION_SIDE + 1
-    local u = step / STEEP_DIRECTION_HALF_SIDE - 1
-    return STEEP_DIRECTION_X_BASE[side] + STEEP_DIRECTION_X_SCALE[side] * u, STEEP_DIRECTION_Z_BASE[side] + STEEP_DIRECTION_Z_SCALE[side] * u
 end
 
 --- Return barycentric weights when a point is inside a triangle.
@@ -546,7 +540,8 @@ function LibNavMesh.RegisterTile(tile)
         or type(tile.fineTriangles) ~= "string"
         or #tile.fineTriangles % FINE_RECORD_BYTES ~= 0
         or (tile.clusterGraph ~= nil and (type(tile.clusterGraph) ~= "string" or #tile.clusterGraph < CLUSTER_GRAPH_HEADER_BYTES))
-        or (tile.steepExceptions ~= nil and (type(tile.steepExceptions) ~= "string" or #tile.steepExceptions < 2))
+        or (tile.slides ~= nil and (type(tile.slides) ~= "string" or #tile.slides < SLIDE.HEADER_BYTES
+            or (#tile.slides - SLIDE.HEADER_BYTES) % SLIDE.BYTES ~= 0))
     -- The surface fields come together or not at all; their records have fixed sizes.
     local surfaceFields = {
         groupExtras = SURFACE.GROUP_EXTRA_BYTES,
@@ -590,7 +585,7 @@ function LibNavMesh.RegisterTile(tile)
             and existing.layerPieces == tile.layerPieces
             and existing.layerMasks == tile.layerMasks
             and existing.layerLinks == tile.layerLinks
-            and existing.steepExceptions == tile.steepExceptions
+            and existing.slides == tile.slides
         if identical then
             return true
         end
@@ -1783,20 +1778,17 @@ function Surface.GetPortalCrossing(context, portalKey)
     return worldX, worldY, ownerSample, otherSample
 end
 
---- Return the samples of its cell that a fine leaf holds, and its uphill direction.
+--- Return the samples of its cell that a fine leaf holds.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param leafKey integer Fine triangle or layer piece leaf.
 --- @return table<integer, boolean>? held Whether the leaf holds each sample, or nil for a coarse or unloaded leaf.
---- @return number gradientX Uphill direction along sample X on a steep triangle, else zero.
---- @return number gradientZ Uphill direction along sample Z on a steep triangle, else zero.
 function Surface.GetLeafSamples(context, leafKey)
     local tileIndex, cellX, cellZ, node = Surface.DecodeLeafKey(leafKey)
     local tile = context.tiles[tileIndex]
     local side = SURFACE.SAMPLES_PER_CELL
     local held = {}
-    local gradientX, gradientZ = 0, 0
     if not tile then
-        return nil, 0, 0
+        return nil
     elseif leafKey >= SURFACE.PIECE_LEAF_BASE then
         local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
         local firstPiece = Surface.ReadLayerCell(tile, layerNumber)
@@ -1806,19 +1798,15 @@ function Surface.GetLeafSamples(context, leafKey)
     else
         local _, _, _, size = GetAdaptiveCell(tile, cellX, cellZ)
         if size ~= 1 then
-            return nil, 0, 0
+            return nil
         end
         local maskNumber = Surface.GetCellSurface(tile, cellX, cellZ)
         for sample = 0, side * side - 1 do
             held[sample] = SURFACE.SAMPLE_TRIANGLE[sample] == node
                 and (maskNumber == 0 or Surface.MaskHas(tile.groundMasks, (maskNumber - 1) * SURFACE.GROUND_MASK_BYTES, sample))
         end
-        local code = GetLeafCode(tile, leafKey % TILE_TRIANGLE_SLOTS)
-        if code and code >= TRIANGLE_STEEP_BASE then
-            gradientX, gradientZ = DecodeSteepDirection(code)
-        end
     end
-    return held, gradientX, gradientZ
+    return held
 end
 
 --- Return the sample a fine leaf holds nearest to a point.
@@ -1866,7 +1854,7 @@ function Surface.GetSampleCenter(context, leafKey, sample)
 end
 
 --- Find a walk over the samples one fine leaf holds, from any of some start samples to any of some end samples, moving between
---- neighboring samples, diagonally only past two held samples, and on a steep triangle never uphill.
+--- neighboring samples, diagonally only past two held samples.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param leafKey integer Fine triangle or layer piece leaf.
 --- @param starts table<integer, boolean> Samples of the leaf's cell the walk may start from.
@@ -1874,7 +1862,7 @@ end
 --- @param banned table<integer, boolean> Steps not to take, by sample * 256 + next sample.
 --- @return integer[]? samples Samples from a start to an end, or nil when none connects them.
 function Surface.SearchLeafSamples(context, leafKey, starts, ends, banned)
-    local held, gradientX, gradientZ = Surface.GetLeafSamples(context, leafKey)
+    local held = Surface.GetLeafSamples(context, leafKey)
     if not held then
         return nil
     end
@@ -1901,7 +1889,7 @@ function Surface.SearchLeafSamples(context, leafKey, starts, ends, banned)
                     local x, z = sampleX + deltaX, sampleZ + deltaZ
                     local next = z * side + x
                     local inside = (deltaX ~= 0 or deltaZ ~= 0) and x >= 0 and x < side and z >= 0 and z < side
-                    if inside and held[next] and parent[next] == nil and gradientX * deltaX + gradientZ * deltaZ <= 0
+                    if inside and held[next] and parent[next] == nil
                         and (deltaX == 0 or deltaZ == 0 or (held[sampleZ * side + x] and held[z * side + sampleX]))
                         and not banned[sample * 256 + next] then
                         parent[next] = sample
@@ -2000,102 +1988,6 @@ function Surface.WalkLeaf(context, leafKey, from, to, startSample, endSample)
             return walk
         end
     end
-end
-
---- Find the steep exceptions of a triangle in a tile's steepExceptions field.
---- @param data string The tile's steepExceptions field.
---- @param triangleID integer Canonical triangle ID.
---- @return integer|false offset Zero-based byte offset of the triangle's pair count, or false when it has none.
-function Surface.FindSteepExceptions(data, triangleID)
-    local countLow, countHigh = byte(data, 1, 2)
-    local low, high = 0, countLow + countHigh * 256 - 1
-    while low <= high do
-        local span = high - low
-        local middle = low + (span - span % 2) / 2
-        local idLow, idHigh, offsetLow, offsetHigh = byte(data, 3 + middle * 4, 6 + middle * 4)
-        local id = idLow + idHigh * 256
-        if id == triangleID then
-            return offsetLow + offsetHigh * 256
-        elseif id < triangleID then
-            low = middle + 1
-        else
-            high = middle - 1
-        end
-    end
-    return false
-end
-
---- Decode a steep leaf's exceptions once its portals are enumerated: the walkability of each listed portal pair, and the
---- slot of each of its portals, as navmesh_compile numbers them: the side, or for a link, STEEP_LINK_SLOT_BASE plus its
---- record's place among the cell's links.
---- @param context LibNavMesh.SearchContext Query state.
---- @param leafKey integer Steep triangle leaf whose leaf[7] holds its exceptions' offset.
---- @param leaf LibNavMesh.SearchLeaf Its leaf data, with its portals enumerated; receives the decoded exceptions in leaf[8].
---- @return table exceptions { [1] = walkability by fromSlot * STEEP_SLOT_KEY + toSlot, [2] = slot by portal key }.
-function Surface.GetLeafExceptions(context, leafKey, leaf)
-    local triangleID = leafKey % TILE_TRIANGLE_SLOTS
-    local tileIndex = (leafKey - triangleID) / TILE_TRIANGLE_SLOTS
-    local tile = context.tiles[tileIndex]
-    local data, offset = tile.steepExceptions --[[@as string]], leaf[7]
-    local walkable = {}
-    for index = 0, byte(data, offset + 1) - 1 do
-        local from, to = byte(data, offset + 2 + index * 2, offset + 3 + index * 2)
-        local allowed = from >= SURFACE.STEEP_ALLOWED_FLAG
-        if allowed then
-            from = from - SURFACE.STEEP_ALLOWED_FLAG
-        end
-        walkable[from * SURFACE.STEEP_SLOT_KEY + to] = allowed
-    end
-
-    local slots = {}
-    for index = leaf[5], leaf[5] + leaf[6] - 1 do
-        local side = context.portalListSide[index]
-        if side ~= SURFACE.LINK_PORTAL_SIDE then
-            slots[context.portalList[index]] = side
-        end
-    end
-    local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
-    local triangleType = (triangleID - localTriangleID) / TILE_TRIANGLES_PER_TYPE
-    local cellX = localTriangleID % TILE_CELLS_PER_AXIS
-    local cellZ = (localTriangleID - cellX) / TILE_CELLS_PER_AXIS
-    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
-    if layerNumber > 0 then
-        local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
-        for linkIndex = firstLink, firstLink + linkCount - 1 do
-            if Surface.ReadLink(tile, linkIndex) == triangleType then
-                local portalKey = Surface.RegisterLinkPortal(context, tile, tileIndex, cellX, cellZ, linkIndex, leafKey)
-                if portalKey then
-                    slots[portalKey] = SURFACE.STEEP_LINK_SLOT_BASE + linkIndex - firstLink
-                end
-            end
-        end
-    end
-    local exceptions = { walkable, slots }
-    leaf[8] = exceptions
-    return exceptions
-end
-
---- Test whether route assembly can walk a hop across one leaf between two search nodes: straight, or over the leaf's samples.
---- This is the exact test the steep rule stands in for; navmesh_compile stores where the two differ as steep exceptions.
---- @param context LibNavMesh.SearchContext Query state.
---- @param leafKey integer Leaf crossed.
---- @param fromNode integer Portal key or endpoint pseudo-node key moved from.
---- @param toNode integer Portal key or endpoint pseudo-node key moved to.
---- @return boolean walkable Whether the hop can be walked.
-function Surface.IsLeafHopWalkable(context, leafKey, fromNode, toNode)
-    local surface = leafKey >= SURFACE.PIECE_LEAF_BASE and leafKey or 0
-    local fromX, fromY = Surface.GetNodePoint(context, fromNode)
-    local toX, toY = Surface.GetNodePoint(context, toNode)
-    local from = { worldX = fromX, worldY = fromY, inSurface = surface, outSurface = surface }
-    local to = { worldX = toX, worldY = toY, inSurface = surface, outSurface = surface }
-    if Surface.IsRouteSegmentWalkable(context, from, to) then
-        return true
-    end
-    local _, fromSampleA, fromLeafB, fromSampleB = Surface.GetNodeLeaves(context, fromNode)
-    local _, toSampleA, toLeafB, toSampleB = Surface.GetNodeLeaves(context, toNode)
-    local fromSample = fromLeafB == leafKey and fromSampleB or fromSampleA
-    local toSample = toLeafB == leafKey and toSampleB or toSampleA
-    return Surface.WalkLeaf(context, leafKey, from, to, fromSample, toSample) ~= nil
 end
 
 --- Test whether a straight run inside one fine cell stays on the walkable samples of its ground mask.
@@ -2319,7 +2211,7 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
                             local x = (gridX - leafX * 2) / size
                             local z = (gridZ - leafZ * 2) / size
                             local code = GetTriangleWeights(x, z, pattern[1], pattern[2], pattern[3]) ~= nil and GetLeafCode(tile, triangleID)
-                            if code and code ~= TRIANGLE_ABSENT and (code <= SURFACE.DEEP_WATER or code >= TRIANGLE_STEEP_BASE) then
+                            if code and code ~= TRIANGLE_ABSENT then
                                 local deltaX = gridX - (leafX * 2 + FIND_PATH_CENTROID_X_SUM[triangleType + 1] / 3 * size)
                                 local deltaZ = gridZ - (leafZ * 2 + FIND_PATH_CENTROID_Z_SUM[triangleType + 1] / 3 * size)
                                 local distance = deltaX * deltaX + deltaZ * deltaZ
@@ -2378,8 +2270,8 @@ end
 
 --- Locate an endpoint's leaf: the ground triangle or layer piece under it, or the nearest one within the snap radius.
 --- Where floors overlap, an endpoint stands on the ground, or without walkable ground on the lowest layer piece, and the caller may
---- try the other pieces. Placed objects block the ground under them, so an endpoint inside a building or against a tree may lie on
---- no floor: it then moves to the nearest walkable ground.
+--- try the other pieces. Placed objects block the ground under them, and nobody can stand on steep ground, so an endpoint inside a
+--- building, against a tree or on a cliff may lie on no floor: it then moves to the nearest walkable ground.
 --- @param context LibNavMesh.SearchContext Query state, for its tiles and caches.
 --- @param tile LibNavMesh.CompiledTile Compiled tile containing the endpoint.
 --- @param worldPosition LibNavMesh.WorldPosition Endpoint to locate.
@@ -2410,7 +2302,7 @@ local function LocateEndpoint(context, tile, worldPosition, snapRadius)
     local triangleID = FindContainingTerrainTriangle(tile, worldPosition)
     if maskNumber > 0 then
         local leafKey = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, SURFACE.SAMPLE_TRIANGLE[sample])
-        local piece = Surface.GetMajorPiece(context, leafKey)
+        local piece = GetLeafCode(tile, leafKey % TILE_TRIANGLE_SLOTS) ~= TRIANGLE_ABSENT and Surface.GetMajorPiece(context, leafKey)
         if piece and piece[sample] then
             groundKey = leafKey
             if triangleID ~= leafKey % TILE_TRIANGLE_SLOTS then
@@ -2486,7 +2378,7 @@ local function LocateEndpoint(context, tile, worldPosition, snapRadius)
                         for triangleType = 0, 3 do
                             local nearbyTriangleID = triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX
                             local code = GetLeafCode(nearbyTile, nearbyTriangleID)
-                            if code and code ~= TRIANGLE_ABSENT and (code <= SURFACE.DEEP_WATER or code >= TRIANGLE_STEEP_BASE) then
+                            if code and code ~= TRIANGLE_ABSENT then
                                 local leafKey = nearbyTileIndex * TILE_TRIANGLE_SLOTS + nearbyTriangleID
                                 if nearbyMask > 0 then
                                     -- A masked triangle is reached at the samples of its largest piece.
@@ -2618,12 +2510,8 @@ end
 --- @class LibNavMesh.SearchLeaf
 --- @field [1] integer Global cluster index of the leaf.
 --- @field [2] number Cost of crossing the leaf, in seconds per yard.
---- @field [3] number|false Uphill direction along exported X, of no meaningful length, on a steep leaf, which blocks uphill movement; else false.
---- @field [4] number Uphill direction along exported Z; zero unless steep.
---- @field [5] integer|false Index of the leaf's first portal in the query's portal list, or false until its portals are enumerated.
---- @field [6] integer Number of portals on the leaf's sides.
---- @field [7] integer? Offset of a steep leaf's exceptions in its tile's steepExceptions field, when it has any.
---- @field [8] table? Its exceptions once decoded by Surface.GetLeafExceptions.
+--- @field [3] integer|false Index of the leaf's first portal in the query's portal list, or false until its portals are enumerated.
+--- @field [4] integer Number of portals on the leaf's sides.
 
 --- Per-query state shared by the portal searches of one route.
 --- @class LibNavMesh.SearchContext
@@ -2641,6 +2529,14 @@ end
 --- @field portalListCount integer Number of entries in portalList.
 --- @field entranceClusterA table<integer, integer> Cluster of the entrance portal's owner leaf, by portal key; set with the midpoint.
 --- @field entranceClusterB table<integer, integer|false> Cluster of the leaf across the entrance portal, or false off the map, by portal key.
+--- @field maxFallHeight number Yards below which a fall is allowed.
+--- @field fallTier integer Index in SLIDE.FALL_TIERS of the highest limit not above maxFallHeight, the one cluster graph edges are taken for.
+--- @field slideClusters table<integer, boolean> Clusters whose slides are registered. A registered slide is in portalA, the leaf it starts on, and in portalX, portalY and portalB, where it lands.
+--- @field slideX table<integer, number> Mouth of each registered slide on the vertical-on-map axis, by portal key.
+--- @field slideY table<integer, number> Mouth of each registered slide on the horizontal-on-map axis, by portal key.
+--- @field slideCost table<integer, number> Cost of each registered slide from mouth to landing, in seconds, by portal key.
+--- @field slidesFrom table<integer, integer[]> Registered slides by the leaf they start on.
+--- @field slidesTo table<integer, integer[]> Registered slides by the leaf they land on.
 --- @field endpoints table<integer, LibNavMesh.SearchEndpoint> Route origin and destination by pseudo-node key.
 --- @field destination LibNavMesh.WorldPosition Route destination, for progress reports.
 --- @field paces number[] Cost of movement in seconds per yard, by triangle code: 1 ground, 2 swum water, 3 deep water with its penalty.
@@ -2660,9 +2556,9 @@ local function GetSearchLeaf(context, leafKey)
         return leaf
     end
 
-    -- A layer piece is walkable by its slope, so it is never steep, and it is never water; its key comes only from a link or an endpoint.
+    -- A layer piece is walkable by its slope, and it is never water; its key comes only from a link or an endpoint.
     if leafKey >= SURFACE.PIECE_LEAF_BASE then
-        leaf = { Surface.GetLeafCluster(leafKey), context.paces[TRIANGLE_WALKABLE], false, 0, false, 0 }
+        leaf = { Surface.GetLeafCluster(leafKey), context.paces[TRIANGLE_WALKABLE], false, 0 }
         context.leaves[leafKey] = leaf
         return leaf
     end
@@ -2672,14 +2568,9 @@ local function GetSearchLeaf(context, leafKey)
     local tile = context.tiles[tileIndex]
     local code = GetLeafCode(tile, triangleID)
     local pace = code and context.paces[code]
-    local gradientX, gradientZ = false, 0 --- @type number|false, number
     if not pace then
-        if not code or code < TRIANGLE_STEEP_BASE then
-            context.leaves[leafKey] = false
-            return false
-        end
-        pace = context.paces[TRIANGLE_WALKABLE]
-        gradientX, gradientZ = DecodeSteepDirection(code)
+        context.leaves[leafKey] = false
+        return false
     end
     local localTriangleID = triangleID % TILE_TRIANGLES_PER_TYPE
     local leafX = localTriangleID % TILE_CELLS_PER_AXIS
@@ -2688,15 +2579,9 @@ local function GetSearchLeaf(context, leafKey)
     leaf = {
         tileIndex * CLUSTERS_PER_TILE + (leafZ - clusterZ) / CLUSTER_CELLS * CLUSTERS_PER_AXIS + (leafX - clusterX) / CLUSTER_CELLS,
         pace,
-        gradientX,
-        gradientZ,
         false,
         0,
     }
-    local exceptions = gradientX and tile.steepExceptions
-    if exceptions then
-        leaf[7] = Surface.FindSteepExceptions(exceptions, triangleID) or nil
-    end
     context.leaves[leafKey] = leaf
     return leaf
 end
@@ -2705,7 +2590,7 @@ end
 --- The owner of a portal is the smaller leaf, or the one with the lower key when sizes match; the portal is the owner's whole side.
 --- A portal is registered on first sight, by setting its midpoint and portalB entry; an entrance seen first by the cluster
 --- search already has the same midpoint, but no portalB entry yet.
---- Call at most once per leaf and query, when leaf[5] is false: a second call would append duplicates to the shared portal list.
+--- Call at most once per leaf and query, when leaf[3] is false: a second call would append duplicates to the shared portal list.
 --- This runs for every leaf a query reaches, so it inlines GetAdaptiveCell, the cache hit of GetSearchLeaf and the portal registration.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param leafKey integer Leaf to enumerate.
@@ -2738,6 +2623,16 @@ local function CollectSearchPortals(context, leafKey, leaf)
     local size = 1
     if level ~= CELL_MAP_EMPTY and level < CELL_MAP_FINE_BASE then
         size = ADAPTIVE_LEVEL_SIZES[level]
+    end
+
+    -- The slides of every cluster the leaf covers.
+    local slideClusters = context.slideClusters
+    if size > CLUSTER_CELLS or not slideClusters[leaf[1]] then
+        for clusterZ = 0, size - 1, CLUSTER_CELLS do
+            for clusterX = 0, size - 1, CLUSTER_CELLS do
+                Surface.LoadSlides(context, leaf[1] + clusterZ / CLUSTER_CELLS * CLUSTERS_PER_AXIS + clusterX / CLUSTER_CELLS)
+            end
+        end
     end
 
     -- A fine leaf of an extended group may have a ground mask, whose last byte holds its open sides, and layer links.
@@ -2913,7 +2808,7 @@ local function CollectSearchPortals(context, leafKey, leaf)
         end
     end
     context.portalListCount = index
-    leaf[5], leaf[6] = firstIndex, index - firstIndex + 1
+    leaf[3], leaf[4] = firstIndex, index - firstIndex + 1
 end
 
 --- Enumerate the link portals of a layer piece; see CollectSearchPortals.
@@ -2942,7 +2837,7 @@ function Surface.CollectPiecePortals(context, leafKey, leaf)
         end
     end
     context.portalListCount = index
-    leaf[5], leaf[6] = firstIndex, index - firstIndex + 1
+    leaf[3], leaf[4] = firstIndex, index - firstIndex + 1
 end
 
 --- Make sure a portal known only by its key is registered with the query.
@@ -2953,7 +2848,9 @@ local function EnsureSearchPortal(context, portalKey)
     if context.portalB[portalKey] then
         return true
     end
-    if portalKey >= SURFACE.LINK_PORTAL_BASE then
+    if portalKey >= SLIDE.PORTAL_BASE then
+        return Surface.RegisterSlide(context, portalKey)
+    elseif portalKey >= SURFACE.LINK_PORTAL_BASE then
         return Surface.ResolveLinkPortal(context, portalKey)
     end
     local side = portalKey % PORTAL_SIDE_SLOTS
@@ -2963,13 +2860,13 @@ local function EnsureSearchPortal(context, portalKey)
         return false
     end
     local owner = GetSearchLeaf(context, ownerKey)
-    if owner and not owner[5] then
+    if owner and not owner[3] then
         CollectSearchPortals(context, ownerKey, owner)
     end
     return context.portalB[portalKey] ~= nil
 end
 
---- Return the midpoint and both clusters of a portal from its key alone, without enumerating leaves.
+--- Return the midpoint and both clusters of a portal from its key alone, without enumerating leaves. For a slide, that is its landing.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param portalKey integer Portal key: owner leaf key * 4 + owner side.
 --- @return number? worldX Midpoint on the vertical-on-map axis, or nil if the owner's tile is not loaded.
@@ -2982,9 +2879,9 @@ local function GetEntranceInfo(context, portalKey)
         return context.portalX[portalKey], context.portalY[portalKey], cachedClusterA, context.entranceClusterB[portalKey] or nil
     end
 
-    -- A link is registered whole from its owner's record; its clusters are those of its two leaves.
+    -- A link or a slide is registered whole from its record; its clusters are those of its two leaves.
     if portalKey >= SURFACE.LINK_PORTAL_BASE then
-        if not Surface.ResolveLinkPortal(context, portalKey) then
+        if not EnsureSearchPortal(context, portalKey) then
             return nil
         end
         local clusterA = Surface.GetLeafCluster(context.portalA[portalKey])
@@ -3053,8 +2950,10 @@ end
 
 --- Search the portal graph, optionally restricted to one cluster.
 --- A forward search follows walking direction from the source; a reverse search finds what can walk to the source.
---- Moving inside a leaf between two portals, or between a portal and an endpoint, is one straight segment checked against
---- the leaf's uphill rule. Two portals on the same leaf side are never joined, since that segment would run along the boundary.
+--- Moving inside a leaf between two portals, or between a portal and an endpoint, is one straight segment. Two portals on the same
+--- leaf side are never joined, since that segment would run along the boundary.
+--- A slide leads one way, from its mouth to its landing. Its cost is that of its landing in both directions of search: what it takes to
+--- land from the source, or to reach the source after landing.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param cluster integer? Cluster the search may not leave, or nil for the whole map.
 --- @param reverse boolean Whether to search incoming moves.
@@ -3065,7 +2964,9 @@ end
 local function SearchPortalGraph(context, cluster, reverse, source, target)
     local portalX, portalY = context.portalX, context.portalY
     local portalA, portalB, portalList, portalListSide = context.portalA, context.portalB, context.portalList, context.portalListSide
-    local linkPortalBase, linkEnteredSide = SURFACE.LINK_PORTAL_BASE, SURFACE.LINK_ENTERED_SIDE
+    local linkPortalBase, slidePortalBase, linkEnteredSide = SURFACE.LINK_PORTAL_BASE, SLIDE.PORTAL_BASE, SURFACE.LINK_ENTERED_SIDE
+    local slideX, slideY, slideCost = context.slideX, context.slideY, context.slideCost
+    local leafSlides = reverse and context.slidesTo or context.slidesFrom
     local endpoints, fastestPace = context.endpoints, context.fastestPace
     local targetEndpoint = target and endpoints[target]
     local targetX, targetY
@@ -3103,88 +3004,63 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
         if not leaf or (cluster and leaf[1] ~= cluster) then
             return
         end
-        local first = leaf[5]
+        local first = leaf[3]
         if not first then
             CollectSearchPortals(context, leafKey, leaf)
-            first = leaf[5] --[[@as integer]]
+            first = leaf[3] --[[@as integer]]
         end
 
-        local pace, gradientX, gradientZ = leaf[2], leaf[3], leaf[4]
-        -- On a steep leaf, a listed exception overrides the steep rule between two portals, and a move from an endpoint is tested exactly.
-        local exceptions, fromEndpoint = nil, gradientX and enteredSide == 0
-        if gradientX and leaf[7] and enteredSide ~= 0 then
-            exceptions = leaf[8] or Surface.GetLeafExceptions(context, leafKey, leaf)
-        end
-        for index = first, first + leaf[6] - 1 do
+        local pace = leaf[2]
+        for index = first, first + leaf[4] - 1 do
             local node = portalList[index]
             local known = distance[node]
             if portalListSide[index] ~= enteredSide and not (known and known < 0) then
                 local nodeX, nodeY = portalX[node], portalY[node]
                 local deltaX, deltaY = nodeX - currentX, nodeY - currentY
-                local permitted = true
-                if gradientX then
-                    local uphill = gradientX * deltaY + gradientZ * deltaX
-                    permitted = reverse and uphill >= 0 or not reverse and uphill <= 0
-                end
-                if exceptions then
-                    local slots = exceptions[2]
-                    local fromSlot, toSlot = slots[current], slots[node]
-                    if reverse then
-                        fromSlot, toSlot = toSlot, fromSlot
+                local cost = currentCost + sqrt(deltaX * deltaX + deltaY * deltaY) * pace
+                if not known or cost < known then
+                    distance[node], parent[node] = cost, current
+                    local score = cost
+                    if targetX then
+                        local remainingX, remainingY = targetX - nodeX, targetY - nodeY
+                        score = cost + sqrt(remainingX * remainingX + remainingY * remainingY) * fastestPace
                     end
-                    local walkable = fromSlot and toSlot and exceptions[1][fromSlot * SURFACE.STEEP_SLOT_KEY + toSlot]
-                    if walkable ~= nil then
-                        permitted = walkable
-                    end
-                elseif fromEndpoint then
-                    if reverse then
-                        permitted = Surface.IsLeafHopWalkable(context, leafKey, node, current)
-                    else
-                        permitted = Surface.IsLeafHopWalkable(context, leafKey, current, node)
-                    end
-                end
-                if permitted then
-                    local cost = currentCost + sqrt(deltaX * deltaX + deltaY * deltaY) * pace
-                    if not known or cost < known then
-                        distance[node], parent[node] = cost, current
-                        local score = cost
-                        if targetX then
-                            local remainingX, remainingY = targetX - nodeX, targetY - nodeY
-                            score = cost + sqrt(remainingX * remainingX + remainingY * remainingY) * fastestPace
-                        end
 
-                        -- Push onto the heap, as PushFindPathHeap does: sift up from the new last slot.
-                        heapSize = heapSize + 1
-                        local slot = heapSize
-                        while slot > 1 do
-                            local up = (slot - slot % 2) / 2
-                            local upScore = scores[up]
-                            if upScore <= score then
-                                break
-                            end
-                            heap[slot] = heap[up]
-                            scores[slot] = upScore
-                            slot = up
+                    -- Push onto the heap, as PushFindPathHeap does: sift up from the new last slot.
+                    heapSize = heapSize + 1
+                    local slot = heapSize
+                    while slot > 1 do
+                        local up = (slot - slot % 2) / 2
+                        local upScore = scores[up]
+                        if upScore <= score then
+                            break
                         end
-                        heap[slot] = node
-                        scores[slot] = score
+                        heap[slot] = heap[up]
+                        scores[slot] = upScore
+                        slot = up
                     end
+                    heap[slot] = node
+                    scores[slot] = score
                 end
+            end
+        end
+
+        -- Forward, walk to the mouth of a slide that starts here and slide; in reverse, walk from the landing of one that ends here.
+        local slides = leafSlides[leafKey]
+        if slides then
+            for index = 1, #slides do
+                local node = slides[index]
+                local nodeX, nodeY = portalX[node], portalY[node]
+                local deltaX, deltaY, slide = nodeX - currentX, nodeY - currentY, 0
+                if not reverse then
+                    deltaX, deltaY, slide = slideX[node] - currentX, slideY[node] - currentY, slideCost[node]
+                end
+                Relax(node, nodeX, nodeY, sqrt(deltaX * deltaX + deltaY * deltaY) * pace + slide)
             end
         end
         if targetEndpoint and targetEndpoint.leafKey == leafKey then --- @cast target -nil
             local deltaX, deltaY = targetX - currentX, targetY - currentY
-            local permitted = true
-            if gradientX then
-                if reverse then
-                    permitted = Surface.IsLeafHopWalkable(context, leafKey, target, current)
-                else
-                    permitted = Surface.IsLeafHopWalkable(context, leafKey, current, target)
-                end
-            end
-            if permitted then
-                Relax(target, targetX, targetY, sqrt(deltaX * deltaX + deltaY * deltaY) * pace)
-            end
+            Relax(target, targetX, targetY, sqrt(deltaX * deltaX + deltaY * deltaY) * pace)
         end
     end
 
@@ -3218,6 +3094,13 @@ local function SearchPortalGraph(context, cluster, reverse, source, target)
 
             if endpoint then
                 ExpandThroughLeaf(endpoint.leafKey, 0)
+            elseif current >= slidePortalBase then
+                if reverse then
+                    currentX, currentY, currentCost = slideX[current], slideY[current], cost + slideCost[current]
+                    ExpandThroughLeaf(portalA[current], linkEnteredSide)
+                else
+                    ExpandThroughLeaf(portalB[current] / PORTAL_SIDE_SLOTS, linkEnteredSide)
+                end
             elseif current >= linkPortalBase then
                 -- A link joins its two leaves at a point; entering either through it skips none of its portals.
                 ExpandThroughLeaf(portalA[current], linkEnteredSide)
@@ -3280,10 +3163,11 @@ end
 --- @field data string Packed cluster graph of the tile.
 --- @field keys integer[] Entrance portal keys.
 --- @field indexOf table<integer, integer> Entrance index by portal key.
---- @field rows integer[] Zero-based byte offset of each entrance's edge list.
+--- @field rows integer[] Zero-based byte offset of each entrance's edge counts, which its edges follow.
+--- @field countBytes integer Bytes of an entrance's edge counts: one uint16, or one per fall tier, each counting the edges up to it.
 --- @field maskOffset integer Zero-based byte offset of the entrances' hub mask pairs.
 --- @field mode integer Edge mode: 0 all walked, 1 all swum, 2 all deep, 3 walked and swum, 4 any mix with deep water.
---- @field inHub boolean[]? Whether each entrance belongs to a hub, decoded on first use.
+--- @field inHub table<integer, boolean[]> Whether each entrance belongs to a hub, by fall tier, decoded on first use.
 
 -- Decoded cluster graph blocks by tile and local cluster index.
 local clusterBlockCache = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledTile, table<integer, LibNavMesh.ClusterBlock>>
@@ -3308,12 +3192,17 @@ local function GetClusterBlock(tiles, cluster)
     if not block then
         -- Decoded inline: blocks are decoded on first use during the search, so call overhead per field adds up.
         -- The graph starts with a uint32 offset per cluster; a block holds its entrance count and edge mode (uint16), the entrance keys
-        -- (uint32 each), the hub mask pairs (two uint16 each), then each entrance's edge count (uint16) and edges.
+        -- (uint32 each), the hub mask pairs (two uint16 per fall tier), then each entrance's edge counts (uint16) and edges in tier order.
         local byte1, byte2, byte3, byte4 = byte(data, localCluster * 4 + 1, localCluster * 4 + 4)
         local offset = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
         local low, high = byte(data, offset + 1, offset + 2)
-        local count = (low + high * 256) % SURFACE.CLUSTER_MODE_STEP
-        local mode = (low + high * 256 - count) / SURFACE.CLUSTER_MODE_STEP
+        local packed = low + high * 256
+        local countBytes = 2
+        if packed >= SURFACE.CLUSTER_TIERED_FLAG then
+            packed, countBytes = packed - SURFACE.CLUSTER_TIERED_FLAG, 2 * (SLIDE.LAST_TIER + 1)
+        end
+        local count = packed % SURFACE.CLUSTER_MODE_STEP
+        local mode = (packed - count) / SURFACE.CLUSTER_MODE_STEP
         local edgeBytes = CLUSTER_EDGE_BYTES[mode]
         offset = offset + 2
         local keys, indexOf, rows = {}, {}, {}
@@ -3324,13 +3213,14 @@ local function GetClusterBlock(tiles, cluster)
             offset = offset + 4
         end
         local maskOffset = offset
-        offset = offset + count * 4
+        offset = offset + count * CLUSTER_MASK_BYTES
         for index = 1, count do
             rows[index] = offset
-            low, high = byte(data, offset + 1, offset + 2)
-            offset = offset + 2 + (low + high * 256) * edgeBytes
+            offset = offset + countBytes
+            low, high = byte(data, offset - 1, offset) -- The last count holds every edge.
+            offset = offset + (low + high * 256) * edgeBytes
         end
-        block = { data = data, keys = keys, indexOf = indexOf, rows = rows, maskOffset = maskOffset, mode = mode }
+        block = { data = data, keys = keys, indexOf = indexOf, rows = rows, countBytes = countBytes, maskOffset = maskOffset, mode = mode, inHub = {} }
         tileBlocks[localCluster] = block
     end
     return block
@@ -3339,27 +3229,164 @@ end
 --- Return the hub masks of one entrance of a cluster block.
 --- @param block LibNavMesh.ClusterBlock Decoded cluster block.
 --- @param index integer Entrance index in the block.
+--- @param fallTier integer Fall tier of the query.
 --- @return integer reaches Mask of the hubs the entrance can walk to.
 --- @return integer reachedBy Mask of the hubs that can walk to the entrance.
-local function GetClusterBlockHubMasks(block, index)
-    local offset = block.maskOffset + (index - 1) * 4
+local function GetClusterBlockHubMasks(block, index, fallTier)
+    local offset = block.maskOffset + (index - 1) * CLUSTER_MASK_BYTES + fallTier * 4
     return ReadUInt16(block.data, offset), ReadUInt16(block.data, offset + 2)
 end
 
 --- Return whether each entrance of a cluster block belongs to a hub, decoding the flags on first use.
 --- @param block LibNavMesh.ClusterBlock Decoded cluster block.
+--- @param fallTier integer Fall tier of the query.
 --- @return boolean[] inHub Hub membership by entrance index.
-local function GetClusterBlockInHub(block)
-    local inHub = block.inHub
+local function GetClusterBlockInHub(block, fallTier)
+    local inHub = block.inHub[fallTier]
     if not inHub then
         inHub = {}
         for index = 1, #block.keys do
             -- An entrance that reaches a hub and is reached from it belongs to that hub.
-            inHub[index] = HubMasksIntersect(GetClusterBlockHubMasks(block, index))
+            inHub[index] = HubMasksIntersect(GetClusterBlockHubMasks(block, index, fallTier))
         end
-        block.inHub = inHub
+        block.inHub[fallTier] = inHub
     end
     return inHub
+end
+
+--- Return the ground leaf holding a raster sample counted from a tile's corner, possibly on a neighboring tile.
+--- @param tiles table<integer, LibNavMesh.CompiledTile> Map tiles by tile index.
+--- @param tileIndex integer Tile the sample is counted from.
+--- @param sampleX integer Sample X, from the tile's corner.
+--- @param sampleZ integer Sample Z, from the tile's corner.
+--- @return integer? leafKey Triangle leaf, or nil when the sample's tile is not registered.
+--- @return number worldX Sample center on the vertical-on-map axis, by the sample's own tile, whose origin can be a hair off the other's.
+--- @return number worldY Sample center on the horizontal-on-map axis.
+function Surface.GetSampleLeaf(tiles, tileIndex, sampleX, sampleZ)
+    -- Increasing grid X is decreasing tileY; increasing grid Z is decreasing tileX.
+    local localX, localZ = sampleX % SURFACE.SAMPLES_PER_TILE, sampleZ % SURFACE.SAMPLES_PER_TILE
+    tileIndex = tileIndex - (sampleX - localX) / SURFACE.SAMPLES_PER_TILE * WORLD_TILES_PER_AXIS - (sampleZ - localZ) / SURFACE.SAMPLES_PER_TILE
+    local tile = tiles[tileIndex]
+    if not tile then
+        return nil, 0, 0
+    end
+    local side = SURFACE.SAMPLES_PER_CELL
+    local _, leafX, leafZ, size = GetAdaptiveCell(tile, (localX - localX % side) / side, (localZ - localZ % side) / side)
+
+    -- As in SURFACE.SAMPLE_TRIANGLE, a sample on a diagonal belongs to the lower type.
+    local x, z = localX + 0.5 - (leafX + size / 2) * side, localZ + 0.5 - (leafZ + size / 2) * side
+    local absX, absZ = x < 0 and -x or x, z < 0 and -z or z
+    local triangleType = x >= absZ and 0 or z >= absX and 1 or -x >= absZ and 2 or 3
+    return tileIndex * TILE_TRIANGLE_SLOTS + triangleType * TILE_TRIANGLES_PER_TYPE + leafZ * TILE_CELLS_PER_AXIS + leafX,
+        tile.originZ + (localZ + 0.5) * SURFACE.STEP, tile.originX + (localX + 0.5) * SURFACE.STEP
+end
+
+--- Return the samples of a slide's ends, counted from the corner of its tile.
+--- @param tiles table<integer, LibNavMesh.CompiledTile> Map tiles by tile index.
+--- @param portalKey integer Slide portal key.
+--- @return integer? tileIndex Tile the slide starts on, or nil when no registered tile holds it.
+--- @return integer mouthX Sample X it starts from.
+--- @return integer mouthZ Sample Z it starts from.
+--- @return integer landingX Sample X it lands on, possibly past the tile's edge.
+--- @return integer landingZ Sample Z it lands on.
+--- @return number drop Yards it falls.
+function Surface.ReadSlide(tiles, portalKey)
+    local rest = portalKey - SLIDE.PORTAL_BASE
+    local tileRest = rest % SLIDE.TILE_SLOTS
+    local tileIndex = (rest - tileRest) / SLIDE.TILE_SLOTS
+    local index = tileRest % SLIDE.CLUSTER_SLOTS
+    local localCluster = (tileRest - index) / SLIDE.CLUSTER_SLOTS
+    local data = tiles[tileIndex] and tiles[tileIndex].slides
+    if not data then
+        return nil, 0, 0, 0, 0, 0
+    end
+
+    -- Two uint24: the mouth within its cluster and the drop's low 6 bits, then the landing's offset + 256 and the drop's high 6 bits.
+    local offset = SLIDE.HEADER_BYTES + (ReadUInt16(data, localCluster * 2) + index) * SLIDE.BYTES
+    local byte1, byte2, byte3, byte4, byte5, byte6 = byte(data, offset + 1, offset + 6)
+    local mouth, landing = byte1 + byte2 * 256 + byte3 * 65536, byte4 + byte5 * 256 + byte6 * 65536
+    local samples = SLIDE.CLUSTER_SAMPLES
+    local mouthX, offsetX = mouth % samples, landing % samples
+    mouth, landing = (mouth - mouthX) / samples, (landing - offsetX) / samples
+    local mouthZ, offsetZ = mouth % samples, landing % samples
+    local drop = ((mouth - mouthZ) / samples + (landing - offsetZ) / samples * 64) / SLIDE.DROP_SCALE
+    local clusterX = localCluster % CLUSTERS_PER_AXIS
+    mouthX, mouthZ = mouthX + clusterX * samples, mouthZ + (localCluster - clusterX) / CLUSTERS_PER_AXIS * samples
+    return tileIndex, mouthX, mouthZ, mouthX + offsetX - 256, mouthZ + offsetZ - 256, drop
+end
+
+--- Register a slide with the query, if its fall is allowed.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param portalKey integer Slide portal key.
+--- @return boolean known Whether the slide can be taken.
+function Surface.RegisterSlide(context, portalKey)
+    if context.portalB[portalKey] then
+        return true
+    end
+    local tiles = context.tiles
+    local tileIndex, mouthX, mouthZ, landingX, landingZ, drop = Surface.ReadSlide(tiles, portalKey)
+    if not tileIndex or drop >= context.maxFallHeight then
+        return false
+    end
+    local leafA, startX, startY = Surface.GetSampleLeaf(tiles, tileIndex, mouthX, mouthZ)
+    local leafB, endX, endY = Surface.GetSampleLeaf(tiles, tileIndex, landingX, landingZ)
+    if not leafA or not leafB then
+        return false
+    end
+    local deltaX, deltaY = endX - startX, endY - startY
+    context.slideX[portalKey], context.slideY[portalKey] = startX, startY
+    context.portalX[portalKey], context.portalY[portalKey] = endX, endY
+    context.slideCost[portalKey] = sqrt(deltaX * deltaX + deltaY * deltaY) * context.paces[TRIANGLE_WALKABLE]
+    context.portalA[portalKey], context.portalB[portalKey] = leafA, leafB * PORTAL_SIDE_SLOTS
+    local slidesFrom, slidesTo = context.slidesFrom, context.slidesTo
+    local from, to = slidesFrom[leafA], slidesTo[leafB]
+    if from then
+        from[#from + 1] = portalKey
+    else
+        slidesFrom[leafA] = { portalKey }
+    end
+    if to then
+        to[#to + 1] = portalKey
+    else
+        slidesTo[leafB] = { portalKey }
+    end
+    return true
+end
+
+--- Register every allowed slide that starts in a cluster, once per query.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param cluster integer Global cluster index.
+function Surface.LoadSlides(context, cluster)
+    if context.slideClusters[cluster] then
+        return
+    end
+    context.slideClusters[cluster] = true
+    local localCluster = cluster % CLUSTERS_PER_TILE
+    local tileIndex = (cluster - localCluster) / CLUSTERS_PER_TILE
+    local tile = context.tiles[tileIndex]
+    local data = tile and tile.slides
+    if not data then
+        return
+    end
+    local first = ReadUInt16(data, localCluster * 2)
+    local last = localCluster < CLUSTERS_PER_TILE - 1 and ReadUInt16(data, localCluster * 2 + 2) or (#data - SLIDE.HEADER_BYTES) / SLIDE.BYTES
+    local firstKey = SLIDE.PORTAL_BASE + tileIndex * SLIDE.TILE_SLOTS + localCluster * SLIDE.CLUSTER_SLOTS
+    for portalKey = firstKey, firstKey + last - first - 1 do
+        Surface.RegisterSlide(context, portalKey)
+    end
+end
+
+--- Register every allowed slide that starts or lands in a cluster, for a reverse search. A slide from another cluster is an entrance.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param cluster integer Global cluster index.
+function Surface.LoadIncomingSlides(context, cluster)
+    Surface.LoadSlides(context, cluster)
+    local block = GetClusterBlock(context.tiles, cluster)
+    for index = 1, block and #block.keys or 0 do
+        if block.keys[index] >= SLIDE.PORTAL_BASE then
+            Surface.RegisterSlide(context, block.keys[index])
+        end
+    end
 end
 
 --- Find the sequence of cluster entrances from the origin to the destination over the precomputed cluster graph.
@@ -3377,6 +3404,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     local destinationX, destinationY = destination.worldX, destination.worldY
     local portalX, portalY = context.portalX, context.portalY
     local entranceClusterA, entranceClusterB = context.entranceClusterA, context.entranceClusterB
+    local fallTier = context.fallTier
     -- Seconds per stored unit of an edge's first length, by edge mode, and of the swum and deep lengths after it in a mixed cluster.
     local fastestPace, paces = context.fastestPace, context.paces
     local groundScale, swimScale, deepScale = paces[1] * CLUSTER_COST_SCALE, paces[2] * CLUSTER_COST_SCALE, paces[3] * CLUSTER_COST_SCALE
@@ -3437,7 +3465,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
             if current == FIND_PATH_ORIGIN then
                 local block = GetClusterBlock(tiles, originCluster)
                 if block then
-                    local inHub = avoidHubs and GetClusterBlockInHub(block)
+                    local inHub = avoidHubs and GetClusterBlockInHub(block, fallTier)
                     for index = 1, #block.keys do
                         local cost = fromOrigin[block.keys[index]]
                         if cost and not (inHub and inHub[index]) then
@@ -3471,11 +3499,14 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                     local index = block and block.indexOf[current]
                     if block and index then
                         local data, keys = block.data, block.keys
-                        local inHub = avoidHubs and GetClusterBlockInHub(block)
+                        local inHub = avoidHubs and GetClusterBlockInHub(block, fallTier)
                         local offset = block.rows[index]
-                        local countLow, countHigh = byte(data, offset + 1, offset + 2)
+                        local countBytes = block.countBytes
+                        local countOffset = countBytes > 2 and offset + fallTier * 2 or offset
+                        local countLow, countHigh = byte(data, countOffset + 1, countOffset + 2)
                         local edgeBytes, edgeScale = CLUSTER_EDGE_BYTES[block.mode], edgeScales[block.mode]
-                        for edgeOffset = offset + 2, offset + (countLow + countHigh * 256) * edgeBytes + 1, edgeBytes do
+                        offset = offset + countBytes
+                        for edgeOffset = offset, offset + (countLow + countHigh * 256) * edgeBytes - 1, edgeBytes do
                             -- The low 9 bits are the target index and the high 15 bits the first length; several edges may share a target.
                             local low, middle, high = byte(data, edgeOffset + 1, edgeOffset + 3)
                             local middleBit = middle % 2
@@ -3563,7 +3594,7 @@ local function GetTileAtWorldPosition(tiles, worldX, worldY)
     return tiles[tileY * WORLD_TILES_PER_AXIS + tileX]
 end
 
---- Test whether walking a straight segment stays on present terrain and never climbs a steep triangle.
+--- Test whether walking a straight segment stays on present terrain that is not steep.
 --- The walk visits each leaf the segment crosses and splits it at the leaf's diagonals, so the cost follows the mesh resolution.
 --- @param context LibNavMesh.SearchContext Query state, whose leaves cache the triangles checked.
 --- @param startX number Segment start on the vertical-on-map axis.
@@ -3752,7 +3783,6 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             pieceStart = pieceStop
             local x, z = offsetX + middle * slopeX, offsetZ + middle * slopeZ
             -- Triangle types 0 to 3 lie toward +x, +z, -x and -z of the leaf center; a piece on a diagonal is checked against both triangles.
-            -- A steep leaf blocks a piece with any uphill component.
             local absX, absZ = x < 0 and -x or x, z < 0 and -z or z
             for triangleType = 0, 3 do
                 local inside
@@ -3771,8 +3801,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                     if leaf == nil then
                         leaf = GetSearchLeaf(context, leafKey)
                     end
-                    local gradientX = leaf and leaf[3]
-                    if not leaf or (gradientX and gradientX * deltaY + leaf[4] * deltaX > 0) then
+                    if not leaf then
                         return false
                     end
                     pace, paceKey = leaf[2], leafKey
@@ -3863,7 +3892,7 @@ function Surface.AddTravel(travel, code, yards)
         travel.deep = 0
     end
 
-    if code == TRIANGLE_WALKABLE or code >= TRIANGLE_STEEP_BASE then
+    if code == TRIANGLE_WALKABLE then
         travel.walked = travel.walked + yards
     else
         travel.swum = travel.swum + yards
@@ -3893,6 +3922,22 @@ function Surface.GetPaces(options)
     return { 1 / ground, swimPace, penalty * swimPace }, 1 / swim
 end
 
+--- Return the fall limit of a query and the fall tier of the cluster graph edges it may take.
+--- @param options LibNavMesh.PathOptions? Options given by the caller.
+--- @return number? maxFallHeight Yards below which a fall is allowed, or nil when the given value is invalid.
+--- @return integer fallTier Index in SLIDE.FALL_TIERS of the highest limit not above it.
+function Surface.GetFallLimit(options)
+    local maxFallHeight = options and options.maxFallHeight or SLIDE.DEFAULT_MAX_FALL
+    if not IsFiniteNumber(maxFallHeight) or maxFallHeight < SLIDE.FALL_TIERS[0] then
+        return nil, 0
+    end
+    local fallTier = 0
+    while fallTier < SLIDE.LAST_TIER and maxFallHeight >= SLIDE.FALL_TIERS[fallTier + 1] do
+        fallTier = fallTier + 1
+    end
+    return maxFallHeight, fallTier
+end
+
 --- A route point while the route is assembled, with the surfaces walked into and out of it.
 --- @class LibNavMesh.RoutePoint
 --- @field worldX number Position on the vertical-on-map axis.
@@ -3901,14 +3946,24 @@ end
 --- @field outSurface integer Surface walked out of the point.
 --- @field otherInSurface integer? At a link between two layer pieces, the piece that is not inSurface; a segment may reach the point on either.
 --- @field otherOutSurface integer? At a link between two layer pieces, the piece that is not outSurface; a segment may leave the point on either.
+--- @field slideTo LibNavMesh.RoutePoint? At the mouth of a slide, the point it lands on.
 
 --- Test whether a straight segment between two route points can be walked on one surface: the ground, or layer pieces joined by links.
+--- The segment of a slide, from its mouth to its landing, is allowed too.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param from LibNavMesh.RoutePoint Segment start.
 --- @param to LibNavMesh.RoutePoint Segment end.
 --- @return boolean walkable Whether the whole segment is allowed.
 --- @return number? cost Cost of walking it, in seconds, when it is allowed.
 function Surface.IsRouteSegmentWalkable(context, from, to)
+    if from.slideTo == to then
+        local deltaX, deltaY = to.worldX - from.worldX, to.worldY - from.worldY
+        local length = sqrt(deltaX * deltaX + deltaY * deltaY)
+        if context.travel then
+            Surface.AddTravel(context.travel, TRIANGLE_WALKABLE, length)
+        end
+        return true, length * context.paces[TRIANGLE_WALKABLE]
+    end
     local startSurface, endSurface = from.outSurface, to.inSurface
     if startSurface == 0 and endSurface == 0 then
         return IsSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY)
@@ -3932,7 +3987,7 @@ function Surface.IsRouteSegmentWalkable(context, from, to)
     return true, length * context.paces[TRIANGLE_WALKABLE]
 end
 
---- Return where a route passes a search node, and whether it lies on the ground.
+--- Return where a route passes a search node, and whether it lies on the ground. For a slide, that is its landing.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param node integer Registered portal key or endpoint pseudo-node key.
 --- @return number worldX Position on the vertical-on-map axis.
@@ -3943,13 +3998,13 @@ function Surface.GetNodePoint(context, node)
     if endpoint then
         return endpoint.worldX, endpoint.worldY, endpoint.leafKey < SURFACE.PIECE_LEAF_BASE
     elseif node >= SURFACE.LINK_PORTAL_BASE then
-        return context.portalX[node], context.portalY[node], false
+        return context.portalX[node], context.portalY[node], node >= SLIDE.PORTAL_BASE
     end
     local worldX, worldY = Surface.GetPortalCrossing(context, node)
     return worldX, worldY, true
 end
 
---- Return the two leaves a search node joins, with the samples next to its crossing.
+--- Return the two leaves a search node joins, with the samples next to its crossing. For a slide, those are its ends.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param node integer Registered portal key or endpoint pseudo-node key.
 --- @return integer leafA First leaf.
@@ -3960,6 +4015,10 @@ function Surface.GetNodeLeaves(context, node)
     local endpoint = context.endpoints[node]
     if endpoint then
         return endpoint.leafKey, nil, nil, nil
+    elseif node >= SLIDE.PORTAL_BASE then
+        local _, mouthX, mouthZ, landingX, landingZ = Surface.ReadSlide(context.tiles, node)
+        local side = SURFACE.SAMPLES_PER_CELL
+        return context.portalA[node], mouthZ % side * side + mouthX % side, context.portalB[node] / PORTAL_SIDE_SLOTS, landingZ % side * side + landingX % side
     end
     local _, _, sampleA, sampleB = Surface.GetPortalCrossing(context, node)
     local other = context.portalB[node]
@@ -3972,7 +4031,7 @@ function Surface.GetNodeLeaves(context, node)
 end
 
 --- Turn the search nodes of a route into route points, each with the surfaces on its two sides, and walk a hop that a straight
---- segment cannot over the samples of its leaf.
+--- segment cannot over the samples of its leaf. A slide becomes two points, its mouth and its landing.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param nodes integer[] Search nodes from the origin to the destination.
 --- @param directHops table<integer, boolean> Hops walked straight on the ground, by the index of their first node.
@@ -3980,6 +4039,7 @@ end
 function Surface.BuildRoute(context, nodes, directHops)
     local count = #nodes
     local points, leaves, samples = {}, {}, {}
+    local mouths = {} --- @type table<integer, LibNavMesh.RoutePoint> Mouths of the slides, by node index; points holds their landings.
     for index = 1, count do
         local worldX, worldY = Surface.GetNodePoint(context, nodes[index])
         local leafA, sampleA, leafB, sampleB = Surface.GetNodeLeaves(context, nodes[index])
@@ -3989,18 +4049,22 @@ function Surface.BuildRoute(context, nodes, directHops)
         if leafB then
             samples[index][leafB] = sampleB
         end
+        if nodes[index] >= SLIDE.PORTAL_BASE then
+            mouths[index] = { worldX = context.slideX[nodes[index]], worldY = context.slideY[nodes[index]], inSurface = 0, outSurface = 0, slideTo = points[index] }
+        end
     end
 
-    -- A hop crosses the leaf its two nodes share; when both share two, the one the route did not just cross.
+    -- A hop crosses the leaf its two nodes share; when both share two, the one the route did not just cross. A slide is left from the
+    -- leaf it lands on and reached on the one it starts on.
     local hopLeaves = {} --- @type table<integer, integer|false>
     local previous
     for index = 1, count - 1 do
         local hopLeaf = false
         if not directHops[index] then
             local here, there = leaves[index], leaves[index + 1]
-            for side = 1, 2 do
+            for side = mouths[index] and 2 or 1, 2 do
                 local leaf = here[side]
-                if leaf and (leaf == there[1] or leaf == there[2]) and (not hopLeaf or hopLeaf == previous) then
+                if leaf and (leaf == there[1] or (leaf == there[2] and not mouths[index + 1])) and (not hopLeaf or hopLeaf == previous) then
                     hopLeaf = leaf
                 end
             end
@@ -4024,7 +4088,7 @@ function Surface.BuildRoute(context, nodes, directHops)
 
     local route = { points[1] }
     for index = 1, count - 1 do
-        local from, to = points[index], points[index + 1]
+        local from, to = points[index], mouths[index + 1] or points[index + 1]
         local hopLeaf = hopLeaves[index]
         if hopLeaf and not Surface.IsRouteSegmentWalkable(context, from, to) then
             local walk = Surface.WalkLeaf(context, hopLeaf, from, to, samples[index][hopLeaf], samples[index + 1][hopLeaf])
@@ -4035,6 +4099,9 @@ function Surface.BuildRoute(context, nodes, directHops)
             end
         end
         route[#route + 1] = to
+        if to.slideTo then
+            route[#route + 1] = to.slideTo
+        end
     end
     return route
 end
@@ -4193,6 +4260,11 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
         return nil, "INVALID_ARGUMENT", "groundSpeed and swimSpeed must be positive numbers, and deepWaterPenalty at least 1"
     end
 
+    local maxFallHeight, fallTier = Surface.GetFallLimit(options)
+    if not maxFallHeight then
+        return nil, "INVALID_ARGUMENT", "maxFallHeight must be a number of at least 13"
+    end
+
     if origin.mapID ~= destination.mapID then
         return nil, "NO_COVERAGE", "cross-map pathfinding is not implemented"
     end
@@ -4228,6 +4300,14 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
         entranceClusterB = {},
         majorPieces = {},
         crossings = {},
+        maxFallHeight = maxFallHeight,
+        fallTier = fallTier,
+        slideClusters = {},
+        slideX = {},
+        slideY = {},
+        slideCost = {},
+        slidesFrom = {},
+        slidesTo = {},
         endpoints = {},
         destination = destination,
         paces = paces,
@@ -4268,7 +4348,9 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
     context.endpoints[FIND_PATH_DESTINATION] = { worldX = destination.worldX, worldY = destination.worldY, leafKey = destinationLeafKey }
     local hasOtherFloors = not originFloor and (originFloors or destinationFloors) -- False inside a retry, which tries one pair of floors.
     if hasOtherFloors then
-        options = { groundSpeed = 1 / paces[1], swimSpeed = 1 / swimPace, deepWaterPenalty = paces[3] / swimPace, snapRadius = snapRadius }
+        options = {
+            groundSpeed = 1 / paces[1], swimSpeed = 1 / swimPace, deepWaterPenalty = paces[3] / swimPace, snapRadius = snapRadius, maxFallHeight = maxFallHeight,
+        }
     end
     local originLeaf = GetSearchLeaf(context, originLeafKey)
     local destinationLeaf = GetSearchLeaf(context, destinationLeafKey)
@@ -4276,31 +4358,8 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
         return nil, "NO_PATH", "an endpoint triangle is absent or does not name a leaf"
     end
 
-    -- Inside one leaf, walk straight, or around a piece's gaps, unless that climbs a steep triangle; a route may still leave the leaf and descend back into it.
-    local direct = false
-    if originLeafKey == destinationLeafKey then
-        direct = not destinationLeaf[3] or Surface.IsLeafHopWalkable(context, originLeafKey, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
-    end
-
-    -- Cheaply reject a destination that no neighboring leaf may walk into, such as a steep peak.
-    if not direct then
-        CollectSearchPortals(context, destinationLeafKey, destinationLeaf) -- The first enumeration of the query, so the leaf has none yet.
-        local enterable = false
-        local first = destinationLeaf[5] --[[@as integer]]
-        for index = first, first + destinationLeaf[6] - 1 do
-            if not destinationLeaf[3] or Surface.IsLeafHopWalkable(context, destinationLeafKey, context.portalList[index], FIND_PATH_DESTINATION) then
-                enterable = true
-                break
-            end
-        end
-        if not enterable then
-            if hasOtherFloors then --- @cast options -nil
-                return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress, options,
-                    "no permitted walking transition enters the destination triangle")
-            end
-            return nil, "NO_PATH", "no permitted walking transition enters the destination triangle"
-        end
-    end
+    -- Inside one leaf, walk straight, or around a piece's gaps; a route may still leave a leaf of a slower class and return to it.
+    local direct = originLeafKey == destinationLeafKey
 
     local nodes --- @type integer[]?
     local directHops = {} --- @type table<integer, boolean> Hops walked straight on the ground, by the index of their first node.
@@ -4309,6 +4368,7 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
     elseif hierarchicalMaps[origin.mapID] then
         local originCluster, destinationCluster = originLeaf[1], destinationLeaf[1]
         local fromOrigin = SearchPortalGraph(context, originCluster, false, FIND_PATH_ORIGIN)
+        Surface.LoadIncomingSlides(context, destinationCluster)
         local toDestination = SearchPortalGraph(context, destinationCluster, true, FIND_PATH_DESTINATION)
         if direct then
             -- Straight across a leaf of a slower class, such as a lake, competes with the ways around it.
@@ -4332,18 +4392,28 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
             if originBlock then
                 for index = 1, #originBlock.keys do
                     if fromOrigin[originBlock.keys[index]] then
-                        originReaches = UnionHubMasks(originReaches, (GetClusterBlockHubMasks(originBlock, index)))
+                        originReaches = UnionHubMasks(originReaches, (GetClusterBlockHubMasks(originBlock, index, fallTier)))
                     end
                 end
             end
+            local enterable = false
             local destinationBlock = GetClusterBlock(tiles, destinationCluster)
             if destinationBlock then
                 for index = 1, #destinationBlock.keys do
                     if toDestination[destinationBlock.keys[index]] then
-                        local _, reachedBy = GetClusterBlockHubMasks(destinationBlock, index)
+                        enterable = true
+                        local _, reachedBy = GetClusterBlockHubMasks(destinationBlock, index, fallTier)
                         destinationReachedBy = UnionHubMasks(destinationReachedBy, reachedBy)
                     end
                 end
+            end
+            if not enterable then
+                -- Nothing leads to the destination from outside its cluster, such as to a ledge, or from the origin inside it.
+                if hasOtherFloors then --- @cast options -nil
+                    return Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors, sliced, reportProgress, options,
+                        "no permitted walking route enters the destination's surroundings")
+                end
+                return nil, "NO_PATH", "no permitted walking route enters the destination's surroundings"
             end
             linked = HubMasksIntersect(originReaches, destinationReachedBy)
         end
@@ -4372,7 +4442,7 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
             local fromX, fromY, fromGround = Surface.GetNodePoint(context, from)
             local toX, toY, toGround = Surface.GetNodePoint(context, to)
             local straight = false
-            if fromGround and toGround then
+            if fromGround and toGround and to < SLIDE.PORTAL_BASE then
                 local walkable, segmentCost = IsSegmentWalkable(context, fromX, fromY, toX, toY)
                 if walkable then
                     local deltaX, deltaY = toX - fromX, toY - fromY
@@ -4425,7 +4495,7 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
 
     local route = SmoothPath(Surface.BuildRoute(context, nodes, directHops), context)
 
-    -- Never return a route that leaves the walkable surfaces or climbs a steep triangle.
+    -- Never return a route that leaves the walkable surfaces, other than down its slides.
     local path = {} --- @type LibNavMesh.Waypoints
     local travel = { walked = 0, swum = 0, deep = 0, longestDeep = 0 } --- @type LibNavMesh.RouteTravel
     context.travel = travel

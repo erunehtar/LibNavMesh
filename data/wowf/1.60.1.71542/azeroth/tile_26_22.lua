@@ -12,7 +12,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNp9yEEKQFAYxPF5n0OIlXcTp3gLbiE9kiRJkixc1BX8N7am+TU1paQGLSJ6DBgxYcaCFRt2HDhxISmcqsypzll0z8fk7tSCN4mlUvBc+s0LYKcRFg==",
+    clusterGraph = "eNp9yEEKQEAYxfE34xBiZS5h7RSz4CzW9haSJEmSJLmM6/jv7Obr/Xq9r5DUoceAERNmLFixYceBExduPIgyozIxqlIaTW701r/wtjJtbL2zEk0k73gpeB8yLR00",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

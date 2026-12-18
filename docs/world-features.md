@@ -21,7 +21,7 @@ Rules:
 - **A floor is walkable** when its surface slopes under 50°, it has the player's height of headroom up to the next surface, and no collision within the player's radius reaches into the band from step height to player height above it. The radius test is exact per sample rather than an erosion of the raster, which would move walls by up to a sample. Drops are not eroded: a player can stand at a ledge. The values are in [player-movement.md](player-movement.md).
 - **Terrain is a surface, not a solid,** so a cave or a buried interior under it keeps its headroom. Overlapping collision merges, so a rock embedded in the ground replaces the ground with its own top. Terrain counts as collision only for floors away from terrain level, such as a deck against a hillside.
 - **Merged tops keep the flags of every surface within step height of the highest,** as in Recast, so a steep edge does not hide the deck or tread it borders.
-- **Floors join within step height.** A floor within step height of the terrain is ground, and the terrain triangles' steep codes govern its slopes. Every other floor belongs to a layer piece, the part of a floor inside one cell, which is walkable by its own slope.
+- **Floors join within step height.** A floor within step height of the terrain is ground, and the terrain triangles' codes govern its slopes. Every other floor belongs to a layer piece, the part of a floor inside one cell, which is walkable by its own slope.
 - **Walls are exact.** A cell that objects only partly block stores which of its 256 samples a player can stand on. Coarser masks were rejected: on Azeroth, 8×8 masks would have blocked 26% more samples and 4×4 masks 76% more.
 - **The graph is conservative.** A ground triangle is one node, reached only through its largest walkable piece, so every path in the graph is a real path. Smaller pieces can be walked on, but a route cannot start there: such an endpoint snaps.
 
@@ -37,15 +37,22 @@ The terrain runs on under placed models, so a model with walls and a deck, such 
 
 A roofed pocket that a player could only drop into is dropped too, since no walk leads out. The compiler counts those beside a kept floor with room to fall: 13,174 on Azeroth, 55,388 on Kalimdor, 2,140 on map 2991. Among the largest are those behind the walls west of Stormwind and behind the Greymane Wall. Routes into them wait for [Jumps and Drops](#jumps-and-drops).
 
-### Steep Exceptions
+### Slides
 
-The search allows a move across a steep triangle when the line between the two portals' midpoints does not climb. Route assembly crosses at the portals' actual crossings, which move off the midpoint beside a ground mask, and must stay on the mask, so the two can disagree: about 1.4% of found routes once failed verification for this reason. Decided by the user (2026-12-14), in favor of exactness over size and with nothing loosened:
+Ground of 50 degrees or more cannot be walked in any direction. A player who steps onto it [slides](player-movement.md#sliding) down the steepest line, without control, and the whole way is one fall. The search once walked down and across such ground as if it were gentle, so routes led over deadly cliffs. Now steep ground is absent from the data, and the useful ways down it are stored as one-way slides with the height of the fall. Decided by the user (2026-12-18): the data keeps every fall a player can survive, and each query chooses its limit.
 
-- **The data stores the exceptions.** `tools/compiler/steep_exceptions.lua` runs the runtime's own hop test (`Surface.IsLeafHopWalkable`) on every directed pair of portals of every steep fine triangle that a ground mask or a layer link touches, and writes the pairs where it differs from the rule, in either direction. The cluster graph is built with them, and tiles store them in `steepExceptions`. They stay in Lua, so that the runtime's test exists once.
-- **Route assembly walks a hop as far as the rules allow,** over the leaf's samples where a straight segment fails, and every step passes the test that verification applies.
-- **Endpoints are tested exactly,** at query time, with the same hop test.
+- **Tracing.** From every edge where gentle ground meets a steep triangle that falls away from it, the compiler follows the steepest line down the terrain, in steps of 0.05 yd, to the first gentle ground. It does so from five points along the edge, since a player does not leave it at an exact spot, and keeps the slide only if all five land within 5 yd of the middle one. The largest of the five drops counts.
+- **Refused** are slides that drop 82 yd or more, which nobody survives, that meet an obstacle or a hole in the terrain, or that get stuck in a steep pit.
+- **Choosing.** Most edges of a cliff lead to the same place, so a slide is kept only when every other way from its mouth to its landing, over ground and the slides already kept, is longer than 1.25 times its length plus 10 yd. Lower falls are kept first, so a slide is never dropped in favor of a way that needs a higher fall. A slide that is the only way down always stays.
+- **Not covered:** slides that start from a layer piece, such as a bridge over a cliff, and slides down the steep sides of placed objects. Only a few were found at layer pieces.
 
-A layer link's crossing lies inside its ground triangle, and the layer walk ignores the first and last 0.003 yd of a segment, because tile origins are up to 0.0013 yd off the grid.
+| | Azeroth | Kalimdor | 2991 |
+| --- | --- | --- | --- |
+| Slides that land | 777,379 | 977,414 | 18,766 |
+| Kept, drop under 13 yd | 244,331 | 303,302 | 5,455 |
+| Kept, 13 to 30 yd | 94,416 | 117,701 | 2,477 |
+| Kept, 30 to 65 yd | 49,767 | 64,795 | 1,279 |
+| Kept, 65 to 82 yd | 6,830 | 10,486 | 191 |
 
 ### Overlapping Floors
 
@@ -55,13 +62,13 @@ Endpoints once took an optional height and tiles stored each layer piece's. It w
 
 ### Buried Cliffs
 
-Stairs and ramps often cover a cliff in the terrain. Where the cliff comes within step height of their floor, the floor counts as ground and takes the code of the terrain triangle below it, so a steep code there made the floor one-way. Found in game at the gateway before Zul'Gurub's stairs (worldX −11908 to −11924, worldY −1066). A steep triangle is coded walkable when the floor of placed objects covers it, under three conditions:
+Stairs and ramps often cover a cliff in the terrain. Where the cliff comes within step height of their floor, the floor counts as ground and takes the code of the terrain triangle below it, so a steep code there closes the floor. Found in game at the gateway before Zul'Gurub's stairs (worldX −11908 to −11924, worldY −1066). A steep triangle is coded walkable when the floor of placed objects covers it, under three conditions:
 
 - **Covered:** the floor lies above the terrain at every walkable sample of the triangle, none of them swum.
 - **Gentle:** the plane fitted to the floor's heights is under the slope limit. The heightfield's flags cannot tell, since the terrain's floor is always flagged walkable and merged floors share their flags.
 - **Even:** no sample's floor is more than step height from a walkable neighboring sample's, within the tile.
 
-This recodes 1,788 triangles on Azeroth, 2,197 on Kalimdor and 46 on map 2991. Not solved: a triangle that is only partly covered, such as at the side of a staircase, stays steep over its whole area, so a floor may still be one-way there (41,946 on Azeroth).
+This recodes 1,788 triangles on Azeroth, 2,197 on Kalimdor and 46 on map 2991. Not solved: a triangle that is only partly covered, such as at the side of a staircase, stays steep over its whole area, so a floor may still be closed there (41,946 on Azeroth).
 
 ### Known Places
 
@@ -101,7 +108,7 @@ Decided by the user (2026-12-14 and 2026-12-15):
 - **Classes.** A triangle takes the class most of its walkable samples have. A block of cells wholly of one water class merges whatever its bed.
 - **Gaps and hazards.** Samples where water ends more than step height above its neighbor, as at a waterfall, are masked out, as are samples under a hazard.
 - **Entrances** of the cluster graph join only border portals with the same classes on both sides. Edges are searched at run-to-swim ratios of 0.75, 1.48 and 3.0 and deep water penalties of 1.5, 4 and 10.
-- **Steep shores trap swimmers.** A shore triangle that is steep and partly dry keeps its steep code: a route can slide into the water there but not climb out. Of 400 random pairs from water to ground 10 to 60 yd away, 22 on map 2991 and 53 on Azeroth had a way in and none out. Most of those shores really are too steep; about a third are low enough to jump out, which waits for [Jumps and Drops](#jumps-and-drops).
+- **Steep shores trap swimmers.** A shore triangle that is steep and partly dry stays steep: a route can [slide](#slides) into the water there but not climb out. Of 400 random pairs from water to ground 10 to 60 yd away, 22 on map 2991 and 53 on Azeroth had a way in and none out. Most of those shores really are too steep; about a third are low enough to jump out, which waits for [Jumps and Drops](#jumps-and-drops).
 - **Diving is not modeled.** Water whose surface is blocked by collision is closed, although about four fifths of it leaves room to swim under.
 
 Routes that swim take 0.5 to 1.0% longer than the best one in the mean, and 13% at most, against the flat portal search on map 2991.
@@ -120,14 +127,13 @@ Lava is compiled as blocking (decided 2026-12-13). Making it a choice per query 
 
 ## Jumps and Drops
 
-Players can jump over low, thin obstacles such as fences, jump up ledges and oversized stairs that are too high to walk up, and drop down from any height, taking fall damage past some height. Going down steep terrain is such a drop too: the player [slides](player-movement.md#sliding), which the search does not know yet. A route that uses these is shorter, and without them some places are unreachable on the data even though players reach them easily.
+Players can jump over low, thin obstacles such as fences, jump up ledges and oversized stairs that are too high to walk up, and drop down from any height, taking fall damage past some height. Drops down steep terrain are done, as [slides](#slides). A route that uses these is shorter, and without them some places are unreachable on the data even though players reach them easily.
 
-The rules, which have the same shape as the steep rule, are in [player-movement.md](player-movement.md#rules), with the measured and reference values for jump height, reach and fall damage. What the implementation can build on:
+The rules are in [player-movement.md](player-movement.md#rules), with the measured and reference values for jump height, reach and fall damage. What the implementation can build on:
 
-- **The search already handles one-way moves:** steep triangles are directional, and the cluster graph's edges and hub masks are directed. A ledge or drop can be a one-way link between neighboring leaves or layers; a jumpable obstacle could be a cell class that a segment may cross only if its length through such cells fits in a jump.
+- **The search already handles one-way falls:** a drop off a ledge can be stored as a slide is, with its height, and falls under the same limit; a jumpable obstacle could be a cell class that a segment may cross only if its length through such cells fits in a jump.
 - **The heightfield holds the heights these rules need:** obstacle tops above the floors on either side, and the difference between neighboring floors. Tiles store no heights, so the compiler has to derive the links.
 - **Jumps and drops should cost more time** than walking the same distance, so that routes do not use them for trivial gains.
-- **Drops up to 13 yd are safe for every character** and can be plain one-way moves. A height bucket per drop, about 2 bits, would let a query choose its limit from the character's perks and whether fall damage is acceptable.
 - **Route consumers may want jump and drop waypoints marked,** so that a guide can tell the player to jump.
 
 Jumps that rely on movement exploits, such as climbing steep slopes by repeated jumping, are out of scope. Values still to measure are listed in [player-movement.md](player-movement.md#still-to-measure).
@@ -142,5 +148,5 @@ Links can make a route cheaper than the straight line, which breaks the current 
 
 ## Backlog
 
-- **Cell view in game**: a debug command that draws the cells around the player on the world map, colored by kind (ground, water, steep, absent, layer), so a wrong route can be checked on the spot. It has to stay limited to a small area, since a zone holds far too many cells to draw.
+- **Cell view in game**: a debug command that draws the cells around the player on the world map, colored by kind (ground, water, absent, layer) and the slides, so a wrong route can be checked on the spot. It has to stay limited to a small area, since a zone holds far too many cells to draw.
 - **Path editor in game**: create paths on the world map and edit their waypoints freely. Such a path keeps the stops the user placed, and only the legs whose stops change are routed again. `snapRadius` and the waypoint functions are meant for it.

@@ -15,8 +15,6 @@ if (-not $DataRoot) {
 . (Join-Path $PSScriptRoot 'map_ids.ps1')
 $build = Join-Path $PSScriptRoot 'build'
 $compiler = Join-Path $build 'Release\navmesh_compile.exe'
-$lua = Join-Path $PSScriptRoot '..\lua51\bin\lua51.exe'
-$steepExceptionsTool = Join-Path $PSScriptRoot 'steep_exceptions.lua'
 
 function Write-Manifest([string] $Path, [string] $Element, [string[]] $Entries) {
     $lines = @('<Ui xmlns="http://www.blizzard.com/wow/ui/">')
@@ -118,26 +116,10 @@ $empty = 0
 foreach ($map in $maps) {
     $mapFolder = Join-Path (Join-Path $map.Product $map.Version) $map.Map
     $mapPath = Join-Path $DataRoot $mapFolder
-    $stagingPath = Join-Path (Join-Path $build 'staging') $mapFolder
     [System.IO.Directory]::CreateDirectory($mapPath) | Out-Null
-    if (Test-Path -LiteralPath $stagingPath) {
-        Remove-Item -LiteralPath $stagingPath -Recurse -Force
-    }
-    [System.IO.Directory]::CreateDirectory($stagingPath) | Out-Null
 
-    # The tiles are compiled without the cluster graph first. They show where the steep rule and route assembly disagree on
-    # steep triangles, and the graph is then built with those exceptions (see docs/navmesh-compiler.md).
     Write-Host "Compiling $($map.Product) $($map.Version) $($map.Map): $($map.Tiles.Count) tiles"
-    $scripts = Invoke-MapCompiler $map @('--map-input', (Split-Path -Parent $map.Tiles[0].FullName), '--map-output', $stagingPath)
-    Write-Manifest (Join-Path $stagingPath 'tiles.xml') 'Script' $scripts
-    $exceptions = Join-Path $build "steep_exceptions_$($map.Product)_$($map.Version)_$($map.Map).txt"
-    Write-Host "Finding steep exceptions of $($map.Map)"
-    & $lua $steepExceptionsTool $stagingPath $map.MapID $exceptions | ForEach-Object { Write-Host "  $_" }
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to find the steep exceptions of $($map.Map) (exit $LASTEXITCODE)."
-    }
-    Write-Host "Building the cluster graph of $($map.Map)"
-    $scripts = Invoke-MapCompiler $map @('--graph-input', $stagingPath, '--map-output', $mapPath, '--steep-exceptions', $exceptions)
+    $scripts = Invoke-MapCompiler $map @('--map-input', (Split-Path -Parent $map.Tiles[0].FullName), '--map-output', $mapPath)
     $empty += $map.Tiles.Count - $scripts.Count
     $total += $scripts.Count
     $manifests += [PSCustomObject]@{

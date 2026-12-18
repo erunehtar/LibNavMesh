@@ -3,7 +3,7 @@
 -- Origins are uniform over random registered tiles; each destination lies at a random bearing up to the radius away.
 -- The queries are split among one process per logical processor, so the search time printed, the sum over the queries, is not
 -- comparable with measure.lua.
--- usage: lua tools\benchmarks\sweep.lua <data-map-dir> <map-id> [count] [seed] [radius]
+-- usage: lua tools\benchmarks\sweep.lua <data-map-dir> <map-id> [count] [seed] [radius] [maxFallHeight]
 local assert = assert
 local clock = os.clock
 local ceil = math.ceil
@@ -21,7 +21,7 @@ local sin = math.sin
 local sort = table.sort
 local tonumber = tonumber
 
-local USAGE = "usage: sweep.lua <data-map-dir> <map-id> [count] [seed] [radius]"
+local USAGE = "usage: sweep.lua <data-map-dir> <map-id> [count] [seed] [radius] [maxFallHeight]"
 local TILE_SIZE = 1600 / 3 -- Yards per side of a map tile.
 local WORLD_TILE_CENTER = 32 -- Tile coordinate of the world origin.
 local QUERIES_PER_ITEM = 5 -- Consecutive queries a worker process takes at a time.
@@ -34,6 +34,7 @@ local mapID = assert(tonumber(arg[2]), USAGE)
 local count = tonumber(arg[3]) or 2000
 local seed = tonumber(arg[4]) or 11
 local radius = tonumber(arg[5]) or 600
+local options = { maxFallHeight = tonumber(arg[6]) } -- Empty, for the default limit, when not given.
 
 local itemCount = ceil(count / QUERIES_PER_ITEM)
 
@@ -69,7 +70,7 @@ local function RunQueries()
         for index = (item - 1) * QUERIES_PER_ITEM + 1, min(item * QUERIES_PER_ITEM, count) do
             local origin, destination = queries[index].origin, queries[index].destination
             local start = clock()
-            local path, code, message = core(origin, destination, nil, false)
+            local path, code, message = core(origin, destination, options, false)
             local milliseconds = (clock() - start) * 1000
             local outcome = path and "path" or code .. ": " .. message:gsub("%d+", "N")
             lines[#lines + 1] = format("%d\t%.3f\t%s\t%.3f %.3f %.3f %.3f", index, milliseconds, outcome,

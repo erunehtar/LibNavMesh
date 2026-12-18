@@ -47,16 +47,8 @@ assert(library.RegisterTile(steep))
 assert(library.RegisterTile(steep))
 local left = point(1, 1 / 3, 1)
 local right = point(1, 5 / 3, 1)
-expectPath(left, right, false)
-expectPath(right, left, true)
-local downhill = assert(library.FindPath(point(1, 1.6, 1), point(1, 0.4, 1)))
-local downhillWaypoints = assert(library.GetPathWaypoints(downhill))
-for index = 2, #downhillWaypoints do
-    assert(downhillWaypoints[index].worldY <= downhillWaypoints[index - 1].worldY)
-end
-expectPath(point(1, 1.4, 0.9), point(1, 1.6, 0.9), false)
-expectPath(point(1, 1.6, 0.9), point(1, 1.4, 0.9), true)
-expectPath(point(1, 1.6, 0.9), point(1, 1.6, 1.1), true)
+expectPath(left, right, false) -- Nobody can stand on ground this steep, so neither endpoint has ground near it.
+expectPath(right, left, false)
 
 assert(library.RegisterTile(makeTile(2, 49.99, allTriangles)))
 expectPath(point(2, 1 / 3, 1), point(2, 5 / 3, 1), true)
@@ -64,11 +56,11 @@ expectPath(point(2, 1 / 3, 1), point(2, 5 / 3, 1), true)
 local boundaryScale = math.tan(math.rad(50)) * gridStep / 10000
 assert(library.RegisterTile(makeTile(8, 50, allTriangles, false, nil, boundaryScale)))
 expectPath(point(8, 1 / 3, 1), point(8, 5 / 3, 1), false) -- Exactly 50 degrees already blocks.
-expectPath(point(8, 5 / 3, 1), point(8, 1 / 3, 1), true)
+expectPath(point(8, 5 / 3, 1), point(8, 1 / 3, 1), false)
 
 assert(library.RegisterTile(makeTile(7, 50.01, allTriangles)))
 expectPath(point(7, 1 / 3, 1), point(7, 5 / 3, 1), false)
-expectPath(point(7, 5 / 3, 1), point(7, 1 / 3, 1), true)
+expectPath(point(7, 5 / 3, 1), point(7, 1 / 3, 1), false)
 
 assert(library.RegisterTile(makeTile(3, 0, { 0, 32768 })))
 expectPath(point(3, 1 / 3, 1), point(3, 5 / 3, 1), false)
@@ -303,27 +295,16 @@ while update do
 end
 assert(corridorFinished)
 
-local isolated = makeTile(21, 0, "all", false, function(gridX, gridZ)
-    if gridX == 11 and gridZ == 11 then
-        return 4
-    end
-    return 0
-end)
+local isolated = makeTile(21, 0, { triangleID(0, 0, 0), triangleID(0, 5, 5) })
 assert(library.RegisterTile(isolated))
 local isolatedCode, isolatedMessage
-library.FindPathAsync(point(21, 1, 1), point(21, 11, 11), function(result, errorCode, message)
+library.FindPathAsync(trianglePoint(21, 0, 0, 0), trianglePoint(21, 0, 5, 5), function(result, errorCode, message)
     assert(result == nil)
     isolatedCode, isolatedMessage = errorCode, message
 end)
 assert(update)
 update()
-assert(not update and isolatedCode == "NO_PATH" and isolatedMessage:find("transition enters", 1, true))
-
-local descending = makeTile(22, 0, { 0, 16384 }, false, function(gridX)
-    return 6 - math.tan(math.rad(51)) * math.min(gridX, 2) * gridStep
-end, 0.00011)
-assert(library.RegisterTile(descending))
-expectPath(point(22, 1.2, 1), point(22, 1.6, 1.8), true)
+assert(not update and isolatedCode == "NO_PATH" and isolatedMessage:find("connects the terrain triangles", 1, true))
 
 assert(library.RegisterTile(makeTile(23, 0, allTriangles, true)))
 -- A destination on a triangle absent for a missing height moves to the nearest present triangle.
@@ -381,7 +362,7 @@ local seamStart = 256 * gridStep
 assert(isSegmentWalkable(segmentContext(51), 100.6 * gridStep, seamEnd - 3, 100.6 * gridStep, seamStart))
 assert(not isSegmentWalkable(segmentContext(51), 100.6 * gridStep, seamEnd - 3, 100.6 * gridStep, seamStart + 1))
 
--- A segment along a seam touches both tiles, so a steep triangle on either side may block it.
+-- A segment along a seam touches both tiles, so a steep triangle on either side blocks it, both up and down.
 local function steepAlongSeam(firstGridX, lastGridX)
     return function(gridX, gridZ)
         local inside = gridX >= firstGridX and gridX <= lastGridX
@@ -395,7 +376,7 @@ assert(library.RegisterTile(makeSeamTile(53, 30, 0, steepAlongSeam(0, 2))))
 for _, mapID in ipairs({ 52, 53 }) do
     for _, seamLine in ipairs({ seamEnd, seamStart }) do
         assert(not isSegmentWalkable(segmentContext(mapID), 99 * gridStep, seamLine, 103 * gridStep, seamLine))
-        assert(isSegmentWalkable(segmentContext(mapID), 103 * gridStep, seamLine, 99 * gridStep, seamLine))
+        assert(not isSegmentWalkable(segmentContext(mapID), 103 * gridStep, seamLine, 99 * gridStep, seamLine))
     end
 end
 
@@ -417,22 +398,64 @@ local incomplete = makeTile(81, 0, "all", true)
 assert(library.RegisterTile(incomplete))
 assert(library.FindPath(point(81, 1.5 - 0.00000001, 0.5 - 0.00000001), point(81, 20, 20)))
 
--- Origin and destination share a steep triangle, and the direct move climbs it, but a route leaves it downhill, climbs a ramp
--- onto the plateau above the cliff, and walks back down into the triangle.
+-- A plateau 5 yards up, with a cliff between grid X 21 and 22 that a ramp far along grid Z goes around. A slide leads down the
+-- cliff at grid Z 21: it is taken downhill only, and only where its fall is shorter than the limit.
 local function plateauHeight(gridX, gridZ)
-    if gridX < 22 then
-        return 0
-    end
-    return math.max(0, 5 - math.max(0, gridZ - 60) * gridStep * 0.25)
+    return gridX < 22 and 0 or math.max(0, 5 - math.max(0, gridZ - 60) * gridStep * 0.25)
 end
-local plateau = makeTile(82, 0, "all", false, plateauHeight)
-assert(library.RegisterTile(plateau))
-local cliffOrigin, cliffDestination = point(82, 21.6, 21), point(82, 21.9, 21)
-local detour = assert(library.FindPath(cliffOrigin, cliffDestination))
-assert(#assert(library.GetPathWaypoints(detour)) > 2)
-assert(library.FindPath(cliffDestination, cliffOrigin))
--- From the cliff's foot every way out of the triangle climbs it, so no route exists.
-expectPath(point(82, 21.2, 21), cliffDestination, false)
+local function routeLength(route)
+    local length = 0
+    for index = 2, #route do
+        length = length + math.sqrt((route[index].worldX - route[index - 1].worldX) ^ 2 + (route[index].worldY - route[index - 1].worldY) ^ 2)
+    end
+    return length
+end
+local function plateauTile(mapID, heightAt, drop)
+    return support.buildTile({ mapID = mapID, heightAt = heightAt, slides = drop and { { mouthX = 178, mouthZ = 168, landingX = 157, landingZ = 168, drop = drop } } })
+end
+local function slideLength(mapID, options)
+    local found = library.FindPath(point(mapID, 30, 21), point(mapID, 10, 21), options)
+    return found and routeLength(assert(library.GetPathWaypoints(found))), found
+end
+assert(library.RegisterTile(plateauTile(82, plateauHeight, 5)))
+local slideDistance, slidePath = slideLength(82)
+assert(slideDistance < 20.1 * gridStep and math.abs(library.GetPathTime(slidePath) - slideDistance / 7) < 0.001)
+local climb = assert(library.FindPath(point(82, 10, 21), point(82, 30, 21)))
+assert(routeLength(assert(library.GetPathWaypoints(climb))) > 60 * gridStep)
+-- An endpoint on the cliff moves to the nearest ground.
+local cliffRoute = assert(library.GetPathWaypoints(assert(library.FindPath(point(82, 10, 21), point(82, 21.3, 21)))))
+assert(math.abs(cliffRoute[#cliffRoute].worldY - 21 * gridStep) < 0.05)
+
+-- Every fall must be shorter than the limit, not equal to it: 13 yards unless the options say more.
+for index, case in ipairs({ { 12.96, 13, true }, { 13, 13, false }, { 13, 13.05, true }, { 29.96, 30, true }, { 30, 30, false }, { 81.96, 82, true }, { 64, 40, false } }) do
+    local mapID, drop, limit, taken = 120 + index, case[1], case[2], case[3]
+    assert(library.RegisterTile(plateauTile(mapID, plateauHeight, drop)))
+    assert((slideLength(mapID, { maxFallHeight = limit }) < 21 * gridStep) == taken, "slide of " .. drop .. " yd under a limit of " .. limit)
+    assert((slideLength(mapID) < 21 * gridStep) == (drop < 13))
+end
+
+-- Where the slide is the only way down, there is no way up, and none down under a lower limit.
+assert(library.RegisterTile(plateauTile(130, function(gridX) return gridX < 22 and 0 or 5 end, 20)))
+assert(slideLength(130, { maxFallHeight = 30 }))
+assert(not slideLength(130))
+expectPath(point(130, 10, 21), point(130, 30, 21), false)
+
+-- A slide may land on the neighboring tile.
+local seamSlide = support.buildTile({
+    mapID = 131, tileY = 31, slides = { { mouthX = 2028, mouthZ = 168, landingX = 2051, landingZ = 168, drop = 5 } },
+    heightAt = function(gridX) return gridX <= 254 and 5 or 0 end,
+})
+assert(library.RegisterTile(seamSlide))
+assert(library.RegisterTile(makeSeamTile(131, 30, 0)))
+local seamRoute = assert(library.GetPathWaypoints(assert(library.FindPath(point(131, 240, 21), point(131, 270, 21)))))
+assert(#seamRoute == 4 and routeLength(seamRoute) < 30.1 * gridStep)
+expectPath(point(131, 270, 21), point(131, 240, 21), false)
+
+-- Identical tiles must have the same slides, and the field must hold whole records.
+assert(not library.RegisterTile(plateauTile(82, plateauHeight, 6)))
+local raggedSlides = plateauTile(132, plateauHeight, 5)
+raggedSlides.slides = raggedSlides.slides .. "\0"
+assert(not library.RegisterTile(raggedSlides))
 
 -- An endpoint off present terrain, as inside carved triangles, snaps to the nearest present triangle within range.
 local function holeTile(mapID, tileY, firstCellX, lastCellX, firstCellZ, lastCellZ)
@@ -601,7 +624,8 @@ assert(near(crossedDeep, lakeSpan / 7, 0.05) and near(crossed, span / 7, 0.01) a
 local forced, forcedDeep = travel(103, walkSpeeds, 36, 110, 64, 110)
 assert(near(forcedDeep, lakeSpan / walkSpeeds.swimSpeed, 0.05) and near(forced, (span - lakeSpan) / 7 + lakeSpan / walkSpeeds.swimSpeed, 0.05))
 -- Invalid options and handles are refused.
-for _, speeds in ipairs({ 7, { groundSpeed = 0 }, { swimSpeed = -1 }, { swimSpeed = "fast" }, { groundSpeed = math.huge }, { deepWaterPenalty = 0.5 }, { snapRadius = -1 }, { snapRadius = "far" } }) do
+for _, speeds in ipairs({ 7, { groundSpeed = 0 }, { swimSpeed = -1 }, { swimSpeed = "fast" }, { groundSpeed = math.huge }, { deepWaterPenalty = 0.5 }, { snapRadius = -1 }, { snapRadius = "far" },
+    { maxFallHeight = 12.9 }, { maxFallHeight = "far" }, { maxFallHeight = math.huge } }) do
     local refused, refusedCode = library.FindPath(point(100, 36, 35), point(100, 64, 35), speeds)
     assert(refused == nil and refusedCode == "INVALID_ARGUMENT")
 end

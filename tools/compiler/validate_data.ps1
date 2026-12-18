@@ -1,5 +1,5 @@
-# Check every map of one compiled build: the test suites once, then per map the tile validation, the steep exceptions and a sweep
-# of random queries. A failed check does not stop the others; the exit code is 1 if any failed.
+# Check every map of one compiled build: the test suites once, then per map the tile validation and a sweep of random
+# queries. A failed check does not stop the others; the exit code is 1 if any failed.
 param(
     [Parameter(Mandatory = $true)]
     [string] $Product,
@@ -17,7 +17,6 @@ $repository = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $lua = Join-Path $repository 'tools\lua51\bin\lua51.exe'
 $testSuites = Join-Path $repository 'tests\run.lua'
 $validateMap = Join-Path $repository 'tests\validate_map.lua'
-$steepExceptions = Join-Path $PSScriptRoot 'steep_exceptions.lua'
 $sweep = Join-Path $repository 'tools\benchmarks\sweep.lua'
 . (Join-Path $PSScriptRoot 'map_ids.ps1')
 
@@ -74,12 +73,9 @@ $results = @(
         }
         catch {
             Write-Host "${name}: $_"
-            foreach ($check in 'Steep exceptions', 'Sweep') {
-                [PSCustomObject]@{ Map = $name; Check = $check; Result = 'FAIL'; Milliseconds = 0 }
-            }
+            [PSCustomObject]@{ Map = $name; Check = 'Sweep'; Result = 'FAIL'; Milliseconds = 0 }
             continue
         }
-        Invoke-Check $name 'Steep exceptions' @($steepExceptions, $map.FullName, $mapID)
         Invoke-Check $name 'Sweep' @($sweep, $map.FullName, $mapID, $sweepQueries, $sweepSeed, $sweepRadius)
     }
 )

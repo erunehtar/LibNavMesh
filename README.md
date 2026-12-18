@@ -58,8 +58,11 @@ Every field of the optional `options` table is optional too:
 | `swimSpeed` | Swim speed, in yards per second | The player's current swim speed |
 | `deepWaterPenalty` | How many times more than other water the search counts deep water, where the player fatigues; at least 1 | 4 |
 | `snapRadius` | How far, in yards, an endpoint off walkable ground may move to reach it; 0 never moves it | 40 |
+| `maxFallHeight` | Fall limit, in yards: a route slides down a steep slope only where the fall is shorter than this; at least 13 | 13 |
 
 The speeds are read when the search starts, so mounts, forms and buffs count.
+
+Falls shorter than 13 yards do no damage, or shorter than 30 with Safe Fall, or with Feline Grace in cat form. The library does not look for these abilities, so pass 30 for a character that has one. Falls from 65 yards kill a character at full health, or from 82 yards with one of them. The limit applies to each fall on its own: with a limit above the safe height, the damage of several falls on a route adds up, and the library does not add it for you.
 
 ### Errors
 
@@ -74,10 +77,10 @@ The speeds are read when the search starts, so mounts, forms and buffs count.
 ## What a route accounts for
 
 - **Time.** A route is the fastest the search finds at the given speeds, not the shortest. It swims when that is faster, and avoids deep water unless nothing else comes close, because fatigue kills after about a minute there. `GetPathTime` reports the longest stretch so that you can warn about it.
-- **Slopes.** Surfaces of 50 degrees or more are never climbed, but a route may go down or across them. The player slides there, and the fall is not accounted for yet.
+- **Slopes.** Nobody can walk on surfaces of 50 degrees or more. A route never climbs or crosses them, and goes down one only where the player slides to the bottom in a fall shorter than `maxFallHeight`.
 - **Objects.** Trees, fences, walls and buildings block the way, and their floors, stairs, bridges and ramps can be walked on. The data suits the largest player character, so every race fits.
 - **Floors.** A position has no height. Where floors overlap, an endpoint is on the ground, and on the floors above it only if the ground has no route.
-- **Endpoints off walkable ground,** for example inside a tree, move to the nearest walkable ground within `snapRadius`, and the route starts or ends there.
+- **Endpoints off walkable ground,** for example inside a tree or on a cliff, move to the nearest walkable ground within `snapRadius`, and the route starts or ends there.
 
 Every segment of a route is checked against these rules before it is returned.
 

@@ -1,16 +1,10 @@
 # Navmesh Compiler
 
-`tools/compiler/navmesh_compile.cpp` turns exported terrain, placed objects and water into Lua data files that register with LibNavMesh. Each tile file stores an adaptive cell layout, a walkability code for every triangle the layout keeps at full resolution, the exact shape of walls and extra floors where objects stand, and the tile's part of the map's cluster graph. Heights are used only inside the compiler. What the data models, and why, is in [world-features.md](world-features.md); terms such as leaf, cell map, portal and entrance are in the [glossary](glossary.md).
+`tools/compiler/navmesh_compile.cpp` turns exported terrain, placed objects and water into Lua data files that register with LibNavMesh. Each tile file stores an adaptive cell layout, a walkability code for every triangle the layout keeps at full resolution, the exact shape of walls and extra floors where objects stand, and the tile's part of the map's cluster graph. Heights are used only inside the compiler, which also traces where a player slides down steep ground. What the data models, and why, is in [world-features.md](world-features.md); terms such as leaf, cell map, portal and entrance are in the [glossary](glossary.md).
 
 ## Build and Run
 
-In VS Code, run **Tasks: Run Task**, then **Compile exported terrain tiles**, and enter the product and version to compile. The task needs PowerShell 7 (`pwsh`), CMake, the Visual Studio 2022 C++ build tools and the [Lua 5.1 interpreter](#testing-compiled-tiles). It runs `tools/compiler/compile_all_tiles.ps1`, which builds the compiler and compiles every `maps/<map>/adt_*.obj` of `export/<product>/<version>/` in three stages per map:
-
-1. The **map form** of the compiler writes the tiles without a cluster graph into `staging/` in the build folder.
-2. `tools/compiler/steep_exceptions.lua` finds the [steep exceptions](world-features.md#steep-exceptions) in those tiles.
-3. The **graph form** adds the cluster graph and the exceptions and writes the finished tiles to `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`.
-
-The staged tiles and the exceptions file stay in the build folder, so the last two stages can be run again alone after a change to the graph or to the runtime's walk rules.
+In VS Code, run **Tasks: Run Task**, then **Compile exported terrain tiles**, and enter the product and version to compile. The task needs PowerShell 7 (`pwsh`), CMake, the Visual Studio 2022 C++ build tools and the [Lua 5.1 interpreter](#testing-compiled-tiles). It runs `tools/compiler/compile_all_tiles.ps1`, which builds the compiler and compiles every `maps/<map>/adt_*.obj` of `export/<product>/<version>/` into `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`.
 
 Only the selected build is compiled, and `data/tiles.xml` then includes only that build, because overlapping tiles of different builds cannot be registered together. Other builds in `export/` and `data/` are left untouched. The script also takes `-DataRoot <dir>`, to compile into another folder and compare it with `data/`. Map IDs come from `tools/compiler/map_ids.ps1`: 0 for `azeroth`, 1 for `kalimdor`, and the number itself for a folder named by one, as wow.export does when the client gives a map no directory name. Any other folder name fails; add its verified ID there. Exports with neither vertices nor faces are reported and skipped; malformed or unsupported geometry stops the task. Lua files that no current export represents are neither deleted nor included in the manifests.
 
@@ -25,13 +19,11 @@ cmake --build $build --config Release
 ### Compiler Forms
 
 ```powershell
-navmesh_compile --map-input <map-dir> --map-output <staged-map-dir> --map-id <id> --source-product <product> --source-build <build> [--debug <dir>]
-navmesh_compile --graph-input <staged-map-dir> --map-output <data-map-dir> --steep-exceptions <file> --map-id <id> --source-product <product> --source-build <build>
+navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id> --source-product <product> --source-build <build> [--debug <dir>]
 navmesh_compile --input <tile.obj> --debug <dir>
 ```
 
-- **The map form** compiles every `adt_<Y>_<X>.obj` in the directory on all cores.
-- **The graph form** reads every `.lua` tile in its input folder, so the folder must hold one map and no stale tiles; a tile of another map, build or format stops it. The exceptions file has one line per portal pair, `tileY tileX triangle fromSlot toSlot walkable`. An exception that names a triangle that is not a steep fine one, or a portal it lacks, also stops it, since the file then comes from other data.
+- **The map form** compiles every `adt_<Y>_<X>.obj` in the directory on all cores, traces the slides between them and adds the cluster graph.
 - **The tile form** inspects one tile: it prints its statistics and writes only debug output. It uses the placements of the tile and its eight neighbors, and keeps ground that reaches the tile's border, which only the map form can decide on.
 
 `--debug <dir>` writes, for every tile with a blocked sample, `blocked_<Y>_<X>.bin`: a text header line `LNMBLOCKED 1 <originX> <originZ> <step> <side>`, then one bit per raster sample, row-major by Z then X, least significant bit first, set where the terrain has no walkable floor at its level. The tile form also writes:
@@ -43,7 +35,7 @@ Keep the debug folder outside `data/`.
 
 ### Compile Time
 
-`compile_all_tiles.ps1` regenerates the three maps in 4 min 25 s on a 12-core, 24-thread desktop (2026-12-16): about 2 min 9 s for Kalimdor, 1 min 40 s for Azeroth and 9 s for map 2991, without the steep exceptions. Kalimdor needs the most memory, about 6.4 GB. The compiler prints each stage's time and, under `Thread time`, how long all threads together spent in each part of the tile compile. What to keep in mind when changing it:
+`compile_all_tiles.ps1` regenerates the three maps in 3 min 46 s on a 12-core, 24-thread desktop that also ran other work (2026-12-18); Kalimdor takes 2 min of it. Kalimdor needs the most memory, about 6.4 GB. The compiler prints each stage's time and, under `Thread time`, how long all threads together spent in each part of the tile compile. What to keep in mind when changing it:
 
 - **No C++ streams in threads.** Constructing a stream takes a lock shared by the whole process; one per OBJ line made 24 threads take over 20 s for tiles that 24 processes compiled in 0.7 s. Keep streams, and anything else that uses the C++ locale, out of code that runs per line or per value in the workers.
 - **Dropping sealed ground compiles about half the tiles a second time.** Keeping their rasters in memory would save most of that, at the cost of several gigabytes.
@@ -63,17 +55,17 @@ The generated data has schema version 1. Each tile file calls `LibNavMesh.Regist
 | Field | Record | Stores |
 | --- | --- | --- |
 | [`cellMap`](#cellmap) | 2 bytes per 2-by-2 group of cells | Whether the group is merged into a larger leaf, or where its triangle codes are |
-| [`fineTriangles`](#finetriangles) | 32 bytes per fine group | The code of each triangle: absent, walkable, water, or steep with its uphill direction |
+| [`fineTriangles`](#finetriangles) | 4 bytes per fine group | The code of each triangle: absent, walkable or water |
 | [`groupExtras`](#groupextras) | 16 bytes per extended group | Which ground mask and layer cell each of the group's cells uses |
 | [`groundMasks`](#groundmasks) | 33 bytes per distinct mask | Where a player can stand on the ground of a cell, and which triangle sides are open |
 | [`layerCells`](#layercells) | 10 bytes per cell with layers or links | Where the cell's layer pieces and links are |
 | [`layerPieces`](#layerpieces) | 2 bytes per piece | The shape of a floor above or below the ground |
 | [`layerMasks`](#layermasks) | 32 bytes per distinct mask | The samples a partial layer piece covers |
 | [`layerLinks`](#layerlinks) | 4 bytes per link | Where a player can step between the ground and a piece, or between two pieces |
-| [`steepExceptions`](#steepexceptions) | variable | Crossings of steep triangles for which the uphill rule gives the wrong answer |
+| [`slides`](#slides) | 6 bytes per slide | Where a player can slide down steep ground, and how far the fall is |
 | [`clusterGraph`](#cluster-graph-layout) | variable | The tile's part of the map-wide search graph |
 
-The fields from `groupExtras` to `steepExceptions` are left out of a tile that has no records for them. In every layout below, numbers of more than one byte are little-endian, byte offsets count from 0, and bit 0 is the least significant bit.
+The fields from `groupExtras` to `slides` are left out of a tile that has no records for them. In every layout below, numbers of more than one byte are little-endian, byte offsets count from 0, and bit 0 is the least significant bit.
 
 ### Cells, Triangles and Samples
 
@@ -122,44 +114,33 @@ Every group a merged leaf covers holds the same value. The leaf's origin cell is
 
 ### fineTriangles
 
-32 bytes per record: sixteen uint16 triangle codes. The code of a triangle is at byte `record * 32 + quadrant * 8 + type * 2`:
+4 bytes per record: one per cell of the group, in quadrant order. Each holds the cell's four triangle codes, 2 bits each:
 
-| Bytes | Cell of the group | Codes |
-| --- | --- | --- |
-| 0–7 | Quadrant 0: even `cellX`, even `cellZ` | Types 0, 1, 2, 3 |
-| 8–15 | Quadrant 1: odd `cellX`, even `cellZ` | Types 0, 1, 2, 3 |
-| 16–23 | Quadrant 2: even `cellX`, odd `cellZ` | Types 0, 1, 2, 3 |
-| 24–31 | Quadrant 3: odd `cellX`, odd `cellZ` | Types 0, 1, 2, 3 |
+| Byte | Cell of the group |
+| --- | --- |
+| 0 | Quadrant 0: even `cellX`, even `cellZ` |
+| 1 | Quadrant 1: odd `cellX`, even `cellZ` |
+| 2 | Quadrant 2: even `cellX`, odd `cellZ` |
+| 3 | Quadrant 3: odd `cellX`, odd `cellZ` |
+
+| Bits | 0–1 | 2–3 | 4–5 | 6–7 |
+| --- | --- | --- | --- | --- |
+| Triangle | Type 0 | Type 1 | Type 2 | Type 3 |
 
 A group has a record when it is fine and has a present triangle or [surface fields](#surface-fields). The triangle code says whether a player can be on the triangle and how they move there:
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Absent: no terrain, a missing height, or no sample a player can stand on |
+| 0 | Absent: no terrain, a missing height, steep ground of 50 degrees or more, or no sample a player can stand on |
 | 1 | Walkable in every direction: not steep, or steep terrain under a gentle floor (see [Buried Cliffs](world-features.md#buried-cliffs)) |
 | 2 | Water the player swims in |
 | 3 | Deep water, where the player fatigues |
-| 4–63 | Reserved; the runtime reads them as absent |
-| 64–65,535 | Steep, 50 degrees or more: the code minus 64 is the uphill direction |
 
-**Uphill direction.** The direction takes the whole range from 64 up, 65,472 values, rather than bits of its own. It is a point on the boundary of the square from −1 to 1, seen from its center, with 16,368 steps along each side:
-
-- `side = floor((code - 64) / 16368)`
-- `step = (code - 64) % 16368`
-- `u = step / 8184 - 1`, from −1 up to just under 1
-
-| Side | Codes | Direction along X | Direction along Z |
-| --- | --- | --- | --- |
-| 0 | 64–16,431 | 1 | `u` |
-| 1 | 16,432–32,799 | `-u` | 1 |
-| 2 | 32,800–49,167 | −1 | `-u` |
-| 3 | 49,168–65,535 | `u` | −1 |
-
-For example, the bytes `28 60` are code 24,616: side 1, step 8,184, `u = 0`, so the triangle climbs straight along +Z. The direction is kept to within 0.004 degrees. The steepness is not stored: the search only takes the dot product of the direction with a move, and blocks the move when it is positive, which means uphill.
+For example, the byte `D5` is binary `11 01 01 01`: types 0, 1 and 2 are walkable and type 3 is deep water. Steep ground is stored as absent, because a player can neither walk nor stop on it; the ways down it are in [`slides`](#slides).
 
 ### Adaptive Cell Merging
 
-Aligned 2-by-2, 4-by-4, … 128-by-128 blocks of cells collapse into one larger cell, keeping the four-triangle layout, but only when every fine triangle inside, and each of the four larger triangles, is present, has heights, and is below the steep limit. A block wholly of one water class merges whatever its bed. Steep, borderline and incomplete areas, and cells with a ground mask, layer pieces, links or a carved triangle, stay at full resolution. The classification of every point is therefore unchanged, and no directional rule applies to a merged triangle.
+Aligned 2-by-2, 4-by-4, … 128-by-128 blocks of cells collapse into one larger cell, keeping the four-triangle layout, but only when every fine triangle inside, and each of the four larger triangles, is present, has heights, and is below the steep limit. A block wholly of one water class merges whatever its bed. Steep, borderline and incomplete areas, and cells with a ground mask, layer pieces, links or a carved triangle, stay at full resolution. The classification of every point is therefore unchanged.
 
 The runtime relies on this rule: a merged leaf has no stored code and is treated as present and not steep. Merging is also what keeps the data small, since only fine cells carry triangle codes. Triangles keep the canonical ID of their block's origin cell. Neighbors across a size change are found by walking the shared edge; 96.5% of leaf sides have one neighbor.
 
@@ -237,25 +218,17 @@ The cell is stored so that a link's cell can be found from the link's index alon
 
 Directions 5 to 7 are unused. The other sample of a crossing is the facing one in the target's cell. Both cells store the link, each as its own source, also across a tile border. A ground triangle's link crosses inside the triangle: half a sample from its sample's center toward the neighbor lies in the triangle's closed region.
 
-#### steepExceptions
+#### slides
 
-The search decides whether a steep triangle can be crossed from one portal to another by the line between their midpoints, which is sometimes wrong (see [Steep Exceptions](world-features.md#steep-exceptions)). This field lists the pairs whose answer differs. It starts with a directory sorted by triangle ID, for binary search:
+Each slide is a one-way move down steep ground: from its mouth, a sample at the edge of the gentle ground above, to its landing, a sample on the first gentle ground below (see [Slides](world-features.md#slides)). The field starts with 32 bytes, sixteen uint16, one per cluster in order: the index of the cluster's first slide, from 0. A cluster's slides end where the next cluster's start, and the last cluster's at the end of the field. A slide belongs to the cluster its mouth lies in. Its 6 bytes are two uint24:
 
-| Bytes | Type | Meaning |
+| Bits | Bytes 0–2 | Bytes 3–5 |
 | --- | --- | --- |
-| 0–1 | uint16 | Number of triangles, `n` |
-| `2 + 4i` to `3 + 4i` | uint16 | Canonical ID of triangle `i` |
-| `4 + 4i` to `5 + 4i` | uint16 | Byte offset of its pairs, from the start of the field |
+| 0–8 | Mouth's sample X within the cluster, 0 to 511 | Landing's sample X minus the mouth's, plus 256 |
+| 9–17 | Mouth's sample Z within the cluster, 0 to 511 | Landing's sample Z minus the mouth's, plus 256 |
+| 18–23 | Low 6 bits of the drop | High 6 bits of the drop |
 
-The pairs follow the directory. At a triangle's offset are:
-
-| Bytes | Type | Meaning |
-| --- | --- | --- |
-| 0 | uint8 | Number of pairs |
-| `1 + 2j` | uint8 | Bits 0–6: slot the move comes from. Bit 7: 1 when the move is walkable, 0 when it is not |
-| `2 + 2j` | uint8 | Slot the move goes to |
-
-A slot names a portal of the triangle: 1 to 3 are its sides, numbered as in [Cells, Triangles and Samples](#cells-triangles-and-samples), and `4 + k` is the k-th link of its cell, from 0.
+The drop is in 1/32 yd, rounded up, so that a fall is never stored shorter than it is. It is always less than 82 yd. A landing can lie on a neighboring tile. Both ends lie on a triangle with a code other than 0, on a sample of its largest piece where the cell has a ground mask.
 
 ### Cluster Graph Layout
 
@@ -265,23 +238,27 @@ The tile is divided into 4 by 4 clusters of 32 by 32 cells, numbered `floor(cell
 
 | Size | Type | Meaning |
 | --- | --- | --- |
-| 2 bytes | uint16 | Bits 0–11: number of entrances, `n`. Bits 12–15: edge mode, 0 to 4 |
+| 2 bytes | uint16 | Bits 0–11: number of entrances, `n`. Bits 12–14: edge mode, 0 to 4. Bit 15: 1 when the entrances count their edges per fall tier |
 | 4 × `n` bytes | uint32 each | Portal key of each entrance |
-| 4 × `n` bytes | two uint16 each | Hub masks of each entrance: the hubs it can reach, then the hubs that can reach it |
-| the rest | | For each entrance, a uint16 number of edges, then its edges |
+| 16 × `n` bytes | eight uint16 each | Hub masks of each entrance, for each fall tier from the lowest: the hubs it can reach, then the hubs that can reach it |
+| the rest | | For each entrance, its edge counts, then its edges |
 
-**Portal key.** Bit 30 tells the two kinds apart; bit 31 is zero.
+**Portal key.** Bits 30 and 31 tell the three kinds apart.
 
-| Bits | Triangle side (bit 30 is 0) | Link (bit 30 is 1) |
+| Bits | Triangle side (both 0) | Link (bit 30 is 1) |
 | --- | --- | --- |
 | 0–1 | Side, 1 to 3 | Bits 0–17: index of the link in the tile's `layerLinks` |
 | 2–17 | Canonical ID of the triangle that owns the portal | (as above) |
 | 18–23 | `tileX` of the owner | `tileX` of the owner |
 | 24–29 | `tileY` of the owner | `tileY` of the owner |
 
+A slide has bit 31 set. Its bits 0–13 are its index in its cluster, bits 14–17 the cluster, and bits 18–29 its tile as above. A slide that starts in one cluster and lands in another is an entrance of both: the first has edges to it, the second edges from it.
+
 Two leaves share a portal, and one owns it: the smaller triangle, or the one with the lower key when both have the same size; for a link, the layer piece, or the lower-keyed of two pieces. An entrance lies on the border of two clusters and is listed in both, so its owner can be in a neighboring tile. See [Walkable Surfaces](path-search.md#walkable-surfaces).
 
-**Hub masks.** Bit `h` stands for the map's `h`-th largest hub, from 0. The search compares the masks of two entrances to tell whether a route between them exists; an entrance whose own two masks share a bit belongs to that hub (see [Reachability Hubs](path-search.md#reachability-hubs)).
+**Fall tiers.** The graph is built for four fall limits: 13, 30, 65 and 82 yd. An edge belongs to the lowest tier whose limit is above every fall on its path. An entrance's edges are sorted by tier. When bit 15 of the cluster's first uint16 is set, four uint16 counts come before them, the number of edges up to and including each tier; otherwise all its edges are of the first tier and one uint16 counts them. The search reads the edges up to its own tier and stops.
+
+**Hub masks.** Bit `h` stands for the map's `h`-th largest hub at that tier, from 0. The search compares the masks of two entrances to tell whether a route between them exists; an entrance whose own two masks share a bit belongs to that hub (see [Reachability Hubs](path-search.md#reachability-hubs)).
 
 **Edges.** An edge is a one-way path from the entrance to another one of the cluster. Its first 3 bytes are a uint24:
 
@@ -302,31 +279,31 @@ The cluster's edge mode says what the length measures and what follows it:
 
 All lengths are in eighths of a yard. The search multiplies each by the player's pace for that kind of movement. Several edges may lead to the same target where the cheapest path depends on the player's speeds.
 
-A cluster may have at most 512 entrances and an edge's first length may be at most 32,767 eighths (4,095.875 yd); the compiler stops with an error naming the tile and cluster if either limit is exceeded. The largest cluster has 241 entrances on Azeroth, 446 on Kalimdor and 179 on map 2991, so Kalimdor is within 15% of the limit. A map is searched hierarchically only when every registered tile of it carries a cluster graph.
+A cluster may have at most 512 entrances and an edge's first length may be at most 32,767 eighths (4,095.875 yd); the compiler stops with an error naming the tile and cluster if either limit is exceeded. The largest cluster has 240 entrances on Azeroth, 446 on Kalimdor and 152 on map 2991, so Kalimdor is within 15% of the limit. A map is searched hierarchically only when every registered tile of it carries a cluster graph.
 
 ### Field Budget
 
-Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles (2026-12-16):
+Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles (2026-12-18):
 
 | Field | Bytes per tile | Read by |
 | --- | --- | --- |
-| `fineTriangles` | 35,749 | Endpoint location, leaf walkability in portal searches, segment walks |
-| `clusterGraph` | 26,161 | Endpoint floods, abstract search |
+| `clusterGraph` | 23,190 | Endpoint floods, abstract search |
 | `groundMasks` | 16,381 | Endpoint location, portal searches, route assembly, segment walks |
 | `layerMasks` | 14,463 | Endpoint location, route assembly, segment walks |
 | `layerLinks` | 8,910 | Portal searches, segment walks |
 | `cellMap` | 8,192 | Every phase except the abstract search |
 | `groupExtras` | 4,989 | Every phase that reads a mask or a layer |
 | `layerCells` | 4,852 | Every phase that reads a layer |
+| `fineTriangles` | 3,528 | Endpoint location, leaf walkability in portal searches, segment walks |
+| `slides` | 3,243 | Portal searches, cluster graph endpoints, route assembly |
 | `layerPieces` | 1,311 | Every phase that reads a layer |
-| `steepExceptions` | 505 | Portal searches across steep triangles |
 
 | | Azeroth | Kalimdor | 2991 |
 | --- | --- | --- | --- |
-| Memory once loaded | 85.1 MiB | 111.7 MiB | 4.9 MiB |
-| Disk | 52.4 MiB | 71.5 MiB | 3.3 MiB |
+| Memory once loaded | 62.2 MiB | 78.6 MiB | 2.9 MiB |
+| Disk | 32.1 MiB | 40.1 MiB | 1.3 MiB |
 
-A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](path-search-optimization.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate. Triangle codes are 2 bytes; 1-byte codes would halve `fineTriangles`, but would leave 192 steep directions, about 1.9 degrees apart, which changes routes.
+A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](path-search-optimization.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate.
 
 ## Placed Objects
 
@@ -344,12 +321,11 @@ A new field, or a field that grows, must state its measured bytes per tile here,
 
 Desktop tests and benchmarks use Lua 5.1, the language version of the game client; later versions have different number types and VM performance. Build a stock Lua 5.1.5 interpreter with `cmake -S tools\lua51 -B tools\lua51\build` and `cmake --build tools\lua51\build --config Release`, which downloads the official source, verifies its hash, and writes `tools\lua51\bin\lua51.exe`; the build and binary directories are ignored by Git.
 
-- **`lua tests\run.lua`** runs every suite, all at once and each in its own process: `pathfinding.lua` tests walking constraints, holes, seams, endpoint location, options and registration, `adaptive_mesh.lua` tests traversal across resolution and tile boundaries and the steep direction encoding, and `debug_commands.lua` tests the debug `path` commands. Suites and benchmarks share their WoW API stubs, library loading, data loading and tile builders through `tests\support.lua`; its tile builder takes heights and codes them with the compiler's rules, so tests describe terrain by its shape.
-- **`lua tests\validate_map.lua <map-data-dir>`** checks every tile of a map: the adaptive partition, the order and codes of the fine records, the surface fields, the steep exceptions and the cluster graph. `validate_tile.lua <tile.lua>` checks one.
-- **`lua tools\compiler\steep_exceptions.lua <map-data-dir> <map-id> [output-file]`** writes the exceptions when given a file. Without one it checks finished data, and exits nonzero if any portal pair disagrees with it.
+- **`lua tests\run.lua`** runs every suite, all at once and each in its own process: `pathfinding.lua` tests walking constraints, slides, holes, seams, endpoint location, options and registration, `adaptive_mesh.lua` tests traversal across resolution and tile boundaries, and `debug_commands.lua` tests the debug `path` commands. Suites and benchmarks share their WoW API stubs, library loading, data loading and tile builders through `tests\support.lua`; its tile builder takes heights and codes them with the compiler's rules, so tests describe terrain by its shape.
+- **`lua tests\validate_map.lua <map-data-dir>`** checks every tile of a map: the adaptive partition, the order and codes of the fine records, the surface fields, the slides and the cluster graph. `validate_tile.lua <tile.lua>` checks one.
 - **`lua tools\benchmarks\sweep.lua`** runs many random queries; see [Measuring](path-search-optimization.md#measuring).
 
-The last three run one process per logical processor through `support.runWorkers`; set the `NUMBER_OF_PROCESSORS` environment variable lower to leave cores free. Each worker takes items from its own list, then from the end of the others', claiming each by creating a file exclusively. Workers return their results through `support.finishWorker` when they end: one that printed as it went would fill its pipe and wait for the workers read before it.
+The last two run one process per logical processor through `support.runWorkers`; set the `NUMBER_OF_PROCESSORS` environment variable lower to leave cores free. Each worker takes items from its own list, then from the end of the others', claiming each by creating a file exclusively. Workers return their results through `support.finishWorker` when they end: one that printed as it went would fill its pipe and wait for the workers read before it.
 
 ### Validate Compiled Data
 
@@ -359,7 +335,6 @@ In VS Code, run **Tasks: Run Task**, then **Validate compiled data**, and enter 
 | --- | --- | --- |
 | Test suites | `tests\run.lua`, once | a suite fails |
 | Tiles | `tests\validate_map.lua`, per map | a tile is invalid |
-| Steep exceptions | `tools\compiler\steep_exceptions.lua`, per map | a portal pair disagrees with the data |
 | Sweep | `tools\benchmarks\sweep.lua` with 2,000 queries, seed 11, up to 600 yd, per map | a found route fails verification |
 
-The checks run one after another, since each already uses every core. A failed check does not stop the others. The script ends with the result and time in milliseconds of each check, and exits with code 1 if any failed. A folder with a name unknown to `tools/compiler/map_ids.ps1` fails its steep exceptions and sweep checks. On a 12-core desktop the tiles of all maps take about 5,000 ms, the steep exceptions 8,000 ms on Azeroth and 14,000 ms on Kalimdor, and a sweep about 8,000 ms per large map.
+The checks run one after another, since each already uses every core. A failed check does not stop the others. The script ends with the result and time in milliseconds of each check, and exits with code 1 if any failed. A folder with a name unknown to `tools/compiler/map_ids.ps1` fails its sweep check. On a 12-core desktop the tiles of all maps take about 5,000 ms and a sweep about 8,000 ms per large map.

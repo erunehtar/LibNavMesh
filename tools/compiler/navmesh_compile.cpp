@@ -65,15 +65,14 @@ constexpr unsigned int kCellMapEmpty = 0;
 constexpr unsigned int kCellMapClassStep = 8;
 constexpr unsigned int kCellMapFineBase = 24;
 constexpr int kFineRecordTriangles = 16; // Four cells of four triangles; triangle (cellZ % 2 * 2 + cellX % 2) * 4 + type.
+constexpr int kFineRecordBytes = 4; // One byte per cell, 2 bits per triangle: type 0 in the lowest bits.
 
 // Fine triangle codes, uint16 each. Codes 4 to 63 are reserved for later terrain classes.
-constexpr std::uint16_t kTriangleAbsent = 0; // No source triangle, or a missing height.
-constexpr std::uint16_t kTriangleWalkable = 1; // Present and not steep; water is this plus its movement class, with liquids.
+constexpr std::uint8_t kTriangleAbsent = 0; // No source triangle, or a missing height.
+constexpr std::uint8_t kTriangleWalkable = 1; // Present and not steep; water is this plus its movement class, with liquids.
 constexpr int kMoveClassCount = 3; // Movement classes: 0 walking, 1 swimming and 2 swimming in deep water, where fatigue sets in.
 constexpr std::uint8_t kMixedCellClass = 255; // The class of a cell whose triangles differ in theirs.
-constexpr unsigned int kTriangleSteepBase = 64; // Steep; the code minus this is the uphill direction (see EncodeSteepDirection).
-constexpr int kSteepHalfSide = 8184; // Direction steps per half side of the unit square.
-constexpr int kSteepSide = kSteepHalfSide * 2; // Direction steps per side of the unit square.
+constexpr std::uint8_t kTriangleSteep = 4; // Steep ground, which a player only slides down; the compiler's own code, written as absent.
 
 // Placed-object collision and player movement. The player's collision radius and height are read per version from the export's DB2 tables
 // (ReadPlayerSize); the values below are not in client data. Sources are recorded in docs/player-movement.md.
@@ -157,6 +156,7 @@ enum GraphMode
     kGraphModeCount,
 };
 constexpr int kGraphModeShift = 12;
+constexpr unsigned int kGraphTieredFlag = 1u << 15; // Set where a cluster's entrances have an edge count per fall tier.
 constexpr unsigned int kGraphMaxEntrances = 1u << kGraphTargetBits; // Entrances per cluster: target indices 0 to 511.
 constexpr unsigned int kGraphMaxCost = (1u << (24 - kGraphTargetBits)) - 1; // 32,767 eighths: 4,095.875 yd.
 
@@ -165,6 +165,31 @@ constexpr unsigned int kGraphMaxCost = (1u << (24 - kGraphTargetBits)) - 1; // 3
 constexpr std::int64_t kPieceLeafBase = std::int64_t{1} << 28;
 constexpr std::uint32_t kLinkPortalBase = 1u << 30;
 constexpr int kLinkPortalSide = 3; // Side under which a leaf lists its link portals; no triangle side has it.
+constexpr int kSlideOutSide = 4; // Side under which a leaf lists the slides that start on it.
+constexpr int kSlideInSide = 5; // Side under which a leaf lists the slides that land on it.
+
+// Slides: ways down steep ground, each traced from a gentle edge to the first gentle ground below (see docs/navmesh-compiler.md#slides).
+constexpr int kFallTierCount = 4;
+constexpr std::array<double, kFallTierCount> kFallTiers = {13.0, 30.0, 65.0, 82.0}; // Fall heights the graph is built for; a slide belongs to the first above its drop.
+constexpr int kSlideBytes = 6;
+constexpr int kSlideHeaderBytes = 32; // A uint16 per cluster: the index of its first slide.
+constexpr double kSlideDropScale = 32.0; // Stored drops are in 1/32 yd, rounded up.
+constexpr int kSlideMaxOffset = 255; // Most samples between a slide's mouth and its landing, along each axis.
+constexpr std::uint32_t kSlidePortalBase = 1u << 31;
+constexpr std::uint32_t kSlideTileSlots = 1u << 18; // Slide portal keys per tile: cluster * kSlideClusterSlots + index.
+constexpr std::uint32_t kSlideClusterSlots = 1u << 14;
+constexpr double kSlideStep = 0.05; // Yards between the points at which a slide is traced.
+constexpr int kSlideStaleSteps = 80; // Steps without getting lower after which a slide counts as stuck.
+constexpr int kSlideMaxSteps = 60000;
+constexpr double kSlideLowerTolerance = 0.001; // Yards by which a step must get lower to count.
+constexpr double kSlideStartInset = 0.01; // Yards past the edge at which a slide starts.
+constexpr double kSlideMinDescent = 0.02; // Least downhill component, of a unit direction, for an edge to lead down.
+constexpr std::array<double, 5> kSlideStarts = {0.0, -0.4, 0.4, -0.8, 0.8}; // Places along an edge a slide is traced from, in half edges from its middle.
+constexpr double kSlideLandingSpread = 5.0; // Yards the landings of one edge may lie apart.
+constexpr double kSlideMouthReach = 0.65; // Yards from the middle of an edge to the sample a slide starts from.
+constexpr int kSlideLandingReach = 2; // Samples around the end of a slide searched for one to land on.
+constexpr double kSlideDetourFactor = 1.25; // A slide is kept when every other way is longer than this times its length,
+constexpr double kSlideDetourAllowance = 10.0; // plus this many yards.
 
 // Neighbor type, cell X/Z offset, and doubled edge midpoint per triangle type and side (runtime FIND_PATH_NEIGHBORS).
 constexpr int kNeighbors[kTriangleTypeCount][3][5] = {
@@ -173,11 +198,6 @@ constexpr int kNeighbors[kTriangleTypeCount][3][5] = {
     {{0, -1, 0, 0, 2}, {1, 0, 0, 1, 3}, {3, 0, 0, 1, 1}},
     {{1, 0, -1, 2, 0}, {0, 0, 0, 3, 1}, {2, 0, 0, 1, 1}},
 };
-
-// Portal slots of steep exceptions.
-constexpr int kSteepLinkSlotBase = 4;
-constexpr int kSteepSlotLimit = 128; // Slots fit in 7 bits of a stored pair.
-constexpr int kLinkReverse[5] = {0, 3, 4, 1, 2}; // The opposite link direction.
 
 // Progress output.
 constexpr std::chrono::seconds kProgressInterval{10}; // Least time between two progress lines of one phase.
@@ -224,11 +244,9 @@ struct Options
     fs::path debug; // Where to write debug output: each tile's blocked bitmap, and in the tile form its floors.
     fs::path mapInput;
     fs::path mapOutput;
-    fs::path graphInput; // Map folder the map form wrote, to read for the graph form.
     int mapID = -1;
     std::string sourceProduct;
     std::string sourceBuild;
-    fs::path steepExceptions; // Portal pairs of steep triangles whose walkability differs from the steep rule (steep_exceptions.lua).
 };
 
 const std::array<Pattern, kTriangleTypeCount> kPatterns = {{
@@ -246,13 +264,6 @@ constexpr int kRuntimePatterns[kTriangleTypeCount][3][2] = {
     {{0, 0}, {1, 1}, {2, 0}},
 };
 
-// Unit-square direction of each side of the steep direction encoding: x = base + scale * u, z = base + scale * u, for u in
-// [-1, 1). Side 0 runs up the x = 1 edge, then the square is walked counterclockwise. Mirrors the runtime's STEEP_DIRECTION_*.
-constexpr double kSteepXBase[4] = {1.0, 0.0, -1.0, 0.0};
-constexpr double kSteepXScale[4] = {0.0, -1.0, 0.0, 1.0};
-constexpr double kSteepZBase[4] = {0.0, 1.0, 0.0, -1.0};
-constexpr double kSteepZScale[4] = {1.0, 0.0, -1.0, 0.0};
-
 [[noreturn]] void Fail(const std::string& message)
 {
     throw std::runtime_error(message);
@@ -263,28 +274,15 @@ bool IsFinite(double value)
     return std::isfinite(value);
 }
 
-bool SameFilePath(const fs::path& first, const fs::path& second)
-{
-    return fs::absolute(first).lexically_normal() == fs::absolute(second).lexically_normal()
-        || (fs::exists(first) && fs::exists(second) && fs::equivalent(first, second));
-}
-
 std::string Usage()
 {
     return
         "Usage:\n"
-        "  navmesh_compile --map-input <map-dir> --map-output <staged-map-dir> --map-id <id>\n"
+        "  navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id>\n"
         "                  --source-product <product> --source-build <build> [--debug <dir>]\n"
-        "  navmesh_compile --graph-input <staged-map-dir> --map-output <data-map-dir>\n"
-        "                  --steep-exceptions <file> --map-id <id>\n"
-        "                  --source-product <product> --source-build <build>\n"
         "  navmesh_compile --input <tile.obj> --debug <dir>\n"
         "\n"
-        "The map form compiles every adt_<Y>_<X>.obj in the directory, without the search\n"
-        "graph. The graph form reads the tiles it wrote, and writes them with the search\n"
-        "graph and the steep exceptions: portal pairs of steep triangles whose walkability\n"
-        "differs from the steep rule, as tools\\compiler\\steep_exceptions.lua finds them in\n"
-        "the tiles the graph form reads.\n"
+        "The map form compiles every adt_<Y>_<X>.obj in the directory with its search graph.\n"
         "Every tile records the source product and build it was compiled from.\n"
         "The tile form compiles one tile to inspect it: it prints its statistics and writes\n"
         "only debug output.\n"
@@ -325,10 +323,6 @@ Options ParseArguments(int argc, char** argv)
             {
                 options.mapInput = value;
             }
-            else if (argument == "--graph-input")
-            {
-                options.graphInput = value;
-            }
             else if (argument == "--map-output")
             {
                 options.mapOutput = value;
@@ -350,10 +344,6 @@ Options ParseArguments(int argc, char** argv)
             {
                 options.sourceBuild = value;
             }
-            else if (argument == "--steep-exceptions")
-            {
-                options.steepExceptions = value;
-            }
             else
             {
                 Fail("unknown argument: " + argument + "\n" + Usage());
@@ -370,26 +360,12 @@ Options ParseArguments(int argc, char** argv)
     }
 
     const bool tileMode = !options.input.empty();
-    const bool graphMode = !options.graphInput.empty();
     const bool mapMode = !options.mapInput.empty();
-    if (static_cast<int>(tileMode) + static_cast<int>(mapMode) + static_cast<int>(graphMode) != 1
+    if (tileMode == mapMode
         || (tileMode && (options.debug.empty() || !options.mapOutput.empty()))
-        || (!tileMode && (options.mapOutput.empty() || options.mapID < 0 || options.sourceProduct.empty() || options.sourceBuild.empty()))
-        || (graphMode && options.steepExceptions.empty()))
+        || (!tileMode && (options.mapOutput.empty() || options.mapID < 0 || options.sourceProduct.empty() || options.sourceBuild.empty())))
     {
-        Fail("use exactly one of the map, graph or tile forms, with all of its arguments\n" + Usage());
-    }
-    if (!options.steepExceptions.empty() && !graphMode)
-    {
-        Fail("--steep-exceptions needs the graph form");
-    }
-    if (graphMode && !options.debug.empty())
-    {
-        Fail("--debug needs the map or tile form");
-    }
-    if (graphMode && SameFilePath(options.graphInput, options.mapOutput))
-    {
-        Fail("--graph-input and --map-output must be different");
+        Fail("use either the map or the tile form, with all of its arguments\n" + Usage());
     }
     return options;
 }
@@ -720,50 +696,6 @@ void WriteByteString(std::string& output, const char* fieldName, const std::vect
         Fail(std::string("the compressed field ") + fieldName + " does not decode to its bytes");
     }
     output.append("    ").append(fieldName).append(" = ").append(value).append(",\n");
-}
-
-// Encode the uphill direction of a steep triangle as a point on the unit square's boundary, walked counterclockwise from the
-// bottom of its x = 1 edge in kSteepSide steps per side. Only the direction is kept: the runtime uses the gradient for the
-// sign of a dot product, and the step is under 0.004 degrees.
-std::uint16_t EncodeSteepDirection(double gradientX, double gradientZ)
-{
-    const double scale = std::max(std::abs(gradientX), std::abs(gradientZ));
-    if (!(scale > 0.0) || !IsFinite(scale))
-    {
-        Fail("steep triangle has no finite uphill direction");
-    }
-    const double x = gradientX / scale;
-    const double z = gradientZ / scale;
-    int side = 0;
-    double u = 0.0;
-    if (std::abs(gradientX) >= std::abs(gradientZ))
-    {
-        side = gradientX > 0.0 ? 0 : 2;
-        u = gradientX > 0.0 ? z : -z;
-    }
-    else
-    {
-        side = gradientZ > 0.0 ? 1 : 3;
-        u = gradientZ > 0.0 ? -x : x;
-    }
-    long step = std::lround((u + 1.0) * kSteepHalfSide);
-    if (step >= kSteepSide)
-    {
-        step -= kSteepSide;
-        side = (side + 1) % 4;
-    }
-    return static_cast<std::uint16_t>(kTriangleSteepBase + side * kSteepSide + step);
-}
-
-// Decode a steep triangle's direction exactly as the runtime does.
-void DecodeSteepDirection(std::uint16_t code, double& gradientX, double& gradientZ)
-{
-    const int value = code - static_cast<int>(kTriangleSteepBase);
-    const int step = value % kSteepSide;
-    const int side = (value - step) / kSteepSide;
-    const double u = step / static_cast<double>(kSteepHalfSide) - 1.0;
-    gradientX = kSteepXBase[side] + kSteepXScale[side] * u;
-    gradientZ = kSteepZBase[side] + kSteepZScale[side] * u;
 }
 
 std::vector<std::uint8_t> EncodeHeights(
@@ -2054,7 +1986,7 @@ struct TileSurfaces
     std::size_t swimTriangles = 0; // Triangles coded as water outside deep water.
     std::size_t deepTriangles = 0;
     std::size_t mixedTriangles = 0; // Triangles holding both swum water and dry ground.
-    std::size_t steepShoreTriangles = 0; // Of those, steep ones, which keep their steep code.
+    std::size_t steepShoreTriangles = 0; // Of those, steep ones, kept steep instead of coded as water.
     std::size_t cutSeamPairs = 0; // Sample pairs across tile seams where water ends more than step height above its neighbor.
     std::size_t objectLandings = 0; // Connections between swim floors and walkable ones where placed collision is involved.
     std::size_t maskedCells = 0; // Cells whose present triangles are partly blocked.
@@ -2177,7 +2109,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     }
     // Where the client's liquid layer ends over ground it should cover, or steps at a waterfall, the water stops more than step
     // height above what lies beside it. The encoding drops those edge samples of the water, so that no triangle crosses the gap.
-    // A dry cliff above water stays joined: its steep code lets a player down.
+    // A dry cliff above water stays joined: it is steep ground, which a player only slides down.
     std::vector<std::size_t> cuts;
     for (std::size_t column = 0; column < columnCount; ++column)
     {
@@ -3910,6 +3842,16 @@ TileLiquids ClassifyLiquids(const fs::path& terrainPath, int tileY, int tileX, c
     return result;
 }
 
+/// A way down steep ground. Samples are numbered from the tile's origin; a landing on a neighboring tile lies outside 0 to kRasterSide - 1.
+struct Slide
+{
+    int mouthX;
+    int mouthZ;
+    int landingX;
+    int landingZ;
+    int drop; // In 1 / kSlideDropScale yards.
+};
+
 struct CompiledTile
 {
     fs::path source;
@@ -3930,7 +3872,7 @@ struct CompiledTile
     TileLiquids liquids; // Liquid statistics.
     TileSurfaces surfaces; // Walkable-surfaces statistics.
     std::vector<std::uint8_t> levels; // Adaptive level of every cell, row-major.
-    std::vector<std::uint16_t> fineCodes; // Code of every canonical triangle slot of a fine cell; unused under merged leaves.
+    std::vector<std::uint8_t> fineCodes; // Code of every canonical triangle slot of a fine cell; unused under merged leaves.
     std::vector<std::uint8_t> moveClasses; // The movement class of every triangle slot.
     std::vector<std::uint8_t> cellMap;
     std::vector<std::uint8_t> fineTriangles;
@@ -3948,7 +3890,8 @@ struct CompiledTile
     std::vector<std::uint8_t> layerPieces;
     std::vector<std::uint8_t> layerMasks;
     std::vector<std::uint8_t> layerLinks;
-    std::vector<std::uint8_t> steepExceptions;
+    std::vector<Slide> slides; // Every slide that starts on the tile, until the graph keeps the useful ones.
+    std::vector<std::uint8_t> slideData;
 
     int MoveClass(int triangle) const
     {
@@ -4039,7 +3982,7 @@ void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, c
             }
             if (level == 0)
             {
-                std::array<std::uint16_t, kFineRecordTriangles> record{};
+                std::array<std::uint8_t, kFineRecordBytes> record{};
                 bool anyPresent = false;
                 for (int quadrant = 0; quadrant < 4; ++quadrant)
                 {
@@ -4048,7 +3991,7 @@ void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, c
                     for (int type = 0; type < kTriangleTypeCount; ++type)
                     {
                         const int triangle = type * kTrianglesPerType + z * kCellsPerAxis + x;
-                        std::uint16_t code = kTriangleAbsent;
+                        std::uint8_t code = kTriangleAbsent;
                         double gradientX = 0.0;
                         double gradientZ = 0.0;
                         if (!occupiedSlots[triangle])
@@ -4066,12 +4009,12 @@ void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, c
                         }
                         else if (tile.MoveClass(triangle) > 0)
                         {
-                            code = static_cast<std::uint16_t>(kTriangleWalkable + tile.MoveClass(triangle));
+                            code = static_cast<std::uint8_t>(kTriangleWalkable + tile.MoveClass(triangle));
                             ++tile.walkableCount;
                         }
                         else if (gradientX * gradientX + gradientZ * gradientZ >= maxGradientSquared && !coveredSlots[triangle])
                         {
-                            code = EncodeSteepDirection(gradientX, gradientZ);
+                            code = kTriangleSteep;
                             ++tile.steepCount;
                         }
                         else
@@ -4080,8 +4023,11 @@ void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, c
                             ++tile.walkableCount;
                         }
                         tile.fineCodes[triangle] = code;
-                        record[quadrant * 4 + type] = code;
-                        anyPresent = anyPresent || code != kTriangleAbsent;
+                        if (code != kTriangleAbsent && code != kTriangleSteep)
+                        {
+                            record[quadrant] = static_cast<std::uint8_t>(record[quadrant] | code << (2 * type));
+                            anyPresent = true;
+                        }
                     }
                 }
                 value = kCellMapEmpty;
@@ -4091,12 +4037,8 @@ void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, c
                 }
                 if (anyPresent || extended)
                 {
-                    value = kCellMapFineBase + static_cast<unsigned int>(tile.fineTriangles.size() / (kFineRecordTriangles * 2));
-                    for (const std::uint16_t code : record)
-                    {
-                        tile.fineTriangles.push_back(static_cast<std::uint8_t>(code & 0xFF));
-                        tile.fineTriangles.push_back(static_cast<std::uint8_t>(code >> 8));
-                    }
+                    value = kCellMapFineBase + static_cast<unsigned int>(tile.fineTriangles.size() / kFineRecordBytes);
+                    tile.fineTriangles.insert(tile.fineTriangles.end(), record.begin(), record.end());
                 }
             }
             const int offset = (groupZ * kGroupsPerAxis + groupX) * 2;
@@ -4145,7 +4087,7 @@ void WriteLuaFile(const fs::path& outputPath, const Options& options, const Comp
         {"layerPieces", &tile.layerPieces},
         {"layerMasks", &tile.layerMasks},
         {"layerLinks", &tile.layerLinks},
-        {"steepExceptions", &tile.steepExceptions},
+        {"slides", &tile.slideData},
     }};
     for (const auto& field : surfaceFields)
     {
@@ -4192,116 +4134,6 @@ void WriteMapTiles(const Options& options, const std::vector<CompiledTile>& tile
         std::cout << "Output: " << output.string() << '\n';
     }
     std::cout << std::flush;
-}
-
-// Read back a tile that WriteLuaFile wrote, as far as the graph and another WriteLuaFile need it. Only
-// that function's own layout is understood. A cluster graph or steep exceptions in the file are dropped, to be built anew.
-CompiledTile ReadLuaFile(const fs::path& path, const Options& options)
-{
-    const std::string text = ReadFileBytes(path, "compiled tile");
-    const auto invalid = [&](const std::string& reason)
-    {
-        Fail("compiled tile " + path.string() + " " + reason);
-    };
-    CompiledTile tile;
-    tile.source = path;
-    const std::array<std::pair<std::string_view, std::vector<std::uint8_t>*>, 8> byteFields = {{
-        {"cellMap", &tile.cellMap},
-        {"fineTriangles", &tile.fineTriangles},
-        {"groupExtras", &tile.groupExtras},
-        {"groundMasks", &tile.groundMasks},
-        {"layerCells", &tile.layerCells},
-        {"layerPieces", &tile.layerPieces},
-        {"layerMasks", &tile.layerMasks},
-        {"layerLinks", &tile.layerLinks},
-    }};
-    std::map<std::string_view, std::string_view> values;
-    std::string_view rest = text;
-    bool complete = false;
-    while (!rest.empty())
-    {
-        const std::size_t newline = rest.find('\n');
-        const std::string_view line = rest.substr(0, newline);
-        rest.remove_prefix(newline == std::string_view::npos ? rest.size() : newline + 1);
-        complete = line == "end";
-        const std::size_t equals = line.find(" = ");
-        if (line.substr(0, 4) != "    " || equals == std::string_view::npos)
-        {
-            continue;
-        }
-        const std::string_view name = line.substr(4, equals - 4);
-        const std::string_view value = line.substr(equals + 3);
-        if (!value.empty() && value.back() == ',')
-        {
-            values[name] = value.substr(0, value.size() - 1);
-        }
-    }
-    for (const auto& field : byteFields)
-    {
-        const auto value = values.find(field.first);
-        if (value == values.end())
-        {
-            continue;
-        }
-        std::optional<std::vector<std::uint8_t>> bytes = DecodeByteString(value->second);
-        if (!bytes)
-        {
-            invalid("has an unreadable field " + std::string(field.first));
-        }
-        *field.second = std::move(*bytes);
-    }
-    int schemaVersion = 0;
-    int mapID = 0;
-    if (!complete || !ParseToken(values["schemaVersion"], schemaVersion) || !ParseToken(values["mapID"], mapID)
-        || !ParseToken(values["tileY"], tile.tileY) || !ParseToken(values["tileX"], tile.tileX)
-        || !ParseToken(values["originX"], tile.originX) || !ParseToken(values["originZ"], tile.originZ)
-        || tile.cellMap.size() != static_cast<std::size_t>(kGroupCount) * 2 || tile.tileY < 0 || tile.tileY >= 64 || tile.tileX < 0
-        || tile.tileX >= 64)
-    {
-        invalid("is incomplete");
-    }
-    if (schemaVersion != kSchemaVersion || values["encoding"] != LuaQuote(kByteEncoding) || mapID != options.mapID
-        || values["sourceProduct"] != LuaQuote(options.sourceProduct)
-        || values["sourceBuild"] != LuaQuote(options.sourceBuild))
-    {
-        invalid("comes from another map, build or format");
-    }
-
-    // Unpack what BuildFineData packed: each cell's level, and each triangle's code and movement class.
-    tile.levels.assign(kTrianglesPerType, 0);
-    tile.fineCodes.assign(kTriangleSlotCount, kTriangleAbsent);
-    tile.moveClasses.assign(kTriangleSlotCount, 0);
-    for (int group = 0; group < kGroupCount; ++group)
-    {
-        const unsigned int value = tile.cellMap[group * 2] | static_cast<unsigned int>(tile.cellMap[group * 2 + 1]) << 8;
-        const std::size_t record = value < kCellMapFineBase ? 0 : static_cast<std::size_t>(value - kCellMapFineBase) * kFineRecordTriangles * 2;
-        if (value >= kCellMapFineBase && record + kFineRecordTriangles * 2 > tile.fineTriangles.size())
-        {
-            invalid("names a fine record it lacks");
-        }
-        for (int quadrant = 0; quadrant < 4; ++quadrant)
-        {
-            const int cell = (group / kGroupsPerAxis * 2 + quadrant / 2) * kCellsPerAxis + group % kGroupsPerAxis * 2 + quadrant % 2;
-            tile.levels[cell] = static_cast<std::uint8_t>(value < kCellMapFineBase ? value % kCellMapClassStep : 0);
-            for (int type = 0; type < kTriangleTypeCount; ++type)
-            {
-                const int triangle = type * kTrianglesPerType + cell;
-                if (value < kCellMapFineBase)
-                {
-                    tile.moveClasses[triangle] = static_cast<std::uint8_t>(value / kCellMapClassStep);
-                    continue;
-                }
-                const std::size_t offset = record + static_cast<std::size_t>(quadrant * 4 + type) * 2;
-                const auto code = static_cast<std::uint16_t>(tile.fineTriangles[offset] | tile.fineTriangles[offset + 1] << 8);
-                tile.fineCodes[triangle] = code;
-                if (code > kTriangleWalkable && code < kTriangleWalkable + kMoveClassCount)
-                {
-                    tile.moveClasses[triangle] = static_cast<std::uint8_t>(code - kTriangleWalkable);
-                }
-            }
-        }
-    }
-    return tile;
 }
 
 void PutUnsigned(std::vector<std::uint8_t>& bytes, std::uint32_t value, int count)
@@ -4375,7 +4207,7 @@ void JoinSurfaceTiles(std::vector<CompiledTile>& tiles)
                         continue;
                     }
                     // Components join within step height only, as within a tile; two terrain-level floors still open the side
-                    // between their triangles, whose steep codes rule on the slope.
+                    // between their triangles, which say whether the slope is walkable.
                     if (std::abs(fb->height - fa.height) <= kStepHeight)
                     {
                         parent[findRoot(base[index] + fa.component)] = findRoot(base[other] + fb->component);
@@ -4716,7 +4548,445 @@ std::vector<std::vector<std::int32_t>> FindUnreachedBorderGround(const std::vect
     return unreached;
 }
 
-// Join the compiled tiles and finish each, on all cores.
+/// Traces the slides of a map. A player on steep ground follows the steepest line down, without control, until the ground is
+/// under kWalkableSlopeDegrees again, and the whole way down counts as one fall (see docs/player-movement.md#sliding).
+class SlideTracer
+{
+public:
+    explicit SlideTracer(std::vector<CompiledTile>& tiles)
+        : tiles_(tiles)
+    {
+        slots_.fill(-1);
+        for (std::size_t index = 0; index < tiles.size(); ++index)
+        {
+            slots_[tiles[index].tileY * 64 + tiles[index].tileX] = static_cast<int>(index);
+        }
+    }
+
+    // Trace a slide from every edge where gentle ground meets steep ground that falls away from it.
+    void TraceAll()
+    {
+        std::vector<Counts> counts(tiles_.size());
+        Progress progress("Tracing slides", tiles_.size());
+        ParallelFor(tiles_.size(), [&](std::size_t index)
+        {
+            TraceTile(tiles_[index], counts[index]);
+            progress.Advance();
+        });
+        progress.Finish();
+        Counts total;
+        for (const Counts& count : counts)
+        {
+            total.edges += count.edges;
+            total.spread += count.spread;
+            total.placing += count.placing;
+            for (std::size_t result = 0; result < total.results.size(); ++result)
+            {
+                total.results[result] += count.results[result];
+            }
+        }
+        std::cout << "Slides: " << total.edges << " edges lead down steep ground; " << total.results[kLanded] << " slides land, "
+            << total.results[kTooDeep] << " drop " << kFallTiers.back() << " yd or more, " << total.results[kNoGround] << " reach no ground, "
+            << total.results[kObstacle] << " hit an obstacle, " << total.results[kStuck] << " get stuck, " << total.spread
+            << " land too far apart, " << total.placing << " have nowhere to start or land\n";
+    }
+
+private:
+    enum Result
+    {
+        kLanded,
+        kTooDeep,
+        kNoGround,
+        kObstacle,
+        kStuck,
+        kResultCount,
+    };
+
+    struct Counts
+    {
+        std::size_t edges = 0;
+        std::size_t spread = 0;
+        std::size_t placing = 0;
+        std::array<std::size_t, kResultCount> results{};
+    };
+
+    /// A fine triangle and its plane.
+    struct Triangle
+    {
+        const CompiledTile* tile = nullptr;
+        int cell = -1;
+        int type = -1;
+        double centerX = 0.0; // Terrain position of its cell's center.
+        double centerZ = 0.0;
+        double height = 0.0; // Height of the plane at the center.
+        double gradientX = 0.0;
+        double gradientZ = 0.0;
+        bool sloped = false; // Whether the plane is known.
+        const std::uint8_t* mask = nullptr; // Its cell's ground mask, or null.
+    };
+
+    struct Trace
+    {
+        Result result;
+        double x;
+        double z;
+        double drop;
+    };
+
+    std::vector<CompiledTile>& tiles_;
+    std::array<int, 4096> slots_{};
+
+    const CompiledTile* TileAt(int tileY, int tileX) const
+    {
+        const int slot = tileY < 0 || tileY >= 64 || tileX < 0 || tileX >= 64 ? -1 : slots_[tileY * 64 + tileX];
+        return slot < 0 ? nullptr : &tiles_[slot];
+    }
+
+    static int CodeOf(const CompiledTile& tile, int cell, int type)
+    {
+        const int triangle = type * kTrianglesPerType + cell;
+        return tile.levels[cell] > 0 ? kTriangleWalkable + tile.MoveClass(triangle) : tile.fineCodes[triangle];
+    }
+
+    static bool IsGentle(int code)
+    {
+        return code != kTriangleAbsent && code != kTriangleSteep;
+    }
+
+    static const std::uint8_t* MaskOf(const CompiledTile& tile, int cell)
+    {
+        const auto read = [](const std::vector<std::uint8_t>& bytes, std::size_t offset)
+        {
+            return bytes[offset] | bytes[offset + 1] << 8;
+        };
+        const int cellX = cell % kCellsPerAxis;
+        const int cellZ = cell / kCellsPerAxis;
+        const int record = read(tile.cellMap, static_cast<std::size_t>((cellZ / 2 * kGroupsPerAxis + cellX / 2) * 2)) - static_cast<int>(kCellMapFineBase);
+        if (record < 0 || static_cast<std::size_t>(record) * kGroupExtraBytes >= tile.groupExtras.size())
+        {
+            return nullptr;
+        }
+        const int mask = read(tile.groupExtras, static_cast<std::size_t>(record) * kGroupExtraBytes + static_cast<std::size_t>(cellZ % 2 * 2 + cellX % 2) * 2);
+        return mask == 0 ? nullptr : &tile.groundMasks[static_cast<std::size_t>(mask - 1) * kGroundMaskBytes];
+    }
+
+    // Whether a ground mask holds a sample in the triangle's largest walkable piece, the one the search reaches.
+    static bool MajorPieceHolds(const std::uint8_t* mask, int type, int wanted)
+    {
+        if (mask == nullptr)
+        {
+            return true;
+        }
+        const auto held = [&](int sample)
+        {
+            return SampleTriangles()[sample] == type && (mask[sample >> 3] >> (sample & 7) & 1) != 0;
+        };
+        std::array<int, kCellSamples> pieceOf;
+        pieceOf.fill(-1);
+        int best = -1;
+        std::size_t bestSize = 0;
+        for (int start = 0; start < kCellSamples; ++start)
+        {
+            if (pieceOf[start] >= 0 || !held(start))
+            {
+                continue;
+            }
+            std::vector<int> stack{start};
+            pieceOf[start] = start;
+            std::size_t size = 0;
+            while (!stack.empty())
+            {
+                const int sample = stack.back();
+                stack.pop_back();
+                ++size;
+                for (int side = 0; side < 4; ++side)
+                {
+                    const int x = sample % kRasterPerCell + kSideX[side];
+                    const int z = sample / kRasterPerCell + kSideZ[side];
+                    const int next = z * kRasterPerCell + x;
+                    if (x >= 0 && x < kRasterPerCell && z >= 0 && z < kRasterPerCell && pieceOf[next] < 0 && held(next))
+                    {
+                        pieceOf[next] = start;
+                        stack.push_back(next);
+                    }
+                }
+            }
+            if (size > bestSize)
+            {
+                best = start;
+                bestSize = size;
+            }
+        }
+        return best >= 0 && pieceOf[wanted] == best;
+    }
+
+    static Triangle MakeTriangle(const CompiledTile& tile, int cell, int type)
+    {
+        Triangle triangle;
+        triangle.tile = &tile;
+        triangle.cell = cell;
+        triangle.type = type;
+        const int cellX = cell % kCellsPerAxis;
+        const int cellZ = cell / kCellsPerAxis;
+        triangle.centerX = tile.originX + (cellX * 2 + 1) * kGridStep;
+        triangle.centerZ = tile.originZ + (cellZ * 2 + 1) * kGridStep;
+        triangle.sloped = TriangleGradient(tile.heightBytes, tile.heightMinimum, tile.heightScale, cellX, cellZ, 1, type,
+            triangle.gradientX, triangle.gradientZ);
+        if (triangle.sloped)
+        {
+            const std::size_t offset = HeightSampleIndex(cellX * 2 + 1, cellZ * 2 + 1) * 2;
+            triangle.height = tile.heightMinimum + (tile.heightBytes[offset] + tile.heightBytes[offset + 1] * 256) * tile.heightScale;
+        }
+        triangle.mask = MaskOf(tile, cell);
+        return triangle;
+    }
+
+    // Move to the triangle under a terrain position; false off the compiled map.
+    bool Locate(double x, double z, Triangle& triangle) const
+    {
+        const CompiledTile* tile = TileAt(static_cast<int>(std::floor(32.0 - x / kTileSize)), static_cast<int>(std::floor(32.0 - z / kTileSize)));
+        if (tile == nullptr)
+        {
+            return false;
+        }
+        const int cellX = std::clamp(static_cast<int>(std::floor((x - tile->originX) / (kGridStep * 2.0))), 0, kCellsPerAxis - 1);
+        const int cellZ = std::clamp(static_cast<int>(std::floor((z - tile->originZ) / (kGridStep * 2.0))), 0, kCellsPerAxis - 1);
+        const double offsetX = x - tile->originX - (cellX * 2 + 1) * kGridStep;
+        const double offsetZ = z - tile->originZ - (cellZ * 2 + 1) * kGridStep;
+        const int type = std::abs(offsetX) >= std::abs(offsetZ) ? (offsetX >= 0.0 ? 0 : 2) : (offsetZ >= 0.0 ? 1 : 3);
+        const int cell = cellZ * kCellsPerAxis + cellX;
+        if (triangle.tile != tile || triangle.cell != cell || triangle.type != type)
+        {
+            triangle = MakeTriangle(*tile, cell, type);
+        }
+        return true;
+    }
+
+    // Follow the steepest line down from a point just inside steep ground to the first gentle ground.
+    Trace Follow(double x, double z, double startHeight) const
+    {
+        Triangle triangle;
+        double lowest = std::numeric_limits<double>::infinity();
+        int stale = 0;
+        for (int step = 0; step < kSlideMaxSteps; ++step)
+        {
+            if (!Locate(x, z, triangle))
+            {
+                return {kNoGround, x, z, 0.0};
+            }
+            const int code = CodeOf(*triangle.tile, triangle.cell, triangle.type);
+            if (code == kTriangleAbsent)
+            {
+                return {kNoGround, x, z, 0.0};
+            }
+            const double offsetX = x - triangle.centerX;
+            const double offsetZ = z - triangle.centerZ;
+            if (triangle.mask != nullptr)
+            {
+                const int sampleX = std::clamp(static_cast<int>(std::floor((offsetX + kGridStep) / kRasterStep)), 0, kRasterPerCell - 1);
+                const int sampleZ = std::clamp(static_cast<int>(std::floor((offsetZ + kGridStep) / kRasterStep)), 0, kRasterPerCell - 1);
+                const int sample = sampleZ * kRasterPerCell + sampleX;
+                if ((triangle.mask[sample >> 3] >> (sample & 7) & 1) == 0)
+                {
+                    return {kObstacle, x, z, 0.0};
+                }
+            }
+            const double height = triangle.sloped ? triangle.height + triangle.gradientX * offsetX + triangle.gradientZ * offsetZ : lowest;
+            const double drop = startHeight - height;
+            if (IsGentle(code))
+            {
+                return {drop < kFallTiers.back() ? kLanded : kTooDeep, x, z, drop};
+            }
+            if (!(drop < kFallTiers.back()))
+            {
+                return {kTooDeep, x, z, drop};
+            }
+            if (height < lowest - kSlideLowerTolerance)
+            {
+                lowest = height;
+                stale = 0;
+            }
+            else if (++stale >= kSlideStaleSteps)
+            {
+                break;
+            }
+            const double slope = std::hypot(triangle.gradientX, triangle.gradientZ);
+            x -= kSlideStep * triangle.gradientX / slope;
+            z -= kSlideStep * triangle.gradientZ / slope;
+        }
+        return {kStuck, x, z, 0.0};
+    }
+
+    // Find the sample nearest to a terrain position that a player can stand on and the search reaches, in a tile's samples.
+    // Within reach samples of the position's own one; only within distance yards of it, and on one triangle when given.
+    bool FindSample(const CompiledTile& base, double x, double z, int reach, double distance, const CompiledTile* onTile, int onTriangle,
+        int& foundX, int& foundZ) const
+    {
+        const int centerX = static_cast<int>(std::floor((x - base.originX) / kRasterStep));
+        const int centerZ = static_cast<int>(std::floor((z - base.originZ) / kRasterStep));
+        double best = distance;
+        bool found = false;
+        for (int sampleZ = centerZ - reach; sampleZ <= centerZ + reach; ++sampleZ)
+        {
+            for (int sampleX = centerX - reach; sampleX <= centerX + reach; ++sampleX)
+            {
+                const double apart = std::hypot(base.originX + (sampleX + 0.5) * kRasterStep - x, base.originZ + (sampleZ + 0.5) * kRasterStep - z);
+                if (apart >= best)
+                {
+                    continue;
+                }
+                // Terrain +X is the tile with the next lower tileY, and terrain +Z the one with the next lower tileX.
+                const int acrossX = sampleX < 0 ? -1 : sampleX >= kRasterSide ? 1 : 0;
+                const int acrossZ = sampleZ < 0 ? -1 : sampleZ >= kRasterSide ? 1 : 0;
+                const CompiledTile* tile = TileAt(base.tileY - acrossX, base.tileX - acrossZ);
+                if (tile == nullptr)
+                {
+                    continue;
+                }
+                const int localX = sampleX - acrossX * kRasterSide;
+                const int localZ = sampleZ - acrossZ * kRasterSide;
+                const int cell = localZ / kRasterPerCell * kCellsPerAxis + localX / kRasterPerCell;
+                const int sample = localZ % kRasterPerCell * kRasterPerCell + localX % kRasterPerCell;
+                const int type = SampleTriangles()[sample];
+                if ((onTile != nullptr && (tile != onTile || type * kTrianglesPerType + cell != onTriangle)) || !IsGentle(CodeOf(*tile, cell, type))
+                    || !MajorPieceHolds(MaskOf(*tile, cell), type, sample))
+                {
+                    continue;
+                }
+                best = apart;
+                foundX = sampleX;
+                foundZ = sampleZ;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    void TraceTile(CompiledTile& tile, Counts& counts) const
+    {
+        for (int triangle = 0; triangle < kTriangleSlotCount; ++triangle)
+        {
+            const int cell = triangle % kTrianglesPerType;
+            const int type = triangle / kTrianglesPerType;
+            if (tile.levels[cell] > 0 || tile.fineCodes[triangle] != kTriangleSteep)
+            {
+                continue;
+            }
+            const Triangle steep = MakeTriangle(tile, cell, type);
+            for (int side = 0; side < 3; ++side)
+            {
+                TraceEdge(tile, steep, side, counts);
+            }
+        }
+    }
+
+    // Trace the slide over one side of a steep triangle, in from the gentle triangle beyond it.
+    void TraceEdge(CompiledTile& tile, const Triangle& steep, int side, Counts& counts) const
+    {
+        const int* entry = kNeighbors[steep.type][side];
+        const bool external = entry[1] != 0 || entry[2] != 0;
+        int cellX = steep.cell % kCellsPerAxis + entry[1];
+        int cellZ = steep.cell / kCellsPerAxis + entry[2];
+        const CompiledTile* gentleTile = &tile;
+        if (cellX < 0 || cellX >= kCellsPerAxis || cellZ < 0 || cellZ >= kCellsPerAxis)
+        {
+            gentleTile = TileAt(tile.tileY - entry[1], tile.tileX - entry[2]);
+            cellX = (cellX + kCellsPerAxis) % kCellsPerAxis;
+            cellZ = (cellZ + kCellsPerAxis) % kCellsPerAxis;
+        }
+        const int gentleCell = cellZ * kCellsPerAxis + cellX;
+        if (gentleTile == nullptr || !IsGentle(CodeOf(*gentleTile, gentleCell, entry[0])))
+        {
+            return;
+        }
+        const std::uint8_t* gentleMask = MaskOf(*gentleTile, gentleCell);
+        const int bit = external ? steep.type : entry[0] == (steep.type + 1) % kTriangleTypeCount ? 4 + steep.type : 4 + entry[0];
+        const int gentleBit = external ? entry[0] : bit;
+        if ((steep.mask != nullptr && (steep.mask[kSampleMaskBytes] >> bit & 1) == 0)
+            || (gentleMask != nullptr && (gentleMask[kSampleMaskBytes] >> gentleBit & 1) == 0))
+        {
+            return;
+        }
+
+        // The edge's middle and direction, and the direction across it into the steep triangle.
+        const double middleX = steep.centerX + (entry[3] - 2) * kGridStep / 2.0;
+        const double middleZ = steep.centerZ + (entry[4] - 2) * kGridStep / 2.0;
+        double alongX = middleX - steep.centerX;
+        double alongZ = middleZ - steep.centerZ;
+        double half = std::hypot(alongX, alongZ);
+        if (external)
+        {
+            std::swap(alongX, alongZ);
+            half = kGridStep;
+        }
+        const double alongLength = std::hypot(alongX, alongZ);
+        alongX /= alongLength;
+        alongZ /= alongLength;
+        double acrossX = -alongZ;
+        double acrossZ = alongX;
+        const double towardX = steep.centerX + kSideX[steep.type] * kGridStep * 2.0 / 3.0 - middleX;
+        const double towardZ = steep.centerZ + kSideZ[steep.type] * kGridStep * 2.0 / 3.0 - middleZ;
+        if (acrossX * towardX + acrossZ * towardZ < 0.0)
+        {
+            acrossX = -acrossX;
+            acrossZ = -acrossZ;
+        }
+        const double descent = -(steep.gradientX * acrossX + steep.gradientZ * acrossZ) / std::hypot(steep.gradientX, steep.gradientZ);
+        if (descent < kSlideMinDescent)
+        {
+            return;
+        }
+
+        // Trace from several places along the edge, the middle first, since a player does not leave it at an exact point.
+        ++counts.edges;
+        Trace middle{};
+        double drop = 0.0;
+        for (std::size_t index = 0; index < kSlideStarts.size(); ++index)
+        {
+            const double x = middleX + alongX * half * kSlideStarts[index] + acrossX * kSlideStartInset;
+            const double z = middleZ + alongZ * half * kSlideStarts[index] + acrossZ * kSlideStartInset;
+            const Trace trace = Follow(x, z, steep.height + steep.gradientX * (x - steep.centerX) + steep.gradientZ * (z - steep.centerZ));
+            if (trace.result != kLanded)
+            {
+                ++counts.results[trace.result];
+                return;
+            }
+            if (index == 0)
+            {
+                middle = trace;
+            }
+            else if (std::hypot(trace.x - middle.x, trace.z - middle.z) > kSlideLandingSpread)
+            {
+                ++counts.spread;
+                return;
+            }
+            drop = std::max(drop, trace.drop);
+        }
+
+        Slide slide{};
+        if (!FindSample(*gentleTile, middleX, middleZ, static_cast<int>(kSlideMouthReach / kRasterStep) + 1, kSlideMouthReach, gentleTile,
+                entry[0] * kTrianglesPerType + gentleCell, slide.mouthX, slide.mouthZ)
+            || !FindSample(*gentleTile, middle.x, middle.z, kSlideLandingReach, std::numeric_limits<double>::infinity(), nullptr, 0, slide.landingX, slide.landingZ)
+            || std::abs(slide.landingX - slide.mouthX) > kSlideMaxOffset || std::abs(slide.landingZ - slide.mouthZ) > kSlideMaxOffset)
+        {
+            ++counts.placing;
+            return;
+        }
+        slide.drop = std::max(0, static_cast<int>(std::ceil(drop * kSlideDropScale)));
+        if (!(slide.drop / kSlideDropScale < kFallTiers.back()))
+        {
+            ++counts.results[kTooDeep];
+            return;
+        }
+        ++counts.results[kLanded];
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const_cast<CompiledTile*>(gentleTile)->slides.push_back(slide);
+    }
+
+    mutable std::mutex mutex_; // Guards the tiles' slides: an edge on a seam belongs to the tile of its gentle side.
+};
+
+// Join the compiled tiles and finish each, on all cores, then trace the slides between them.
 void FinishSurfaceTiles(std::vector<CompiledTile>& tiles)
 {
     JoinSurfaceTiles(tiles);
@@ -4767,6 +5037,7 @@ void FinishSurfaceTiles(std::vector<CompiledTile>& tiles)
             Fail(error);
         }
     }
+    SlideTracer(tiles).TraceAll();
     for (CompiledTile& tile : tiles)
     {
         tile.surfaceData = {};
@@ -5041,47 +5312,6 @@ int FacingSide(int neighborType, int currentType, bool external)
     Fail("triangle neighbor table is inconsistent");
 }
 
-// A portal pair of a steep triangle whose walkability differs from the steep rule. Slots name the triangle's portals as the
-// runtime does: 1 to 3 its sides, and kSteepLinkSlotBase + k the link in the k-th record of its cell's layer links.
-struct SteepPair
-{
-    int from;
-    int to;
-    bool allowed;
-};
-using SteepExceptionMap = std::map<std::int64_t, std::vector<SteepPair>>; // By triangle leaf key: tile index * 65536 + triangle.
-
-// Read the lines "tileY tileX triangle fromSlot toSlot allowed" that tools\compiler\steep_exceptions.lua writes.
-SteepExceptionMap ReadSteepExceptions(const fs::path& path)
-{
-    std::ifstream input(path);
-    if (!input)
-    {
-        Fail("unable to open steep exceptions: " + path.string());
-    }
-    SteepExceptionMap exceptions;
-    int tileY = 0;
-    int tileX = 0;
-    int triangle = 0;
-    int from = 0;
-    int to = 0;
-    int allowed = 0;
-    while (input >> tileY >> tileX >> triangle >> from >> to >> allowed)
-    {
-        if (tileY < 0 || tileY >= 64 || tileX < 0 || tileX >= 64 || triangle < 0 || triangle >= kTriangleSlotCount
-            || from < 1 || from >= kSteepSlotLimit || to < 1 || to >= kSteepSlotLimit || from == to || (allowed != 0 && allowed != 1))
-        {
-            Fail("invalid steep exception in " + path.string());
-        }
-        exceptions[static_cast<std::int64_t>(tileY * 64 + tileX) * kTriangleSlotCount + triangle].push_back({from, to, allowed == 1});
-    }
-    if (!input.eof())
-    {
-        Fail("unreadable steep exceptions: " + path.string());
-    }
-    return exceptions;
-}
-
 struct GraphLeaf
 {
     int tile;
@@ -5091,10 +5321,7 @@ struct GraphLeaf
     int leafZ;
     int size;
     int cluster;
-    bool steep;
-    double gradientX;
-    double gradientZ;
-    int moveClass = 0; // Layer pieces and steep triangles are walked.
+    int moveClass = 0; // Layer pieces are walked.
     bool piece = false;
     int cell = 0; // A layer piece's cell and node.
     int node = 0;
@@ -5109,7 +5336,23 @@ struct GraphPortal
     int sideB;
     double worldX;
     double worldY;
-    int direction = -1; // A link's direction (0 within a cell, else the side plus one), or -1 for a triangle side.
+    int direction = -1; // A link's direction (0 within a cell, else the side plus one), or -1 for another portal.
+    int slide = -1; // Index of the slide, or -1. A slide leads one way, from leafA to leafB, and its position is its landing.
+};
+
+/// A slide as the graph sees it.
+struct GraphSlide
+{
+    int tile;
+    Slide data;
+    int leafA; // The leaf it starts on.
+    int leafB; // The leaf it lands on.
+    double mouthX; // World position of its start.
+    double mouthY;
+    double landingX;
+    double landingY;
+    double length;
+    int tier; // Index in kFallTiers of the lowest fall limit that allows it.
 };
 
 struct LeafPortal
@@ -5146,6 +5389,14 @@ struct GraphEdge
 {
     int target;
     std::array<std::uint16_t, kMoveClassCount> lengths;
+    int tier; // Index in kFallTiers of the lowest fall limit that allows it.
+};
+
+/// A path kept between two entrances: its length in each class and its tier.
+struct EdgeVariant
+{
+    MoveLengths lengths;
+    int tier;
 };
 
 /// A move between two portals of a cluster, across one leaf.
@@ -5155,6 +5406,7 @@ struct GraphArc
     int moveClass;
     double length;
     int leaf;
+    int slide = -1; // The slide it ends with, or -1; length is then the walk to its mouth.
 };
 
 /// A point of a path between two entrances while it is straightened, with the layer pieces on its two sides, or -1 for the ground.
@@ -5169,8 +5421,7 @@ struct PathPoint
 class MapGraphBuilder
 {
 public:
-    MapGraphBuilder(std::vector<CompiledTile>& tiles, const SteepExceptionMap& steepExceptions)
-        : steepExceptions_(steepExceptions)
+    explicit MapGraphBuilder(std::vector<CompiledTile>& tiles)
     {
         tileSlots_.fill(-1);
         for (CompiledTile& tile : tiles)
@@ -5215,10 +5466,7 @@ public:
     {
         RunGraphStep("Collecting leaves", [&]() { CollectLeaves(); });
         RunGraphStep("Collecting portals", [&]() { CollectPortals(); });
-        if (!steepExceptions_.empty())
-        {
-            RunGraphStep("Applying steep exceptions", [&]() { ApplySteepExceptions(); });
-        }
+        RunGraphStep("Choosing slides", [&]() { ChooseSlides(); });
         RunGraphStep("Grouping cluster entrances", [&]() { CollectEntrances(); });
         RunGraphStep("Computing intra-cluster costs", [&]() { ComputeIntraClusterCosts(); });
         RunGraphStep("Computing hub reachability", [&]() { ComputeHubReachability(); });
@@ -5235,9 +5483,10 @@ private:
     std::map<int, std::vector<int>> clusterLeaves_;
     std::map<int, std::vector<int>> clusterEntrances_;
     std::map<int, std::vector<std::vector<GraphEdge>>> clusterEdges_;
-    std::unordered_map<int, std::pair<std::uint16_t, std::uint16_t>> hubMasks_; // Entrance portal: hubs it reaches, hubs reaching it.
-    const SteepExceptionMap& steepExceptions_;
-    std::unordered_map<int, std::unordered_map<int, bool>> steepOverrides_; // Leaf index: walkability by fromSlot * 256 + toSlot.
+    std::vector<std::vector<LeafPortal>> portalLists_; // Each leaf's portals until they are packed into leafPortals_.
+    std::vector<GraphSlide> slides_;
+    // Entrance portal: hubs it reaches and hubs reaching it, for each fall tier.
+    std::unordered_map<int, std::array<std::pair<std::uint16_t, std::uint16_t>, kFallTierCount>> hubMasks_;
 
     static int ReadU16(const std::vector<std::uint8_t>& bytes, std::size_t offset)
     {
@@ -5333,17 +5582,10 @@ private:
                     {
                         // As the runtime's GetSearchLeaf: a merged leaf is walkable; a fine one follows its code.
                         const int triangle = type * kTrianglesPerType + cellZ * kCellsPerAxis + cellX;
-                        const std::uint16_t code = level > 0 ? kTriangleWalkable : view.tile->fineCodes[triangle];
-                        const bool steep = code >= kTriangleSteepBase;
-                        if (code == kTriangleAbsent)
+                        const std::uint8_t code = level > 0 ? kTriangleWalkable : view.tile->fineCodes[triangle];
+                        if (code == kTriangleAbsent || code == kTriangleSteep)
                         {
                             continue;
-                        }
-                        double gradientX = 0.0;
-                        double gradientZ = 0.0;
-                        if (steep)
-                        {
-                            DecodeSteepDirection(code, gradientX, gradientZ);
                         }
 
                         GraphLeaf leaf{};
@@ -5355,10 +5597,7 @@ private:
                         leaf.size = size;
                         leaf.cluster = (view.tile->tileY * 64 + view.tile->tileX) * kClustersPerTile
                             + (leafZ / kClusterCells) * kClustersPerAxis + leafX / kClusterCells;
-                        leaf.gradientX = gradientX;
-                        leaf.gradientZ = gradientZ;
-                        leaf.steep = steep;
-                        leaf.moveClass = steep ? 0 : view.tile->MoveClass(triangle);
+                        leaf.moveClass = view.tile->MoveClass(triangle);
                         view.leafIndex[triangle] = static_cast<int>(leaves_.size());
                         clusterLeaves_[leaf.cluster].push_back(static_cast<int>(leaves_.size()));
                         leaves_.push_back(leaf);
@@ -5501,7 +5740,8 @@ private:
 
     void CollectPortals()
     {
-        std::vector<std::vector<LeafPortal>> lists(leaves_.size());
+        std::vector<std::vector<LeafPortal>>& lists = portalLists_;
+        lists.assign(leaves_.size(), {});
         for (int index = 0; index < static_cast<int>(leaves_.size()); ++index)
         {
             const GraphLeaf& leaf = leaves_[index];
@@ -5539,7 +5779,13 @@ private:
             }
         }
         CollectLinkPortals(lists);
+        PackPortalLists();
+    }
 
+    void PackPortalLists()
+    {
+        const std::vector<std::vector<LeafPortal>>& lists = portalLists_;
+        leafPortals_.clear();
         leafPortalStart_.assign(leaves_.size() + 1, 0);
         for (std::size_t index = 0; index < leaves_.size(); ++index)
         {
@@ -5591,7 +5837,9 @@ private:
                     const int targetLeaf = targetView == nullptr ? -1 : LeafOfNode(*targetView, targetCell, target);
                     if (sourceLeaf < 0 || targetLeaf < 0)
                     {
-                        ++missing;
+                        // Steep ground is no leaf, so a link to it leads nowhere.
+                        missing += sourceLeaf < 0 || targetView == nullptr || target >= kLayerNodeBase
+                            || targetView->tile->fineCodes[target * kTrianglesPerType + targetCell] != kTriangleSteep ? 1 : 0;
                         continue;
                     }
                     if (target >= kLayerNodeBase && KeyOf(leaves_[targetLeaf]) < KeyOf(leaves_[sourceLeaf]))
@@ -5648,133 +5896,268 @@ private:
         }
     }
 
-    // The slot of a portal on a ground triangle leaf, as the runtime numbers it: the side plus one, or for a link,
-    // kSteepLinkSlotBase plus the place among the cell's link records of the triangle's own record of it.
-    int PortalSlot(int leafIndex, int portalIndex) const
+    // Where a move across a leaf starts after a portal: a slide ends at its landing, which is its position.
+    // Where it ends before one: at a slide's mouth.
+    double WalkLength(const GraphPortal& from, const GraphPortal& to) const
     {
-        for (std::size_t entry = leafPortalStart_[leafIndex]; entry < leafPortalStart_[leafIndex + 1]; ++entry)
+        const double endX = to.slide >= 0 ? slides_[to.slide].mouthX : to.worldX;
+        const double endY = to.slide >= 0 ? slides_[to.slide].mouthY : to.worldY;
+        return std::hypot(endX - from.worldX, endY - from.worldY);
+    }
+
+    double SlideLength(const GraphPortal& portal) const
+    {
+        return portal.slide >= 0 ? slides_[portal.slide].length : 0.0;
+    }
+
+    int SlideTier(const GraphPortal& portal) const
+    {
+        return portal.slide >= 0 ? slides_[portal.slide].tier : 0;
+    }
+
+    // The ground leaf holding a sample, numbered from a tile's origin and possibly on a neighboring tile; -1 without one.
+    int LeafAtSample(const GraphTileView& base, int sampleX, int sampleZ) const
+    {
+        const int acrossX = sampleX < 0 ? -1 : sampleX >= kRasterSide ? 1 : 0;
+        const int acrossZ = sampleZ < 0 ? -1 : sampleZ >= kRasterSide ? 1 : 0;
+        const GraphTileView* view = View(base.tile->tileY - acrossX, base.tile->tileX - acrossZ);
+        if (view == nullptr)
         {
-            const LeafPortal& listed = leafPortals_[entry];
-            if (listed.portal != portalIndex)
+            return -1;
+        }
+        sampleX -= acrossX * kRasterSide;
+        sampleZ -= acrossZ * kRasterSide;
+        int level = 0;
+        int leafX = 0;
+        int leafZ = 0;
+        int size = 1;
+        AdaptiveCell(*view, sampleX / kRasterPerCell, sampleZ / kRasterPerCell, level, leafX, leafZ, size);
+        // As SampleTriangles: a sample on a diagonal belongs to the lower type.
+        const double x = sampleX + 0.5 - (leafX + size / 2.0) * kRasterPerCell;
+        const double z = sampleZ + 0.5 - (leafZ + size / 2.0) * kRasterPerCell;
+        const int type = x >= std::abs(z) ? 0 : z >= std::abs(x) ? 1 : -x >= std::abs(z) ? 2 : 3;
+        return view->leafIndex[type * kTrianglesPerType + leafZ * kCellsPerAxis + leafX];
+    }
+
+    // The shortest way from a slide's mouth to its landing without it, over ground and the slides already kept, if it is at most
+    // limit yards; infinity otherwise. keptFrom lists the kept slides by the leaf they start on.
+    double DetourLength(const GraphSlide& slide, double limit, const std::unordered_map<int, std::vector<int>>& keptFrom,
+        std::unordered_map<int, double>& distance) const
+    {
+        using QueueEntry = std::pair<double, int>;
+        std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> queue;
+        distance.clear();
+        double best = std::numeric_limits<double>::infinity();
+        const auto enter = [&](auto& self, int leafIndex, int enteredSide, double worldX, double worldY, double cost) -> void
+        {
+            if (leafIndex == slide.leafB)
+            {
+                best = std::min(best, cost + std::hypot(slide.landingX - worldX, slide.landingY - worldY));
+            }
+            for (std::size_t entry = leafPortalStart_[leafIndex]; entry < leafPortalStart_[leafIndex + 1]; ++entry)
+            {
+                const LeafPortal& next = leafPortals_[entry];
+                if (next.side == enteredSide)
+                {
+                    continue;
+                }
+                const GraphPortal& target = portals_[next.portal];
+                const double candidate = cost + std::hypot(target.worldX - worldX, target.worldY - worldY);
+                if (candidate + std::hypot(slide.landingX - target.worldX, slide.landingY - target.worldY) > limit)
+                {
+                    continue;
+                }
+                const auto [known, inserted] = distance.emplace(next.portal, candidate);
+                if (inserted || candidate < known->second)
+                {
+                    known->second = candidate;
+                    queue.push({candidate, next.portal});
+                }
+            }
+            const auto found = keptFrom.find(leafIndex);
+            for (std::size_t index = 0; found != keptFrom.end() && index < found->second.size(); ++index)
+            {
+                const GraphSlide& other = slides_[found->second[index]];
+                const double candidate = cost + std::hypot(other.mouthX - worldX, other.mouthY - worldY) + other.length;
+                if (candidate + std::hypot(slide.landingX - other.landingX, slide.landingY - other.landingY) > limit)
+                {
+                    continue;
+                }
+                const int node = -1 - found->second[index];
+                const auto [known, inserted] = distance.emplace(node, candidate);
+                if (inserted || candidate < known->second)
+                {
+                    known->second = candidate;
+                    self(self, other.leafB, kSlideInSide, other.landingX, other.landingY, candidate);
+                }
+            }
+        };
+        enter(enter, slide.leafA, kSlideInSide, slide.mouthX, slide.mouthY, 0.0);
+        while (!queue.empty())
+        {
+            const auto [cost, current] = queue.top();
+            queue.pop();
+            if (cost >= best)
+            {
+                break;
+            }
+            if (cost > distance[current])
             {
                 continue;
             }
-            if (listed.side != kLinkPortalSide)
-            {
-                return listed.side + 1;
-            }
-            // A link to the ground is owned by its piece's record; the triangle's own record names the piece back.
-            const GraphPortal& portal = portals_[portalIndex];
-            const GraphLeaf& ground = leaves_[leafIndex];
-            const GraphLeaf& piece = leaves_[portal.leafA];
-            const GraphTileView& view = views_[ground.tile];
-            const std::int32_t record = view.layerCell[ground.leafZ * kCellsPerAxis + ground.leafX];
-            if (record >= 0 && portal.leafB == leafIndex)
-            {
-                const std::vector<std::uint8_t>& cells = view.tile->layerCells;
-                const std::size_t base = static_cast<std::size_t>(record);
-                const std::uint32_t firstLink = cells[base + 5] | cells[base + 6] << 8 | cells[base + 7] << 16;
-                const int linkCount = ReadU16(cells, base + 8);
-                for (int index = 0; index < linkCount; ++index)
-                {
-                    const std::size_t offset = static_cast<std::size_t>(firstLink + static_cast<std::uint32_t>(index)) * kLayerLinkBytes;
-                    const int packed = ReadU16(view.tile->layerLinks, offset + 1);
-                    if (view.tile->layerLinks[offset] == ground.type && (packed & 7) == kLinkReverse[portal.direction]
-                        && packed >> 3 == piece.node)
-                    {
-                        return kSteepLinkSlotBase + index;
-                    }
-                }
-            }
-            Fail("a link portal of a steep triangle has no record of its own");
+            const GraphPortal& portal = portals_[current];
+            enter(enter, portal.leafA, portal.sideA, portal.worldX, portal.worldY, cost);
+            enter(enter, portal.leafB, portal.sideB, portal.worldX, portal.worldY, cost);
         }
-        return -1;
+        return best <= limit ? best : std::numeric_limits<double>::infinity();
     }
 
-    // Whether a move across a leaf from one of its portals to another is allowed: the steep rule's answer, unless a steep
-    // exception overrides it.
-    bool IsMovePermitted(int leafIndex, int fromPortal, int toPortal, bool rule) const
+    // Keep the slides that save a detour, make them portals, and encode each tile's slides field: per cluster a uint16 index of its
+    // first slide, then per slide two uint24: 9 bits each of its mouth sample within the cluster along X and Z and the low 6 bits of
+    // its drop, then 9 bits each of the landing's offset plus 256 and the high 6 bits of the drop.
+    void ChooseSlides()
     {
-        const auto found = steepOverrides_.find(leafIndex);
-        if (found == steepOverrides_.end())
+        constexpr int kClusterSamples = kClusterCells * kRasterPerCell;
+        std::map<int, std::vector<int>> byCluster;
+        std::size_t unplaced = 0;
+        for (int slot = 0; slot < static_cast<int>(views_.size()); ++slot)
         {
-            return rule;
-        }
-        const auto pair = found->second.find(PortalSlot(leafIndex, fromPortal) * 256 + PortalSlot(leafIndex, toPortal));
-        return pair == found->second.end() ? rule : pair->second;
-    }
-
-    // Load the steep exceptions into per-leaf overrides, checking that each names a steep triangle and two of its portals, and
-    // encode each tile's steepExceptions field: a uint16 count of triangles, then per triangle in ID order a uint16 triangle ID
-    // and a uint16 byte offset of its pairs in the field; at that offset a uint8 pair count, then per pair a uint8 from slot
-    // plus 128 when the pair is walkable, and a uint8 to slot.
-    void ApplySteepExceptions()
-    {
-        std::map<int, std::map<int, const std::vector<SteepPair>*>> byTile; // Tile slot: pairs by triangle.
-        std::size_t pairCount = 0;
-        for (const auto& [leafKey, pairs] : steepExceptions_)
-        {
-            const int tileIndex = static_cast<int>(leafKey / kTriangleSlotCount);
-            const int triangle = static_cast<int>(leafKey % kTriangleSlotCount);
-            const int slot = tileSlots_[tileIndex];
-            const int leafIndex = slot < 0 ? -1 : views_[slot].leafIndex[triangle];
-            if (leafIndex < 0 || !leaves_[leafIndex].steep || leaves_[leafIndex].size != 1)
+            const GraphTileView& view = views_[slot];
+            CompiledTile& tile = *view.tile;
+            std::vector<Slide>& found = tile.slides;
+            // Threads found them in any order.
+            std::sort(found.begin(), found.end(), [](const Slide& a, const Slide& b)
             {
-                Fail("a steep exception names no steep fine triangle: tile " + std::to_string(tileIndex / 64) + "_"
-                    + std::to_string(tileIndex % 64) + " triangle " + std::to_string(triangle) + "; regenerate the exceptions");
-            }
-            std::unordered_set<int> slots;
-            for (std::size_t entry = leafPortalStart_[leafIndex]; entry < leafPortalStart_[leafIndex + 1]; ++entry)
+                return std::tie(a.mouthZ, a.mouthX, a.landingZ, a.landingX, a.drop) < std::tie(b.mouthZ, b.mouthX, b.landingZ, b.landingX, b.drop);
+            });
+            for (const Slide& data : found)
             {
-                slots.insert(PortalSlot(leafIndex, leafPortals_[entry].portal));
-            }
-            std::unordered_map<int, bool>& overrides = steepOverrides_[leafIndex];
-            for (const SteepPair& pair : pairs)
-            {
-                if (!slots.count(pair.from) || !slots.count(pair.to))
+                GraphSlide slide{};
+                slide.tile = slot;
+                slide.data = data;
+                slide.leafA = LeafAtSample(view, data.mouthX, data.mouthZ);
+                slide.leafB = LeafAtSample(view, data.landingX, data.landingZ);
+                if (slide.leafA < 0 || slide.leafB < 0)
                 {
-                    Fail("a steep exception names a portal its triangle lacks: tile " + std::to_string(tileIndex / 64) + "_"
-                        + std::to_string(tileIndex % 64) + " triangle " + std::to_string(triangle) + "; regenerate the exceptions");
+                    ++unplaced;
+                    continue;
                 }
-                overrides[pair.from * 256 + pair.to] = pair.allowed;
+                slide.mouthX = tile.originZ + (data.mouthZ + 0.5) * kRasterStep;
+                slide.mouthY = tile.originX + (data.mouthX + 0.5) * kRasterStep;
+                slide.landingX = tile.originZ + (data.landingZ + 0.5) * kRasterStep;
+                slide.landingY = tile.originX + (data.landingX + 0.5) * kRasterStep;
+                slide.length = std::hypot(slide.landingX - slide.mouthX, slide.landingY - slide.mouthY);
+                while (!(data.drop / kSlideDropScale < kFallTiers[slide.tier]))
+                {
+                    ++slide.tier;
+                }
+                const int cluster = (tile.tileY * 64 + tile.tileX) * kClustersPerTile + data.mouthZ / kClusterSamples * kClustersPerAxis
+                    + data.mouthX / kClusterSamples;
+                byCluster[cluster].push_back(static_cast<int>(slides_.size()));
+                slides_.push_back(slide);
             }
-            byTile[slot][triangle] = &pairs;
-            pairCount += pairs.size();
+            found = {};
+        }
+        if (unplaced > 0)
+        {
+            Fail(std::to_string(unplaced) + " slides start or land on no leaf");
         }
 
+        // Within a cluster, the lowest falls come first, so that a slide is never dropped for a way that needs a higher fall.
+        std::vector<std::pair<int, std::vector<int>*>> clusters;
+        for (auto& [cluster, members] : byCluster)
+        {
+            clusters.push_back({cluster, &members});
+        }
+        std::vector<char> keep(slides_.size(), 0);
+        ParallelFor(clusters.size(), [&](std::size_t index)
+        {
+            std::vector<int> order = *clusters[index].second;
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b)
+            {
+                return std::tie(slides_[a].tier, slides_[a].length) < std::tie(slides_[b].tier, slides_[b].length);
+            });
+            std::unordered_map<int, std::vector<int>> keptFrom;
+            std::unordered_map<int, double> distance;
+            for (const int member : order)
+            {
+                const GraphSlide& slide = slides_[member];
+                const double limit = slide.length * kSlideDetourFactor + kSlideDetourAllowance;
+                if (DetourLength(slide, limit, keptFrom, distance) > limit)
+                {
+                    keep[member] = 1;
+                    keptFrom[slide.leafA].push_back(member);
+                }
+            }
+        });
+
+        std::array<std::size_t, kFallTierCount> traced{};
+        std::array<std::size_t, kFallTierCount> kept{};
         std::size_t byteCount = 0;
-        for (const auto& [slot, triangles] : byTile)
+        for (std::size_t index = 0; index < slides_.size(); ++index)
         {
-            std::vector<std::uint8_t>& bytes = views_[slot].tile->steepExceptions;
-            bytes.clear();
-            const auto put16 = [&](std::size_t offset, std::size_t value)
-            {
-                if (value > 0xFFFF)
-                {
-                    Fail("a tile's steep exceptions exceed 64 KiB");
-                }
-                bytes[offset] = static_cast<std::uint8_t>(value & 0xFF);
-                bytes[offset + 1] = static_cast<std::uint8_t>(value >> 8);
-            };
-            bytes.assign(2 + triangles.size() * 4, 0);
-            put16(0, triangles.size());
-            std::size_t index = 0;
-            for (const auto& [triangle, pairs] : triangles)
-            {
-                put16(2 + index * 4, static_cast<std::size_t>(triangle));
-                put16(2 + index * 4 + 2, bytes.size());
-                bytes.push_back(static_cast<std::uint8_t>(pairs->size()));
-                for (const SteepPair& pair : *pairs)
-                {
-                    bytes.push_back(static_cast<std::uint8_t>(pair.from + (pair.allowed ? 128 : 0)));
-                    bytes.push_back(static_cast<std::uint8_t>(pair.to));
-                }
-                ++index;
-            }
-            byteCount += bytes.size();
+            ++traced[slides_[index].tier];
+            kept[slides_[index].tier] += keep[index] ? 1 : 0;
         }
-        std::cout << "Steep exceptions: " << pairCount << " portal pairs on " << steepExceptions_.size() << " triangles, "
-            << byteCount << " bytes\n";
+        for (GraphTileView& view : views_)
+        {
+            std::vector<std::uint8_t> header;
+            std::vector<std::uint8_t> records;
+            const int tileIndex = view.tile->tileY * 64 + view.tile->tileX;
+            for (int local = 0; local < kClustersPerTile; ++local)
+            {
+                PutU16(header, static_cast<unsigned int>(records.size() / kSlideBytes));
+                const auto members = byCluster.find(tileIndex * kClustersPerTile + local);
+                std::uint32_t count = 0;
+                for (std::size_t member = 0; members != byCluster.end() && member < members->second.size(); ++member)
+                {
+                    const int index = members->second[member];
+                    if (!keep[index])
+                    {
+                        continue;
+                    }
+                    const GraphSlide& slide = slides_[index];
+                    const Slide& data = slide.data;
+                    const auto drop = static_cast<std::uint32_t>(data.drop);
+                    PutUnsigned(records, static_cast<std::uint32_t>(data.mouthX % kClusterSamples) | static_cast<std::uint32_t>(data.mouthZ % kClusterSamples) << 9
+                        | (drop & 63U) << 18, 3);
+                    PutUnsigned(records, static_cast<std::uint32_t>(data.landingX - data.mouthX + 256) | static_cast<std::uint32_t>(data.landingZ - data.mouthZ + 256) << 9
+                        | drop >> 6 << 18, 3);
+                    if (count >= kSlideClusterSlots || records.size() / kSlideBytes > 0xFFFF)
+                    {
+                        Fail(DescribeCluster(tileIndex * kClustersPerTile + local) + " has more slides than the format holds");
+                    }
+                    GraphPortal portal{};
+                    portal.key = kSlidePortalBase + static_cast<std::uint32_t>(tileIndex) * kSlideTileSlots
+                        + static_cast<std::uint32_t>(local) * kSlideClusterSlots + count++;
+                    portal.leafA = slide.leafA;
+                    portal.leafB = slide.leafB;
+                    portal.sideA = kSlideOutSide;
+                    portal.sideB = kSlideInSide;
+                    portal.worldX = slide.landingX;
+                    portal.worldY = slide.landingY;
+                    portal.slide = index;
+                    const int portalIndex = static_cast<int>(portals_.size());
+                    portals_.push_back(portal);
+                    portalLists_[slide.leafA].push_back({portalIndex, kSlideOutSide});
+                    portalLists_[slide.leafB].push_back({portalIndex, kSlideInSide});
+                }
+            }
+            if (!records.empty())
+            {
+                header.insert(header.end(), records.begin(), records.end());
+                byteCount += header.size();
+                view.tile->slideData = std::move(header);
+            }
+        }
+        PackPortalLists();
+        portalLists_ = {};
+        std::cout << "Slides by fall:";
+        for (int tier = 0; tier < kFallTierCount; ++tier)
+        {
+            std::cout << ' ' << kept[tier] << " of " << traced[tier] << " kept under " << kFallTiers[tier] << " yd" << (tier + 1 < kFallTierCount ? "," : "");
+        }
+        std::cout << "; " << byteCount << " bytes\n";
     }
 
     // List the portals of a cluster's leaves in order.
@@ -5825,28 +6208,23 @@ private:
                 const int leafIndex = which == 0 ? portal.leafA : portal.leafB;
                 const int enteredSide = which == 0 ? portal.sideA : portal.sideB;
                 const GraphLeaf& leaf = leaves_[leafIndex];
-                if (leaf.cluster != cluster)
+                if (leaf.cluster != cluster || (portal.slide >= 0 && which != (reverse ? 0 : 1)))
                 {
                     continue;
                 }
                 for (std::size_t link = leafPortalStart_[leafIndex]; link < leafPortalStart_[leafIndex + 1]; ++link)
                 {
                     const LeafPortal& next = leafPortals_[link];
-                    if (next.side == enteredSide)
-                    {
-                        continue;
-                    }
                     const GraphPortal& target = portals_[next.portal];
-                    const double deltaX = target.worldX - portal.worldX;
-                    const double deltaY = target.worldY - portal.worldY;
-                    const double uphill = leaf.gradientX * deltaY + leaf.gradientZ * deltaX;
-                    const bool rule = !leaf.steep || (reverse ? uphill >= 0 : uphill <= 0);
-                    if (!(reverse ? IsMovePermitted(leafIndex, next.portal, currentPortal, rule) : IsMovePermitted(leafIndex, currentPortal, next.portal, rule)))
+                    const GraphPortal& start = reverse ? target : portal;
+                    const GraphPortal& end = reverse ? portal : target;
+                    if (next.side == enteredSide || next.side == (reverse ? kSlideOutSide : kSlideInSide)
+                        || std::max(SlideTier(start), SlideTier(end)) > 0)
                     {
-                        continue;
+                        continue; // Everyone must be able to take the entrance, so only slides of the lowest tier count.
                     }
-                    const double candidate = cost + std::sqrt(deltaX * deltaX + deltaY * deltaY)
-                        * (leaf.moveClass == moveClass ? 1.0 : kOtherClassWeight);
+                    const double candidate = cost + WalkLength(start, end) * (leaf.moveClass == moveClass ? 1.0 : kOtherClassWeight)
+                        + SlideLength(end);
                     if (candidate > limit)
                     {
                         continue;
@@ -5871,6 +6249,7 @@ private:
             double half;
         };
         std::map<std::tuple<int, int, long long>, std::vector<BorderPortal>> groups;
+        std::vector<int> slideEntrances;
         for (int index = 0; index < static_cast<int>(portals_.size()); ++index)
         {
             const GraphPortal& portal = portals_[index];
@@ -5878,6 +6257,11 @@ private:
             const GraphLeaf& b = leaves_[portal.leafB];
             if (a.cluster == b.cluster)
             {
+                continue;
+            }
+            if (portal.slide >= 0)
+            {
+                slideEntrances.push_back(index); // No portal beside it leads the same way, so it stands for itself.
                 continue;
             }
             // Cluster borders are cell lines, so only a leaf's external side, or a link between cells, can lie on one.
@@ -5956,13 +6340,19 @@ private:
                 clusterEntrances_[leaves_[portals_[portal].leafB].cluster].push_back(portal);
             }
         }
+        for (const int portal : slideEntrances)
+        {
+            clusterEntrances_[leaves_[portals_[portal].leafA].cluster].push_back(portal);
+            clusterEntrances_[leaves_[portals_[portal].leafB].cluster].push_back(portal);
+        }
         progress.Finish();
-        std::cout << "Entrances: " << represented << " border portals represented by another entrance\n";
+        std::cout << "Entrances: " << represented << " border portals represented by another entrance; " << slideEntrances.size()
+            << " slides between clusters\n";
     }
 
-    static GraphEdge EncodeEdge(int cluster, int target, const MoveLengths& lengths)
+    static GraphEdge EncodeEdge(int cluster, int target, const MoveLengths& lengths, int tier)
     {
-        GraphEdge edge{target, {}};
+        GraphEdge edge{target, {}, tier};
         for (int kind = 0; kind < kMoveClassCount; ++kind)
         {
             const double scaled = std::round(lengths[kind] * kGraphCostScale);
@@ -6133,12 +6523,7 @@ private:
                     {
                         return false;
                     }
-                    const GraphLeaf& leaf = leaves_[index];
-                    if (leaf.steep && leaf.gradientX * deltaY + leaf.gradientZ * deltaX > 0)
-                    {
-                        return false;
-                    }
-                    moveClass = leaf.moveClass;
+                    moveClass = leaves_[index].moveClass;
                 }
                 lengths[moveClass] += (cuts[piece + 1] - cuts[piece]) * length;
             }
@@ -6280,7 +6665,7 @@ private:
     std::pair<double, double> PortalCrossing(const GraphPortal& portal) const
     {
         const GraphLeaf& leaf = leaves_[portal.leafA];
-        if (portal.direction >= 0 || leaf.size != 1)
+        if (portal.direction >= 0 || portal.slide >= 0 || leaf.size != 1)
         {
             return {portal.worldX, portal.worldY};
         }
@@ -6414,10 +6799,10 @@ private:
 
     // Find the cheapest paths between a cluster's entrances where a yard in each class costs its weight, and add to kept, by
     // source times entrance count plus target, the class lengths of those that neither an edge already kept nor a route
-    // through other entrances matches.
+    // through other entrances matches. Only slides up to the fall tier are taken.
     void SearchEntranceEdges(const std::vector<int>& entrances, const std::vector<int>& local, const std::vector<std::size_t>& arcStart,
         const std::vector<GraphArc>& arcs, const std::vector<std::pair<double, double>>& crossings, const MoveLengths& weight,
-        std::vector<std::vector<MoveLengths>>& kept) const
+        int tier, std::vector<std::vector<EdgeVariant>>& kept) const
     {
         using QueueEntry = std::pair<double, int>;
         const std::size_t count = entrances.size();
@@ -6452,7 +6837,11 @@ private:
                 for (std::size_t index = arcStart[current]; index < arcStart[current + 1]; ++index)
                 {
                     const GraphArc& arc = arcs[index];
-                    const double candidate = cost + arc.length * weight[arc.moveClass];
+                    if (arc.slide >= 0 && slides_[arc.slide].tier > tier)
+                    {
+                        continue;
+                    }
+                    const double candidate = cost + arc.length * weight[arc.moveClass] + (arc.slide >= 0 ? slides_[arc.slide].length * weight[0] : 0.0);
                     if (!closed[arc.target] && candidate < distance[arc.target])
                     {
                         distance[arc.target] = candidate;
@@ -6476,7 +6865,17 @@ private:
                 {
                     const GraphArc& arc = arcs[parents[node].second];
                     const int piece = leaves_[arc.leaf].piece ? arc.leaf : -1;
-                    points.push_back({crossings[node].first, crossings[node].second, piece, leavingPiece});
+                    if (arc.slide >= 0)
+                    {
+                        const GraphSlide& slide = slides_[arc.slide];
+                        points.push_back({slide.landingX, slide.landingY, -1, leavingPiece});
+                        hops.push_back({slide.length, 0.0, 0.0});
+                        points.push_back({slide.mouthX, slide.mouthY, piece, -1});
+                    }
+                    else
+                    {
+                        points.push_back({crossings[node].first, crossings[node].second, piece, leavingPiece});
+                    }
                     leavingPiece = piece;
                     MoveLengths hop{};
                     hop[arc.moveClass] = arc.length;
@@ -6502,11 +6901,12 @@ private:
                 {
                     continue;
                 }
-                std::vector<MoveLengths>& variants = kept[source * count + target];
+                std::vector<EdgeVariant>& variants = kept[source * count + target];
                 const double limit = direct + kEdgePruneAllowance + kEdgePruneFactor * direct;
-                if (std::any_of(variants.begin(), variants.end(), [&](const MoveLengths& variant)
+                if (std::any_of(variants.begin(), variants.end(), [&](const EdgeVariant& variant)
                 {
-                    return variant[0] * weight[0] + variant[1] * weight[1] + variant[2] * weight[2] <= limit;
+                    const MoveLengths& lengths = variant.lengths;
+                    return lengths[0] * weight[0] + lengths[1] * weight[1] + lengths[2] * weight[2] <= limit;
                 }))
                 {
                     continue;
@@ -6522,7 +6922,7 @@ private:
                 }
                 if (!redundant)
                 {
-                    variants.push_back(paths[source * count + target]);
+                    variants.push_back({paths[source * count + target], tier});
                 }
             }
         }
@@ -6567,6 +6967,7 @@ private:
                     arcStart.assign(local.size() + 1, 0);
                     arcs.clear();
                     std::array<bool, kMoveClassCount> present{};
+                    std::array<bool, kFallTierCount> tiers{true};
                     for (std::size_t from = 0; from < local.size(); ++from)
                     {
                         const GraphPortal& portal = portals_[local[from]];
@@ -6575,7 +6976,7 @@ private:
                             const int leafIndex = which == 0 ? portal.leafA : portal.leafB;
                             const int enteredSide = which == 0 ? portal.sideA : portal.sideB;
                             const GraphLeaf& leaf = leaves_[leafIndex];
-                            if (leaf.cluster != cluster)
+                            if (leaf.cluster != cluster || (portal.slide >= 0 && which == 0))
                             {
                                 continue;
                             }
@@ -6583,19 +6984,17 @@ private:
                             {
                                 const LeafPortal& next = leafPortals_[link];
                                 // Moving between two portals on one side would run along the leaf boundary.
-                                if (next.side == enteredSide)
+                                if (next.side == enteredSide || next.side == kSlideInSide)
                                 {
                                     continue;
                                 }
                                 const GraphPortal& target = portals_[next.portal];
-                                const double deltaX = target.worldX - portal.worldX;
-                                const double deltaY = target.worldY - portal.worldY;
-                                const bool rule = !leaf.steep || leaf.gradientX * deltaY + leaf.gradientZ * deltaX <= 0;
-                                if (!IsMovePermitted(leafIndex, local[from], next.portal, rule))
+                                arcs.push_back({toLocal(next.portal), leaf.moveClass, WalkLength(portal, target), leafIndex, target.slide});
+                                if (target.slide >= 0)
                                 {
-                                    continue;
+                                    present[0] = true;
+                                    tiers[slides_[target.slide].tier] = true;
                                 }
-                                arcs.push_back({toLocal(next.portal), leaf.moveClass, std::sqrt(deltaX * deltaX + deltaY * deltaY), leafIndex});
                                 present[leaf.moveClass] = true;
                             }
                         }
@@ -6627,20 +7026,28 @@ private:
                     {
                         crossings.push_back(PortalCrossing(portals_[portal]));
                     }
-                    std::vector<std::vector<MoveLengths>> kept(count * count);
-                    for (const MoveLengths& weight : weights)
+                    std::vector<std::vector<EdgeVariant>> kept(count * count);
+                    for (int tier = 0; tier < kFallTierCount; ++tier)
                     {
-                        SearchEntranceEdges(entrances, local, arcStart, arcs, crossings, weight, kept);
+                        for (const MoveLengths& weight : weights)
+                        {
+                            if (tiers[tier])
+                            {
+                                SearchEntranceEdges(entrances, local, arcStart, arcs, crossings, weight, tier, kept);
+                            }
+                        }
                     }
                     for (std::size_t source = 0; source < count; ++source)
                     {
                         for (std::size_t target = 0; target < count; ++target)
                         {
-                            for (const MoveLengths& variant : kept[source * count + target])
+                            for (const EdgeVariant& variant : kept[source * count + target])
                             {
-                                edges[source].push_back(EncodeEdge(cluster, static_cast<int>(target), variant));
+                                edges[source].push_back(EncodeEdge(cluster, static_cast<int>(target), variant.lengths, variant.tier));
                             }
                         }
+                        std::stable_sort(edges[source].begin(), edges[source].end(),
+                            [](const GraphEdge& left, const GraphEdge& right) { return left.tier < right.tier; });
                     }
                 }
             }
@@ -6733,10 +7140,18 @@ private:
         return component;
     }
 
-    // Steep terrain makes many moves one-way, so reachability is directed. The largest strongly connected groups of
+    // Slides are one-way, so reachability is directed, and it depends on the falls allowed. The largest strongly connected groups of
     // entrances become hubs, and each entrance records which hubs it can reach and which hubs can reach it. A query whose
     // origin reaches a hub that reaches its destination is certain to have a route; otherwise every route avoids all hubs.
     void ComputeHubReachability()
+    {
+        for (int tier = 0; tier < kFallTierCount; ++tier)
+        {
+            ComputeTierReachability(tier);
+        }
+    }
+
+    void ComputeTierReachability(int tier)
     {
         std::unordered_map<int, int> nodeOf;
         std::vector<int> portalOf;
@@ -6759,6 +7174,10 @@ private:
                 const int from = node(entrances[source]);
                 for (const auto& edge : edges[source])
                 {
+                    if (edge.tier > tier)
+                    {
+                        continue;
+                    }
                     // Number the target first: numbering a new node grows out, which would invalidate out[from].
                     const int to = node(entrances[edge.target]);
                     out[from].push_back(to);
@@ -6828,9 +7247,9 @@ private:
         }
         for (int index = 0; index < count; ++index)
         {
-            hubMasks_[portalOf[index]] = {reaches[index], reachedBy[index]};
+            hubMasks_[portalOf[index]][tier] = {reaches[index], reachedBy[index]};
         }
-        std::cout << "Reachability: " << count << " entrances in " << componentCount << " strongly connected groups; "
+        std::cout << "Reachability for falls under " << kFallTiers[tier] << " yd: " << count << " entrances in " << componentCount << " strongly connected groups; "
             << hubCount << " hubs hold " << hubNodes << " entrances\n";
     }
 
@@ -6858,11 +7277,14 @@ private:
         std::array<std::size_t, kGraphModeCount> edgesByMode{};
         std::array<std::size_t, 1 << kMoveClassCount> edgesByClasses{};
         std::size_t variantEdges = 0;
+        std::array<std::size_t, kFallTierCount> edgesByTier{};
+        std::size_t tieredClusters = 0;
         for (GraphTileView& view : views_)
         {
             // Layout: 16 uint32 cluster offsets, then per cluster: uint16 entrance count, uint32 portal keys, per entrance
-            // uint16 hubs it reaches and uint16 hubs reaching it, and per entrance a uint16 edge count followed by 3-byte
-            // edges: target entrance index + cost in eighths of a yard * 512, little-endian.
+            // uint16 hubs it reaches and uint16 hubs reaching it for each fall tier, and per entrance its edge count followed by
+            // 3-byte edges: target entrance index + cost in eighths of a yard * 512, little-endian. Edges are in tier order, and
+            // the count is a uint16, or where the cluster has edges above the first tier, one per tier of the edges up to it.
             std::vector<std::uint8_t>& bytes = view.tile->clusterGraph;
             bytes.assign(kClustersPerTile * 4, 0);
             const int tileIndex = view.tile->tileY * 64 + view.tile->tileX;
@@ -6904,7 +7326,13 @@ private:
                 }
                 const int mode = used[2] ? (used[0] || used[1] ? kGraphMixedDeep : kGraphDeep)
                     : used[1] ? (used[0] ? kGraphWalkSwim : kGraphSwim) : kGraphWalk;
-                PutU16(bytes, static_cast<unsigned int>(entrances->second.size()) | static_cast<unsigned int>(mode) << kGraphModeShift);
+                const bool tiered = std::any_of(edges.begin(), edges.end(), [](const std::vector<GraphEdge>& row)
+                {
+                    return !row.empty() && row.back().tier > 0;
+                });
+                tieredClusters += tiered ? 1 : 0;
+                PutU16(bytes, static_cast<unsigned int>(entrances->second.size()) | static_cast<unsigned int>(mode) << kGraphModeShift
+                    | (tiered ? kGraphTieredFlag : 0U));
                 ++clustersByMode[mode];
                 for (int portal : entrances->second)
                 {
@@ -6912,13 +7340,22 @@ private:
                 }
                 for (int portal : entrances->second)
                 {
-                    const auto& masks = hubMasks_.at(portal);
-                    PutU16(bytes, masks.first);
-                    PutU16(bytes, masks.second);
+                    for (const auto& masks : hubMasks_.at(portal))
+                    {
+                        PutU16(bytes, masks.first);
+                        PutU16(bytes, masks.second);
+                    }
                 }
                 for (const std::vector<GraphEdge>& row : edges)
                 {
-                    PutU16(bytes, static_cast<unsigned int>(row.size()));
+                    for (int tier = tiered ? 0 : kFallTierCount - 1; tier < kFallTierCount; ++tier)
+                    {
+                        PutU16(bytes, static_cast<unsigned int>(std::count_if(row.begin(), row.end(), [&](const GraphEdge& edge) { return edge.tier <= tier; })));
+                    }
+                    for (const GraphEdge& edge : row)
+                    {
+                        ++edgesByTier[edge.tier];
+                    }
                     for (const GraphEdge& edge : row)
                     {
                         const std::uint32_t packed = static_cast<std::uint32_t>(edge.target)
@@ -6943,6 +7380,12 @@ private:
         std::cout << "Graph: " << leaves_.size() << " leaves, " << portals_.size() << " portals, "
             << clusterLeaves_.size() << " clusters, " << entranceCount << " cluster entrances (largest cluster "
             << largestCluster << "), " << edgeCount << " intra-cluster edges, " << byteCount << " bytes\n";
+        std::cout << "  Edges by fall tier:";
+        for (int tier = 0; tier < kFallTierCount; ++tier)
+        {
+            std::cout << ' ' << edgesByTier[tier] << " under " << kFallTiers[tier] << " yd" << (tier + 1 < kFallTierCount ? "," : "");
+        }
+        std::cout << "; " << tieredClusters << " clusters have more than the first\n";
         if (edgesByMode[kGraphWalk] < edgeCount)
         {
             static const std::array<const char*, kGraphModeCount> modes = {"walked", "swum", "deep", "walked and swum", "mixed with deep"};
@@ -7178,7 +7621,8 @@ void PrintSnapReport(const Options& options, const std::vector<CompiledTile>& ti
         originX = tile.originX;
         originZ = tile.originZ;
         const int triangle = type * kTrianglesPerType + cellZ * kCellsPerAxis + cellX;
-        return tile.levels[cellZ * kCellsPerAxis + cellX] > 0 || tile.fineCodes[triangle] != kTriangleAbsent;
+        return tile.levels[cellZ * kCellsPerAxis + cellX] > 0
+            || (tile.fineCodes[triangle] != kTriangleAbsent && tile.fineCodes[triangle] != kTriangleSteep);
     };
     const double cellSize = kGridStep * 2.0;
     const int maximumRing = static_cast<int>(std::ceil(kSnapSearchLimit / cellSize));
@@ -7352,7 +7796,7 @@ void CompileSingleTile(const Options& options)
     PrintLiquidSummary(tiles, liquids);
 }
 
-// Compile a map's tiles, without the cluster graph, which the graph form adds.
+// Compile a map's tiles with their cluster graph.
 void CompileMap(const Options& options)
 {
     static const std::regex filenamePattern(R"(^adt_([0-9]+)_([0-9]+)\.obj$)");
@@ -7493,40 +7937,9 @@ void CompileMap(const Options& options)
     PrintSnapReport(options, compiled);
     PrintSurfaceSummary(compiled);
     PrintLiquidSummary(compiled, liquids);
+    MapGraphBuilder(compiled).Build();
     WriteMapTiles(options, compiled);
     std::cout << "Compiled " << compiled.size() << " tiles in "
-        << FormatDuration(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()) << '\n';
-}
-
-// Add the cluster graph and the steep exceptions to a map's tiles, as the map form wrote them.
-void BuildMapGraph(const Options& options)
-{
-    const auto start = std::chrono::steady_clock::now();
-    std::vector<fs::path> inputs;
-    for (const fs::directory_entry& entry : fs::directory_iterator(options.graphInput))
-    {
-        if (entry.is_regular_file() && entry.path().extension() == ".lua")
-        {
-            inputs.push_back(entry.path());
-        }
-    }
-    std::sort(inputs.begin(), inputs.end());
-    if (inputs.empty())
-    {
-        Fail("no compiled tiles found in " + options.graphInput.string());
-    }
-    std::vector<CompiledTile> tiles(inputs.size());
-    Progress reading("Reading tiles", inputs.size());
-    ParallelFor(inputs.size(), [&](std::size_t index)
-    {
-        tiles[index] = ReadLuaFile(inputs[index], options);
-        reading.Advance();
-    });
-    reading.Finish();
-    const SteepExceptionMap steepExceptions = ReadSteepExceptions(options.steepExceptions);
-    MapGraphBuilder(tiles, steepExceptions).Build();
-    WriteMapTiles(options, tiles);
-    std::cout << "Built the graph of " << tiles.size() << " tiles in "
         << FormatDuration(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()) << '\n';
 }
 
@@ -7537,11 +7950,7 @@ int main(int argc, char** argv)
     try
     {
         const Options options = ParseArguments(argc, argv);
-        if (!options.graphInput.empty())
-        {
-            BuildMapGraph(options);
-        }
-        else if (options.mapInput.empty())
+        if (options.mapInput.empty())
         {
             CompileSingleTile(options);
         }

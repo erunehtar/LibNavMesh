@@ -18,7 +18,6 @@ local WINDOWS = package.config:sub(1, 1) == "\\"
 local SUCCESS_MARK = "PROCESS_SUCCEEDED" -- Printed by the shell after a process that exits with code 0.
 local DEFAULT_WORKERS = 8 -- Worker processes where NUMBER_OF_PROCESSORS is not set.
 
-local STEEP_DIRECTION_HALF_SIDE = 8184 -- Steep direction steps per half side of the unit square, as in navmesh_compile.
 local MAX_GRADIENT_SQUARED = math.tan(math.rad(50)) ^ 2 -- Squared gradient from which a triangle is steep.
 -- Runtime triangle vertex patterns, in units of half the leaf side.
 local PATTERNS = {
@@ -264,25 +263,32 @@ function support.claimItems(worker, itemCount)
     end)
 end
 
---- Encode a steep triangle's uphill direction as navmesh_compile does.
---- @param gradientX number Height change per exported X unit.
---- @param gradientZ number Height change per exported Z unit.
---- @return integer code Steep triangle code.
-function support.encodeSteepDirection(gradientX, gradientZ)
-    local absX, absZ = math.abs(gradientX), math.abs(gradientZ)
-    local scale = math.max(absX, absZ)
-    local x, z = gradientX / scale, gradientZ / scale
-    local side, u
-    if absX >= absZ then
-        side, u = gradientX > 0 and 0 or 2, gradientX > 0 and z or -z
-    else
-        side, u = gradientZ > 0 and 1 or 3, gradientZ > 0 and -x or x
+--- Pack slides into a tile's slides field, as navmesh_compile does.
+--- @param slides { mouthX: integer, mouthZ: integer, landingX: integer, landingZ: integer, drop: number }[] Slides by their raster
+--- samples, counted from the tile's corner (16 per cell), with drops in yards.
+--- @return string data Slides field.
+function support.packSlides(slides)
+    local clusters = {}
+    for cluster = 0, 15 do
+        clusters[cluster] = {}
     end
-    local step = math.floor((u + 1) * STEEP_DIRECTION_HALF_SIDE + 0.5)
-    if step >= STEEP_DIRECTION_HALF_SIDE * 2 then
-        step, side = step - STEEP_DIRECTION_HALF_SIDE * 2, (side + 1) % 4
+    local function Pack(x, z, dropBits)
+        local value = x + z * 512 + dropBits * 262144
+        return string.char(value % 256, math.floor(value / 256) % 256, math.floor(value / 65536))
     end
-    return 64 + side * STEEP_DIRECTION_HALF_SIDE * 2 + step
+    for _, slide in ipairs(slides) do
+        local drop = math.ceil(slide.drop * 32)
+        local records = clusters[math.floor(slide.mouthZ / 512) * 4 + math.floor(slide.mouthX / 512)]
+        records[#records + 1] = Pack(slide.mouthX % 512, slide.mouthZ % 512, drop % 64)
+            .. Pack(slide.landingX - slide.mouthX + 256, slide.landingZ - slide.mouthZ + 256, math.floor(drop / 64))
+    end
+    local header, records, count = {}, {}, 0
+    for cluster = 0, 15 do
+        header[cluster + 1] = string.char(count % 256, math.floor(count / 256))
+        records[cluster + 1] = table.concat(clusters[cluster])
+        count = count + #clusters[cluster]
+    end
+    return table.concat(header) .. table.concat(records)
 end
 
 --- Build a tile from heights as navmesh_compile does, with every triangle present on flat ground by default.
@@ -290,7 +296,8 @@ end
 --- @param options table? Tile fields (mapID, tileY, tileX, originX, originZ) and terrain: heightAt(gridX, gridZ), scale,
 --- present (list of present triangle IDs; default all), missingSamples (list of {gridX, gridZ} without a height),
 --- levels (merged leaf level by cell index cellZ * 128 + cellX; such cells must be walkable), and water (triangle code of
---- water, 2 or 3, by cell index; such cells must not be steep, and a merged leaf takes its cells' code).
+--- water, 2 or 3, by cell index; such cells must not be steep, and a merged leaf takes its cells' code), and slides (see
+--- support.packSlides). Steep triangles are coded absent.
 --- @return table tile Tile data accepted by LibNavMesh.RegisterTile.
 function support.buildTile(options)
     options = options or {}
@@ -351,17 +358,11 @@ function support.buildTile(options)
         local gradientX = ((heightB - heightA) * bz - (heightC - heightA) * az) / determinant
         local gradientZ = (ax * (heightC - heightA) - bx * (heightB - heightA)) / determinant
         if gradientX * gradientX + gradientZ * gradientZ >= MAX_GRADIENT_SQUARED then
-            return support.encodeSteepDirection(gradientX, gradientZ)
+            return 0
         end
         return 1
     end
 
-    local codeBytes = setmetatable({}, { -- Two bytes of each triangle code.
-        __index = function(known, triangleCode)
-            known[triangleCode] = string.char(triangleCode % 256, math.floor(triangleCode / 256))
-            return known[triangleCode]
-        end,
-    })
     local cellMap, records, recordCount = {}, {}, 0
     for groupZ = 0, 63 do
         for groupX = 0, 63 do
@@ -373,11 +374,12 @@ function support.buildTile(options)
             if value == 0 then
                 local record, any = {}, false
                 for quadrant = 0, 3 do
+                    local codes = 0 -- The cell's byte, with 2 bits per triangle.
                     for triangleType = 0, 3 do
-                        local triangleCode = code(cellX + quadrant % 2, cellZ + math.floor(quadrant / 2), triangleType)
-                        any = any or triangleCode ~= 0
-                        record[quadrant * 4 + triangleType + 1] = codeBytes[triangleCode]
+                        codes = codes + code(cellX + quadrant % 2, cellZ + math.floor(quadrant / 2), triangleType) * 4 ^ triangleType
                     end
+                    any = any or codes ~= 0
+                    record[quadrant + 1] = string.char(codes)
                 end
                 if any then
                     value = 24 + recordCount
@@ -399,6 +401,7 @@ function support.buildTile(options)
         originZ = options.originZ or 0,
         cellMap = table.concat(cellMap),
         fineTriangles = table.concat(records),
+        slides = options.slides and support.packSlides(options.slides),
     }
 end
 

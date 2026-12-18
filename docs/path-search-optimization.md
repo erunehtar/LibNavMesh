@@ -11,7 +11,7 @@ Goals, how to measure, current figures, and what has been tried, including what 
 
 ## Measuring
 
-Benchmarks run with the Lua 5.1 interpreter described in [navmesh-compiler.md](navmesh-compiler.md#testing-compiled-tiles). Desktop timings are not in-game timings, but the ratio, about 1.75 for a warm synchronous query, has been stable enough to compare changes.
+Benchmarks run with the Lua 5.1 interpreter described in [navmesh-compiler.md](navmesh-compiler.md#testing-compiled-tiles). Desktop timings are not in-game timings, but the ratio is steady enough to compare changes: 1.85 to 1.89 for a warm synchronous query (see [In-Game Reference](#in-game-reference-2026-12-18)).
 
 Every change is measured on four axes, before and after (see [AGENTS.md](../AGENTS.md#performance-measurements)). `measure.lua` takes the first three for one map, and the size of its data:
 
@@ -24,9 +24,9 @@ tools\lua51\bin\lua51.exe tools\benchmarks\measure.lua data\<product>\<version>\
 - **Initial footprint**: `collectgarbage("count")` after loading the library and every tile of the map, less the count before; in game, `GetAddOnMemoryUsage` before any search.
 - **Disk**: the total size of `data/`, for example `(Get-ChildItem data -Recurse -File | Measure-Object Length -Sum).Sum / 1MB`; `measure.lua` also prints the size of the map it loads.
 
-**One route.** `route.lua <map-data-dir> [originX originY goalX goalY] [--flat] [--obstacles <debug-dir>]` runs the library's search, reports the route's length, points, expansions and time, and checks it every quarter yard against the fine triangles and the uphill rule, independently of the search. `--flat` drops the cluster graphs and searches the whole portal graph, which gives the best portal route to compare with, slowly. `--obstacles` also looks each sample up in the bitmaps of a [compiler debug folder](navmesh-compiler.md#compiler-forms) and reports samples where the terrain is blocked; on a bridge or another floor above the terrain that is expected.
+**One route.** `route.lua <map-data-dir> [originX originY goalX goalY] [--flat] [--obstacles <debug-dir>]` runs the library's search, reports the route's length, points, expansions and time, and checks it every quarter yard against the fine triangles, other than on its slides, independently of the search. `--flat` drops the cluster graphs and searches the whole portal graph, which gives the best portal route to compare with, slowly. `--obstacles` also looks each sample up in the bitmaps of a [compiler debug folder](navmesh-compiler.md#compiler-forms) and reports samples where the terrain is blocked; on a bridge or another floor above the terrain that is expected.
 
-**Many routes.** The benchmark routes are too few to catch rare faults. `sweep.lua <map-data-dir> <map-id> [count] [seed] [radius]` runs seeded random queries on one map (2,000 by default, each destination at most 600 yd away), counts each outcome and lists every route the search found but verification refused. It exits nonzero if any exist, so the target is 0 on every map. The search time it prints is summed over busy cores, so use `measure.lua` to compare speed.
+**Many routes.** The benchmark routes are too few to catch rare faults. `sweep.lua <map-data-dir> <map-id> [count] [seed] [radius] [maxFallHeight]` runs seeded random queries on one map (2,000 by default, each destination at most 600 yd away, with the default fall limit), counts each outcome and lists every route the search found but verification refused. It exits nonzero if any exist, so the target is 0 on every map. The search time it prints is summed over busy cores, so use `measure.lua` to compare speed.
 
 **The same routes.** `compare_libraries.lua <library.lua> <map-data-dir> <none|sample> [originX originY goalX goalY]` checks that a change leaves routes unchanged. It prints every waypoint with 17 significant digits to stdout, and timing and memory to stderr. Run it on both versions of the library and compare the outputs:
 
@@ -60,7 +60,46 @@ Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 
 ## Current Figures
 
-2026-12-16, before and after the cleanup of the library, compiler and tools. Desktop Lua 5.1; each time is the range of three alternating rounds of `measure.lua`:
+### In-Game Reference (2026-12-18)
+
+The figures to compare later in-game measurements with, taken with [slides](#slides-instead-of-walkable-steep-ground-2026-12-18) in place; they replace all earlier ones. Each is taken over 12 synchronous `FindPath` calls, 3 seconds apart:
+
+| Route | Median | Slowest | Desktop | Ratio |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock | 424 ms | 433 ms | 228 ms | 1.86 |
+| stratholme-thandol | 671 ms | 694 ms | 355 ms | 1.89 |
+| plaguelands-stranglethorn | 2,903 ms | 3,018 ms | 1,571 ms | 1.85 |
+
+The initial footprint with all three maps loaded is 144.0 MiB, by `GetAddOnMemoryUsage` right after a reload; the desktop footprints of the three maps add up to 143.7 MiB.
+
+The times were measured with this macro, with each route's coordinates. Line 12 is the result: the count, the median, the slowest, and an error code or nil:
+
+```text
+/run local t,d={},debugprofilestop C_Timer.NewTicker(3,function()local s,_,e=d(),LibStub("LibNavMesh").FindPath({mapID=0,worldX=-9143.166,worldY=376.158},{mapID=0,worldX=-7952.633,worldY=-1139.558})t[#t+1]=d()-s sort(t)print("SB",#t,t[6],t[#t],e)end,12)
+```
+
+### Slides Instead of Walkable Steep Ground (2026-12-18)
+
+Steep ground is absent from the data, and the ways down it are [slides](path-search.md#slides). Desktop Lua 5.1, with the default fall limit; each time is the range of the medians of three alternating rounds of `measure.lua`:
+
+| Axis | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock, 77 and 81 points | 246 to 248 ms, 20.65 MiB | 227 to 229 ms, 18.65 MiB |
+| stratholme-thandol, 132 and 175 points | 361 to 364 ms, 28.89 MiB | 354 to 358 ms, 26.74 MiB |
+| plaguelands-stranglethorn, 336 and 405 points | 1,598 to 1,610 ms, 85.60 MiB | 1,566 to 1,584 ms, 82.04 MiB |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 84.9 / 111.7 / 4.9 MiB | 62.2 / 78.6 / 2.9 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 52.4 / 71.5 / 3.3 MiB | 32.1 / 40.1 / 1.3 MiB |
+| Disk, all data | 127.2 MiB | 73.5 MiB |
+
+- **Every axis improves.** Searches are 2 to 8% faster and allocate 4 to 10% less.
+- **The data shrinks by 42%,** because a triangle's uphill direction is no longer stored: `fineTriangles` falls from 35,749 to 3,528 bytes per tile on Azeroth, while `slides` adds 3,243.
+- **Routes change on purpose.** On 3,400 to 3,800 random queries per map that had a route before, 5% (2991) to 9% (Azeroth) have none under the default limit, and the rest take 5% (2991), 13% (Azeroth) and 20% (Kalimdor) more travel time in total. Between flight points, 2% have none, and the rest take 2% (Azeroth) and 8% (Kalimdor) longer.
+- **No route failed verification,** on 2,000 random queries per map with the default limit and 3,000 per map with each of the limits 20, 30, 65 and 82 yd.
+- **In game,** see the [reference](#in-game-reference-2026-12-18) above. The version before the change was not measured there.
+
+### Cleanup (2026-12-16)
+
+Before and after the cleanup of the library, compiler and tools. Desktop Lua 5.1; each time is the range of three alternating rounds of `measure.lua`:
 
 | Axis | Before | After |
 | --- | --- | --- |
@@ -74,7 +113,7 @@ Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 - **Search speed and memory are unchanged.** The 1,709 ms is the first of the three rounds; the other two took 1,599 and 1,600 ms.
 - **Footprint and disk shrink by about 2%,** because layer pieces no longer store heights, which only the removed `worldZ` of endpoints read.
 - **Routes are identical,** to the last digit of every waypoint, on 3,000 random queries per map up to 1,200 yd, the three benchmark routes and the Blackrock Mountain ramp.
-- Not measured in game. The last in-game figures, from 2026-12-14, are 580 ms for stratholme-thandol and 2,680 ms for plaguelands-stranglethorn.
+- Not measured in game.
 
 ### Compressed Tile Files (2026-12-16)
 
@@ -135,7 +174,7 @@ It was taken by wrapping the phase functions with `debug.setupvalue`, found by s
 From 3,030 ms to 91 ms for stormwind-blackrock on terrain-only data, 2026-12-11 to 2026-12-13:
 
 - **The cluster graph** (3,030 to about 160 ms). With a straight-line heuristic, A\* over the leaves floods every dead end, because mountains make routes about three times longer than the straight line. Clusters of 32 cells were the best balance: 16 enlarge the abstract search, 64 the endpoint floods and refinement.
-- **Reachability hubs** (226 s to 38 ms for an unreachable destination). No group of entrances dominates, so one "main component" would not do; 16 hubs prove most answers before the search, at 8 bytes per entrance.
+- **Reachability hubs** (226 s to 38 ms for an unreachable destination). No group of entrances dominates, so one "main component" would not do; 16 hubs prove most answers before the search, at 8 bytes per entrance, or 20 with a pair of masks per fall tier.
 - **Portals instead of triangle centroids.** Centroids of large merged leaves distort costs so much that the search chose a wrong corridor.
 - **Entrances group only mutually reachable portals,** which costs more entrances than grouping by position, but loses no connection next to steep terrain.
 - **One exhaustive smoothing pass.** A second can never shrink the route further.
@@ -149,8 +188,7 @@ From 3,030 ms to 91 ms for stormwind-blackrock on terrain-only data, 2026-12-11 
 | Weighted A\* over the leaves, heuristic × 1.2 to 5 | Up to four times faster, but still above 120,000 expansions, since it floods the dead end anyway |
 | Weighted heuristic in the cluster search, × 1.1 to 1.5 | Total time barely moves until routes get noticeably longer, up to 6.4%, as the hops it picks cost more to refine |
 | Reusing the endpoint floods for the first and last hops | Would save under 1% |
-| 1-byte triangle codes | 192 steep directions, about 1.9 degrees apart, change routes |
-| Heights in the tiles | 63% of the former format; the search needs only each triangle's class and uphill direction |
+| Heights in the tiles | 63% of the former format; the search needs only each triangle's class |
 | Measuring routes in parallel | Raised the medians by 4 to 12% |
 
 ## Idea Backlog
@@ -172,4 +210,4 @@ Trading quality for speed:
 
 Size:
 
-- Merge more terrain into larger convex regions; fewer fine records shrink `fineTriangles`, the largest field, and speed up portal searches.
+- Merge more terrain into larger convex regions; fewer fine records shrink `fineTriangles` and speed up portal searches.

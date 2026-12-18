@@ -87,6 +87,20 @@ local function routeLength(points)
     return total
 end
 
+-- Slides of the found route, by the position of their mouth: they cross steep ground, so the validation skips them.
+local slideLandings = {}
+local surface = upvalue(core, "Surface")
+local buildRoute = surface.BuildRoute
+surface.BuildRoute = function(...)
+    local route = buildRoute(...)
+    for _, routePoint in ipairs(route) do
+        if routePoint.slideTo then
+            slideLandings[routePoint.worldX .. " " .. routePoint.worldY] = routePoint.slideTo
+        end
+    end
+    return route
+end
+
 collectgarbage("collect")
 local initialMemory = collectgarbage("count")
 local peakMemory = initialMemory
@@ -121,12 +135,11 @@ do
     local findContainingTerrainTriangle = upvalue(upvalue(core, "LocateEndpoint"), "FindContainingTerrainTriangle")
     local getAdaptiveCell = upvalue(findContainingTerrainTriangle, "GetAdaptiveCell")
     local getLeafCode = upvalue(findContainingTerrainTriangle, "GetLeafCode")
-    local decodeSteepDirection = upvalue(upvalue(core, "GetSearchLeaf"), "DecodeSteepDirection")
     local gridStep = (533 + 1 / 3) / 256
-    -- The fine triangle under a point, and whether walking (deltaWorldX, deltaWorldY) across it is allowed: merged cells are
-    -- walkable by the compiler's merge rule, and fine triangles follow their codes. Nil when the point is off the tile, or on a
+    -- The fine triangle under a point, and whether it can be walked: merged cells are walkable by the compiler's merge rule, and fine
+    -- triangles follow their codes. Nil when the point is off the tile, or on a
     -- cell diagonal, where it touches two triangles and the choice is ambiguous.
-    local function fineTriangleAllows(tile, position, deltaWorldX, deltaWorldY)
+    local function fineTriangleAllows(tile, position)
         local gridX = (position.worldY - tile.originX) / gridStep
         local gridZ = (position.worldX - tile.originZ) / gridStep
         if gridX < 0 or gridX >= 256 or gridZ < 0 or gridZ >= 256 then
@@ -144,16 +157,9 @@ do
             return true, triangleID, level
         end
         local code = getLeafCode(tile, triangleID)
-        if code and code >= 1 and code <= 3 then
-            return true, triangleID, level -- Ground or water.
-        elseif not code or code < 64 then
-            return false, triangleID, level
-        end
-        local gradientX, gradientZ = decodeSteepDirection(code)
-        return gradientX * deltaWorldY + gradientZ * deltaWorldX <= 0, triangleID, level
+        return code ~= nil and code > 0, triangleID, level
     end
-    -- Whether a layer piece of the sample's cell holds the point: a route may cross steep or absent ground on a bridge or floor.
-    local surface = upvalue(core, "Surface")
+    -- Whether a layer piece of the sample's cell holds the point: a route may cross absent ground on a bridge or floor.
     local function layerHolds(tile, position)
         local sampleX = floor((position.worldY - tile.originX) / gridStep * 8)
         local sampleZ = floor((position.worldX - tile.originZ) / gridStep * 8)
@@ -205,20 +211,24 @@ do
         return floor(value / 2 ^ (sample % 8)) % 2 == 1
     end
 
-    local checked, violations, uncovered, blocked, layered = 0, 0, 0, 0, 0
+    local checked, violations, uncovered, blocked, layered, slides = 0, 0, 0, 0, 0, 0
     local blockedRuns, blockedRun, longestBlockedRun = 0, 0, 0 -- Runs of consecutive blocked samples: one per obstacle crossed or grazed.
     for index = 2, #points do
         local from, to = points[index - 1], points[index]
         local dx, dy = to.worldX - from.worldX, to.worldY - from.worldY
         local segment = sqrt(dx * dx + dy * dy)
         local sampleCount = ceil(segment / FINE_VALIDATION_STEP)
+        local landing = slideLandings[from.worldX .. " " .. from.worldY]
+        if landing and landing.worldX == to.worldX and landing.worldY == to.worldY then
+            slides, sampleCount = slides + 1, 0
+        end
         for sample = 0, sampleCount - 1 do
             local t = (sample + 0.5) / sampleCount
             local position = { worldX = from.worldX + dx * t, worldY = from.worldY + dy * t }
             local tile = tileAt(position)
             local allowed, triangleID, level
             if tile then
-                allowed, triangleID, level = fineTriangleAllows(tile, position, dx, dy)
+                allowed, triangleID, level = fineTriangleAllows(tile, position)
                 if allowed ~= true and layerHolds(tile, position) then
                     allowed = true
                     layered = layered + 1
@@ -254,7 +264,7 @@ do
                 for _, nudge in ipairs(SEAM_NUDGES) do
                     local nudged = { worldX = position.worldX + nudge[1], worldY = position.worldY + nudge[2] }
                     local nudgedTile = tileAt(nudged)
-                    if not nudgedTile or fineTriangleAllows(nudgedTile, nudged, dx, dy) ~= true then
+                    if not nudgedTile or fineTriangleAllows(nudgedTile, nudged) ~= true then
                         seamCovered = false
                     end
                 end
@@ -275,8 +285,8 @@ do
             end
         end
     end
-    print(format("  fine-mesh validation: %d samples; %d blocked-direction violations; %d uncovered; %d off the ground on a layer",
-        checked, violations, uncovered, layered))
+    print(format("  fine-mesh validation: %d samples; %d blocked-direction violations; %d uncovered; %d off the ground on a layer; %d slides",
+        checked, violations, uncovered, layered, slides))
     if obstacleDirectory then
         print(format("  obstacle validation: %d of %d samples blocked (%.2f yd) in %d runs, longest %.2f yd", blocked, checked,
             blocked * FINE_VALIDATION_STEP, blockedRuns, longestBlockedRun * FINE_VALIDATION_STEP))

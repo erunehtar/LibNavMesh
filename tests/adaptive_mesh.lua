@@ -74,25 +74,6 @@ assert(#assert(library.GetPathWaypoints(reverseSeamPath)) >= 2)
 local upvalue = support.upvalue
 local core = upvalue(library.FindPath, "FindPathCore")
 local getSearchLeaf = upvalue(core, "GetSearchLeaf")
-local decodeSteepDirection = upvalue(getSearchLeaf, "DecodeSteepDirection")
-
--- Steep directions survive encoding to within the step of the encoding, and every code stays in the steep range.
-local maxError = 0
-for index = 0, 7199 do
-    local angle = index / 7200 * 2 * math.pi + 0.0001 * (index % 7)
-    local gradientX, gradientZ = math.cos(angle) * 3, math.sin(angle) * 3
-    local code = support.encodeSteepDirection(gradientX, gradientZ)
-    assert(code >= 64 and code <= 65535)
-    local decodedX, decodedZ = decodeSteepDirection(code)
-    local angleError = math.abs(math.atan2(decodedZ, decodedX) - angle)
-    angleError = math.min(angleError, 2 * math.pi - angleError)
-    maxError = math.max(maxError, angleError)
-end
-assert(math.deg(maxError) < 0.004, "steep direction error " .. math.deg(maxError))
-for _, direction in ipairs({ { 1, 0 }, { 1, 1 }, { 0, 1 }, { -1, 1 }, { -1, 0 }, { -1, -1 }, { 0, -1 }, { 1, -1 } }) do
-    local decodedX, decodedZ = decodeSteepDirection(support.encodeSteepDirection(direction[1] * 2, direction[2] * 2))
-    assert(decodedX == direction[1] and decodedZ == direction[2])
-end
 
 -- Only a merged group's origin cell names its leaf, and an empty group holds no leaves.
 local groupTile = support.flatTile({ mapID = 60, present = { 0, 16384, 32768, 49152 }, levels = mergedLevels(0, 1, 0, 1, 1) })

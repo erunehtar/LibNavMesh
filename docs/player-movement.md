@@ -16,8 +16,8 @@ The player's size, speeds, climbing limits, jumps and falls, as far as they matt
 | Fatigue | About 60 s, then death about 10 s later | Measured | Search, through the deep water penalty |
 | Jump reach on flat ground | About 5.8 yd at run speed | Measured | Nothing yet |
 | Jump height | About 1.64 yd | Computed from unverified constants; to measure | Nothing yet |
-| Safe fall height | 13 yd, 30 yd with perks | Confirmed in game | Nothing yet |
-| Survivable fall height | 65 yd, 82 yd with perks | Confirmed in game | Nothing yet |
+| Safe fall height | 13 yd, 30 yd with perks | Confirmed in game | Compiler and search, for slides |
+| Survivable fall height | 65 yd, 82 yd with perks | Confirmed in game | Compiler and search, for slides |
 
 ## Collision Cylinder
 
@@ -53,7 +53,7 @@ The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary]
 
 ### Slope Limit
 
-A player walks on slopes under 50 degrees in any direction. A slope of 50 degrees or more blocks the way up, and going down or across it makes the player [slide](#sliding). The compiler marks such triangles steep and stores their uphill direction, and the search forbids any move with an uphill component on them (see [path-search.md](path-search.md) and the [uphill rule](glossary.md#search-graph)). It still allows moves down and across them as if they were walked: slides and their falls are not modeled yet. Climbing steep slopes by repeated jumping is an exploit and is out of scope.
+A player walks on slopes under 50 degrees in any direction. A slope of 50 degrees or more blocks the way up, and going down or across it makes the player [slide](#sliding). Such ground is absent from the data, and the ways down it are stored as [slides](world-features.md#slides). Climbing steep slopes by repeated jumping is an exploit and is out of scope.
 
 Measured on 2026-12-18 in Elwynn Forest, with slopes computed from the exported terrain:
 
@@ -67,9 +67,11 @@ Measured on 2026-12-18 in Elwynn Forest, with slopes computed from the exported 
 
 The limit is therefore 50° as closely as it can be measured. The walked 50.0006° does not contradict it: one 32-bit rounding of a world coordinate this far from the origin moves a triangle's slope by up to about 0.007°, so the client may see that triangle just under 50°. For the same reason no test on terrain can tell whether exactly 50° walks; it is counted as steep. The diagonal climb shows that the triangle's own slope decides, not the slope along the path. The compiler counted exactly 50° as walkable before 2026-12-18; no surface in the export sits exactly there, so the change left every data file byte for byte the same, and with it the search speed, memory per query, footprint and disk size.
 
+Placed objects can be walked on at such slopes too: a player walked over the rock `elwynncliffrock02` on the river bank west of Eastvale Logging Camp, from the west and without jumping (2026-12-18). Its face where the route goes up, at worldX −9558.2, worldY −1115.4 to −1117, slopes 49.55° in the exported collision mesh; the exact line walked was not recorded. A slope just over 50° on an object has not been tested.
+
 ### Sliding
 
-Measured in the same session, and not used by the compiler or the search yet:
+Measured in the same session. The compiler traces [slides](world-features.md#slides) by these rules:
 
 - **A slide follows the steepest line down.** Holding forward across the slope did not steer it: the player stopped within 0.5 yd of the end of that line.
 - **It stops on the first ground under 50 degrees.** Three slides ended on slopes of 49.2° to 49.6°, at the foot of the steep ground.
@@ -194,7 +196,9 @@ Falls of up to 13 yd do no damage. A character at full health survives a fall of
 | 65 to 82 yd | Fatal | Heavy damage, about 99% of health at 82 yd |
 | Over 82 yd | Fatal | Fatal |
 
-Skyborne have the racial Walk on Air, which acts like a slow fall; its effect on these thresholds is still to measure in game, and it belongs with Safe Fall and Feline Grace as a per-query perk. Drops up to 13 yd are safe for everyone and can be compiled as plain one-way moves; storing a bucket per drop, about 2 bits, would let a query pick its limit at runtime.
+Skyborne have the racial Walk on Air, which acts like a slow fall; its effect on these thresholds is still to measure in game, and it belongs with Safe Fall and Feline Grace as a per-query perk.
+
+The caller of a query sets its limit with `maxFallHeight`: 13 yd by default, 30 for a character with Safe Fall or Feline Grace, more to accept damage. A fall must be shorter than the limit, never equal to it, as a margin for rounding. The library does not detect the perks, and does not add up the damage of several falls.
 
 ## Still to Measure
 
@@ -203,3 +207,5 @@ Skyborne have the racial Walk on Air, which acts like a slow fall; its effect on
 - Swim depth of a gnome, dwarf or female troll, with `/libnavmesh measure`, to check that it scales with height (see [Swimming](#swimming)). Optional: one depth serves everyone.
 - Whether a player jumping on land is also lifted onto ledges higher than the feet rise, as seems to happen from the water (see [Swimming](#swimming)).
 - The effect of Walk on Air on the fall thresholds.
+- The speed of a slide. The search counts it at the ground pace.
+- Whether a slide that ends in water does no damage. The compiler counts it as any other fall.
