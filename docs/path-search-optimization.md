@@ -62,7 +62,7 @@ Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
 
 ### In-Game Reference (2026-12-18)
 
-The figures to compare later in-game measurements with, taken with [slides](#slides-instead-of-walkable-steep-ground-2026-12-18) in place; they replace all earlier ones. Each is taken over 12 synchronous `FindPath` calls, 3 seconds apart:
+The figures to compare later in-game measurements with, taken with [slides](#slides-instead-of-walkable-steep-ground-2026-12-18) in place but before the [clearance](#clearance-from-obstacles-2026-12-18); they replace all earlier ones. Each is taken over 12 synchronous `FindPath` calls, 3 seconds apart:
 
 | Route | Median | Slowest | Desktop | Ratio |
 | --- | --- | --- | --- | --- |
@@ -77,6 +77,27 @@ The times were measured with this macro, with each route's coordinates. Line 12 
 ```text
 /run local t,d={},debugprofilestop C_Timer.NewTicker(3,function()local s,_,e=d(),LibStub("LibNavMesh").FindPath({mapID=0,worldX=-9143.166,worldY=376.158},{mapID=0,worldX=-7952.633,worldY=-1139.558})t[#t+1]=d()-s sort(t)print("SB",#t,t[6],t[#t],e)end,12)
 ```
+
+### Clearance From Obstacles (2026-12-18)
+
+The compiler keeps routes twice the player's radius from obstacles [where there is room](world-features.md#clearance). Desktop Lua 5.1; each time is the median of the medians of eight rounds of `measure.lua`, with the range in parentheses, and the order of before and after swapped every round:
+
+| Axis | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock, 81 points | 228 ms (225 to 248), 18.65 MiB | 233 ms (225 to 248), 18.45 MiB |
+| stratholme-thandol, 175 and 183 points | 361 ms (354 to 384), 26.74 MiB | 367 ms (356 to 386), 26.89 MiB |
+| plaguelands-stranglethorn, 405 and 446 points | 1,598 ms (1,561 to 1,699), 82.04 MiB | 1,647 ms (1,621 to 1,720), 83.24 MiB |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 62.2 / 78.6 / 2.9 MiB | 61.8 / 77.7 / 2.9 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 32.1 / 40.1 / 1.3 MiB | 31.9 / 39.8 / 1.3 MiB |
+| Disk, all data | 73.5 MiB | 73.0 MiB |
+
+- **The longest search is about 3% slower,** in seven of the eight rounds. The other two are 2% slower by their medians, which is within the noise. Two searches allocate 1% more. Both are the price of the clearance: routes have more points, and more ground cells carry a mask, 9% more bytes of `groundMasks` per tile on Azeroth.
+- **Footprint and disk shrink by about 1%,** because the dropped floors leave fewer layer pieces and links.
+- **Routes keep clear.** The stormwind-blackrock route spends 18 yd within 0.75 yd of collision instead of 55.
+- **Travel takes 0.1 to 0.2% longer** in total, over about 12,770 random and flight point routes on the three maps. One of them has no route anymore, and 10 take over 5% and 3 s longer.
+- **Routes have more small kinks,** where they turn left and right within a few yards: 18 to 39% more, depending on the set of routes.
+- **Compiling the three maps takes 5 min 51 s** instead of 3 min 46 s.
+- Not measured in game.
 
 ### Slides Instead of Walkable Steep Ground (2026-12-18)
 
