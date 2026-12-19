@@ -304,7 +304,6 @@ local PATH_LINE_TEXTURE = TEXTURE_DIR .. "path-line.png" -- Texture of a route l
 local PATH_CAP_TEXTURE = TEXTURE_DIR .. "path-cap.png" -- Texture of a route line end cap.
 local PATH_WIDTH = 3 -- Route line width in screen units.
 local PATH_QUAD_SCALE = 16 / 12 -- Line texture quad width per unit of visible line width, including the antialiasing fringe.
-local PATH_MIN_SEGMENT_LENGTH = 4 -- Yards below which a displayed route vertex is merged into a longer segment.
 
 -- Route overlay drawing settings.
 local PATH_OVERLAY = {
@@ -317,8 +316,6 @@ local PATH_OVERLAY = {
     REVERSAL_COSINE = -0.95, -- Turn cosine below which a route line is split instead of joined.
     MIN_CANVAS_DISTANCE_SQUARED = 0.00000001, -- Squared canvas distance below which a point repeats the previous one.
     REDRAW_SCALE_CHANGE = 0.25, -- Relative zoom change that redraws the route before zooming settles.
-    SIMPLIFY_TOLERANCE = 2.5, -- Yards of deviation removed from a route before drawing it.
-    MIN_SEGMENT_LENGTH_SQUARED = 0.000001, -- Squared yards below which a segment counts as a point.
     MAX_FRAME_LEVEL = 10000, -- Highest map frame level accepted as valid.
 }
 
@@ -777,8 +774,6 @@ local function SnapshotPathForDisplay(path)
     return snapshot
 end
 
-local SimplifyPathForOverlay --- @type fun(path: LibNavMesh.Waypoints): LibNavMesh.Waypoints Forward declaration; defined with the route helpers.
-
 --- Convert a world position to normalized coordinates on a displayed UI map.
 --- @param worldPosition LibNavMesh.WorldPosition Exported planar position to convert.
 --- @param uiMapID integer UI map ID whose normalized coordinates are needed.
@@ -1210,7 +1205,7 @@ function PathOverlayProviderMixin:RefreshAllData()
             overlay.pathView:SetSize(canvasWidth, canvasHeight)
 
             local points, segmentCount, capCount = {}, 0, 0
-            for _, pathPoint in ipairs(SimplifyPathForOverlay(waypoints)) do
+            for _, pathPoint in ipairs(waypoints) do
                 local position = GetOverlayPosition(pathPoint, uiMapID, openMap)
                 if not position then
                     segmentCount, capCount = DrawPathRun(overlay, points, halfWidth, segmentCount, capCount)
@@ -4577,95 +4572,6 @@ function LibNavMesh.FindPathAsync(origin, destination, callback, progressCallbac
     }
     asyncDriver = asyncDriver or CreateFrame("Frame")
     asyncDriver:SetScript("OnUpdate", RunAsyncSearches)
-end
-
---- Return the perpendicular distance from a point to a finite segment.
---- @param point LibNavMesh.WorldPosition Point to measure.
---- @param startPoint LibNavMesh.WorldPosition Segment start.
---- @param endPoint LibNavMesh.WorldPosition Segment end.
---- @return number distance Perpendicular or endpoint distance.
-local function PointToSegmentDistance(point, startPoint, endPoint)
-    local deltaX = endPoint.worldX - startPoint.worldX
-    local deltaY = endPoint.worldY - startPoint.worldY
-    local lengthSquared = deltaX * deltaX + deltaY * deltaY
-    if lengthSquared <= PATH_OVERLAY.MIN_SEGMENT_LENGTH_SQUARED then
-        deltaX = point.worldX - startPoint.worldX
-        deltaY = point.worldY - startPoint.worldY
-        return sqrt(deltaX * deltaX + deltaY * deltaY)
-    end
-
-    local projection = ((point.worldX - startPoint.worldX) * deltaX + (point.worldY - startPoint.worldY) * deltaY) / lengthSquared
-    projection = max(0, min(1, projection))
-    deltaX = point.worldX - (startPoint.worldX + projection * deltaX)
-    deltaY = point.worldY - (startPoint.worldY + projection * deltaY)
-    return sqrt(deltaX * deltaX + deltaY * deltaY)
-end
-
---- Reduce a route polyline for lightweight World Map rendering.
---- @param path LibNavMesh.Waypoints Complete route waypoints.
---- @return LibNavMesh.Waypoints simplifiedPath Display-friendly route polyline.
-SimplifyPathForOverlay = function(path)
-    if #path <= 2 then
-        return path
-    end
-
-    local keep = {}
-
-    -- Douglas-Peucker: keep the waypoint farthest from the chord when it exceeds the tolerance, then simplify both halves.
-    local function SimplifyRange(startIndex, endIndex)
-        if endIndex - startIndex <= 1 then
-            return
-        end
-
-        local maximumDistance = -1
-        local furthestIndex
-        for index = startIndex + 1, endIndex - 1 do
-            local distance = PointToSegmentDistance(path[index], path[startIndex], path[endIndex])
-            if distance > maximumDistance then
-                maximumDistance = distance
-                furthestIndex = index
-            end
-        end
-
-        if furthestIndex and maximumDistance > PATH_OVERLAY.SIMPLIFY_TOLERANCE then
-            keep[furthestIndex] = true
-            SimplifyRange(startIndex, furthestIndex)
-            SimplifyRange(furthestIndex, endIndex)
-        end
-    end
-
-    SimplifyRange(1, #path)
-
-    local simplified = { path[1] }
-    for index = 2, #path - 1 do
-        if keep[index] then
-            simplified[#simplified + 1] = path[index]
-        end
-    end
-    simplified[#simplified + 1] = path[#path]
-
-    -- Skip short route vertices and join the retained points into longer segments.
-    local lengthFiltered = { simplified[1] }
-    for index = 2, #simplified - 1 do
-        local previous = lengthFiltered[#lengthFiltered]
-        local deltaX = simplified[index].worldX - previous.worldX
-        local deltaY = simplified[index].worldY - previous.worldY
-        if sqrt(deltaX * deltaX + deltaY * deltaY) >= PATH_MIN_SEGMENT_LENGTH then
-            lengthFiltered[#lengthFiltered + 1] = simplified[index]
-        end
-    end
-
-    local finalPoint = simplified[#simplified]
-    local previous = lengthFiltered[#lengthFiltered]
-    local deltaX = finalPoint.worldX - previous.worldX
-    local deltaY = finalPoint.worldY - previous.worldY
-    if sqrt(deltaX * deltaX + deltaY * deltaY) >= PATH_MIN_SEGMENT_LENGTH or #lengthFiltered == 1 then
-        lengthFiltered[#lengthFiltered + 1] = finalPoint
-    elseif lengthFiltered[#lengthFiltered] ~= finalPoint then
-        -- Too close to the last kept point: move that point onto the destination, so the route still ends there.
-        lengthFiltered[#lengthFiltered] = finalPoint
-    end
-    return lengthFiltered
 end
 
 --- Display a route as an independent World Map overlay.
