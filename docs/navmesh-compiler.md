@@ -35,10 +35,11 @@ Keep the debug folder outside `data/`.
 
 ### Compile Time
 
-`compile_all_tiles.ps1` regenerates the three maps in 3 min 46 s on a 12-core, 24-thread desktop that also ran other work (2026-12-18); Kalimdor takes 2 min of it. Kalimdor needs the most memory, about 6.4 GB. The compiler prints each stage's time and, under `Thread time`, how long all threads together spent in each part of the tile compile. What to keep in mind when changing it:
+`compile_all_tiles.ps1` regenerates the three maps in 5 min 51 s on a 12-core, 24-thread desktop that also ran other work (2026-12-18); Kalimdor takes 3 min of it. Kalimdor needs the most memory, about 6.4 GB. The compiler prints each stage's time and, under `Thread time`, how long all threads together spent in each part of the tile compile. What to keep in mind when changing it:
 
 - **No C++ streams in threads.** Constructing a stream takes a lock shared by the whole process; one per OBJ line made 24 threads take over 20 s for tiles that 24 processes compiled in 0.7 s. Keep streams, and anything else that uses the C++ locale, out of code that runs per line or per value in the workers.
 - **Dropping sealed ground compiles about half the tiles a second time.** Keeping their rasters in memory would save most of that, at the cost of several gigabytes.
+- **The [clearance](world-features.md#clearance) encodes each tile several times,** once without it and again until every connection holds.
 
 ## Current Tile Schema
 
@@ -287,21 +288,21 @@ Generated data is loaded in full when the addon loads, so every byte of a tile c
 
 | Field | Bytes per tile | Read by |
 | --- | --- | --- |
-| `clusterGraph` | 23,190 | Endpoint floods, abstract search |
-| `groundMasks` | 16,381 | Endpoint location, portal searches, route assembly, segment walks |
-| `layerMasks` | 14,463 | Endpoint location, route assembly, segment walks |
-| `layerLinks` | 8,910 | Portal searches, segment walks |
+| `clusterGraph` | 23,097 | Endpoint floods, abstract search |
+| `groundMasks` | 17,818 | Endpoint location, portal searches, route assembly, segment walks |
+| `layerMasks` | 13,510 | Endpoint location, route assembly, segment walks |
+| `layerLinks` | 8,133 | Portal searches, segment walks |
 | `cellMap` | 8,192 | Every phase except the abstract search |
-| `groupExtras` | 4,989 | Every phase that reads a mask or a layer |
-| `layerCells` | 4,852 | Every phase that reads a layer |
-| `fineTriangles` | 3,528 | Endpoint location, leaf walkability in portal searches, segment walks |
+| `groupExtras` | 5,177 | Every phase that reads a mask or a layer |
+| `layerCells` | 4,572 | Every phase that reads a layer |
+| `fineTriangles` | 3,568 | Endpoint location, leaf walkability in portal searches, segment walks |
 | `slides` | 3,243 | Portal searches, cluster graph endpoints, route assembly |
-| `layerPieces` | 1,311 | Every phase that reads a layer |
+| `layerPieces` | 1,204 | Every phase that reads a layer |
 
 | | Azeroth | Kalimdor | 2991 |
 | --- | --- | --- | --- |
-| Memory once loaded | 62.2 MiB | 78.6 MiB | 2.9 MiB |
-| Disk | 32.1 MiB | 40.1 MiB | 1.3 MiB |
+| Memory once loaded | 61.8 MiB | 77.7 MiB | 2.9 MiB |
+| Disk | 31.9 MiB | 39.8 MiB | 1.3 MiB |
 
 A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](path-search-optimization.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate.
 
@@ -315,7 +316,7 @@ A new field, or a field that grows, must state its measured bytes per tile here,
 
 **Surfaces.** Each tile is sampled on a 2,048 by 2,048 raster, 16 samples per cell side (0.26 yd), which becomes the column heightfield of [Walkable Surfaces](world-features.md#step-1-walkable-surfaces).
 
-**Reports.** The compiler prints the placement counts, the floors per column, the sealed pockets a player could drop into, the water classes and areas, the steep triangles under floors, the bytes of each field, and the endpoint snap report: for every carved triangle, the horizontal distance from its centroid to the nearest present triangle, with the farthest sites in world coordinates. The [snap radius](path-search.md#query) is judged against that distance. Its median is 2 to 4 yd and its 99th percentile 58 to 98 yd, beyond the default radius of 40 yd, because wide areas of sealed ground lie far from any ground a player can reach.
+**Reports.** The compiler prints the placement counts, the floors per column, the sealed pockets a player could drop into, the water classes and areas, the steep triangles under floors, the floors dropped and kept for clearance, the bytes of each field, and the endpoint snap report: for every carved triangle, the horizontal distance from its centroid to the nearest present triangle, with the farthest sites in world coordinates. The [snap radius](path-search.md#query) is judged against that distance. Its median is 2 to 4 yd and its 99th percentile 58 to 98 yd, beyond the default radius of 40 yd, because wide areas of sealed ground lie far from any ground a player can reach.
 
 ## Testing Compiled Tiles
 

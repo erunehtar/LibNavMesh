@@ -43,7 +43,7 @@ Compiled routes must suit every race, so the compiler uses the largest values:
 
 - **Radius** 0.3472 yd, half the gnome male width.
 - **Height** 2.4274 yd, the troll female height.
-- **Narrowest passable gap** 0.6944 yd, twice the radius.
+- **Narrowest passable gap** 0.6944 yd, twice the radius. Where there is room, routes keep [twice the radius](world-features.md#clearance) from obstacles.
 
 The radius was checked in game on 2026-12-13 with a level 1 human female, whose listed radius is 0.3056 yd: walked head-on into the north wall of the Lion's Pride Inn in Goldshire at 11 points between worldY 9.4 and −6.1, she stopped 0.29 to 0.38 yd from the exported wall collision, 0.31 yd at the median, with the reported positions rounded to 0.1 yd. The client therefore collides with the exported collision mesh at the listed radius, and a gap is passable when it is wider than twice the player's radius. The same test with a level 1 gnome male, the widest player at a listed radius of 0.3472 yd, against a straight wall on the lower floor of Anvilmar in Coldridge Valley (worldY 368.5, worldX −6051.1 to −6061.1): at the 7 of 9 points where the floor under him is exported he stopped 0.35 yd from the wall collision; at the other two the floor mesh has an opening and his height is unknown. The compiled 0.6944 yd gap width is therefore the client's.
 

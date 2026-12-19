@@ -18,7 +18,8 @@ The compiler builds a column heightfield per tile: terrain and every placed obje
 
 Rules:
 
-- **A floor is walkable** when its surface slopes under 50°, it has the player's height of headroom up to the next surface, and no collision within the player's radius reaches into the band from step height to player height above it. The radius test is exact per sample rather than an erosion of the raster, which would move walls by up to a sample. Drops are not eroded: a player can stand at a ledge. The values are in [player-movement.md](player-movement.md).
+- **A floor is walkable** when its surface slopes under 50°, it has the player's height of headroom up to the next surface, and no collision within the player's radius reaches into the band from step height to player height above it. The radius test is exact per sample rather than an erosion of the raster, which would move walls by up to a sample. A player can stand at a ledge, so drops block nothing. The values are in [player-movement.md](player-movement.md).
+- **Routes keep clear where there is room.** Floors within twice the player's radius of collision, or at a ledge of a placed object, are dropped unless the floors around them need them to connect (see [Clearance](#clearance)).
 - **Terrain is a surface, not a solid,** so a cave or a buried interior under it keeps its headroom. Overlapping collision merges, so a rock embedded in the ground replaces the ground with its own top. Terrain counts as collision only for floors away from terrain level, such as a deck against a hillside.
 - **Merged tops keep the flags of every surface within step height of the highest,** as in Recast, so a steep edge does not hide the deck or tread it borders.
 - **Floors join within step height.** A floor within step height of the terrain is ground, and the terrain triangles' codes govern its slopes. Every other floor belongs to a layer piece, the part of a floor inside one cell, which is walkable by its own slope.
@@ -26,6 +27,16 @@ Rules:
 - **The graph is conservative.** A ground triangle is one node, reached only through its largest walkable piece, so every path in the graph is a real path. Smaller pieces can be walked on, but a route cannot start there: such an endpoint snaps.
 
 On Azeroth 96.5% of samples hold one floor, and 406 of 736 tiles hold a column with more, up to 19 in Karazhan; on Kalimdor up to 13, on map 2991 up to 12.
+
+### Clearance
+
+The shortest route touches every corner it turns, and at exactly the player's radius a player who follows it by hand catches on trees, fences and poles. The compiler therefore keeps a route's center 0.69 yd, twice the player's radius, from collision wherever there is room. A larger player radius would do the same in the open but would also close real doorways and gaps, down to 0.69 yd wide; the clearance closes none. It is not a preference of the search, which still takes a narrow passage when the shortest way leads through one.
+
+- **Peeling.** The floors without full clearance are removed from the outside in, each only if its neighbors stay connected without it. A narrow passage is thus left as a line of samples, and gets the floors beside it back. A floor more than 4 samples from any with full clearance stays, so narrow dead ends do too.
+- **Ledges.** A floor of a placed object beside a drop is peeled in the same way, by one sample.
+- **Steep terrain is left alone.** Nobody walks on it, and a [slide](path-search.md#slides) needs only the player's radius. The floors along its edge stay, because slides start and land there.
+- **Tile borders are left alone,** so that tiles still join the same, and a route may pass closer to an object there.
+- **Connections are checked in the encoding too.** It holds one piece of ground per triangle and nothing through the corner of a cell, so a line of samples can connect on the raster but not in the data. The compiler encodes each tile without and with the clearance, and where two triangles or pieces that connected no longer do within a few steps, the cells between them keep all their floors. That is about 37 cells per tile on Azeroth.
 
 ### Sealed Ground
 

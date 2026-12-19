@@ -93,6 +93,10 @@ constexpr double kWalkableSlopeDegrees = 50.0; // A player walks up slopes under
 constexpr int kSurfaceFloorBuckets = 5; // Columns are counted by walkable floors: none, one, two, three, and more.
 constexpr std::uint8_t kSpanWalkableTop = 1; // The top surface is terrain or slopes under kWalkableSlopeDegrees.
 constexpr std::uint8_t kSpanBlockedTop = 2; // Collision within the player's radius reaches the band above the top.
+constexpr std::uint8_t kSpanMarginTop = 4; // Collision within the clearance, or a ledge, lies beside the top.
+constexpr double kClearanceFactor = 2.0; // Player radii kept between a route and collision where there is room.
+constexpr int kClearanceReach = 4; // Samples from floor with full clearance beyond which floor without it is kept.
+constexpr int kClearanceDetour = 6; // Triangles and pieces the clearance may add to the way between two that connect without it.
 
 // Surface records of the generated data: sample masks, layer cells, pieces and links.
 constexpr int kCellSamples = kRasterPerCell * kRasterPerCell;
@@ -1515,8 +1519,8 @@ public:
             const auto index = static_cast<std::uint32_t>(instances.size());
             instances.push_back(instance);
 
-            // A tile's raster reaches up to the player radius past its edge.
-            const double reach = player.radius + kRasterStep;
+            // A tile's raster reaches up to the clearance past its edge.
+            const double reach = player.radius * kClearanceFactor + kRasterStep;
             const int firstTileY = std::max(0, 31 - static_cast<int>(std::floor((instance.maxX + reach) / kTileSize)));
             const int lastTileY = std::min(63, 31 - static_cast<int>(std::floor((instance.minX - reach) / kTileSize)));
             const int firstTileX = std::max(0, 31 - static_cast<int>(std::floor((instance.maxZ + reach) / kTileSize)));
@@ -1973,6 +1977,9 @@ struct TileSurfaces
     std::size_t smallComponents = 0; // Components of fewer floors than a cell has samples.
     std::size_t blockedSamples = 0; // Samples with ground but no walkable floor within step height of it.
     std::size_t culledSamples = 0; // Of those, samples whose ground floor no step-height path joins to open ground.
+    std::size_t marginFloors = 0; // Floors dropped for being too close to collision or a ledge.
+    std::size_t narrowFloors = 0; // Floors as close, kept because there is no room.
+    std::size_t restoredCells = 0; // Cells that kept those floors because the encoding could not hold a connection without them.
     std::vector<DropPocket> dropPockets; // Culled components a player could drop into.
     std::size_t swimFloors = 0; // Swim floors outside deep water.
     std::size_t deepFloors = 0; // Swim floors in deep water.
@@ -2083,7 +2090,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     const std::vector<float> ground = RasterGround(occupiedSlots, heightBytes, heightMinimum, heightScale);
     const std::size_t columnCount = ground.size();
     const double radius = obstacles.player.radius;
-    const double radiusSquared = radius * radius;
+    const double clearance = radius * kClearanceFactor;
     const double headroom = obstacles.player.height;
     const double step = kStepHeight;
     const auto liquidClass = [&](std::size_t column)
@@ -2133,9 +2140,9 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         base[column] = std::numeric_limits<float>::quiet_NaN();
     }
     result.cutSwimSamples = cuts.size();
-    if (radius >= kGridStep * 2.0)
+    if (clearance >= kGridStep * 2.0)
     {
-        Fail("the player's radius exceeds a cell");
+        Fail("the clearance exceeds a cell");
     }
     const double walkableNormal = std::cos(kWalkableSlopeDegrees * (std::numbers::pi / 180.0));
     std::vector<std::int32_t> head(columnCount, -1);
@@ -2223,24 +2230,25 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         }
     };
 
-    // Mark the floors a triangle blocks: those with part of the triangle within the player's radius in the band above them.
-    // Terrain triangles are tested only against touched columns and floors away from the ground.
-    const auto blockFloors = [&](const Vec3& a, const Vec3& b, const Vec3& c, bool terrain)
+    // Flag the floors with part of a triangle within a distance in the band above them: the player's radius for the floors it
+    // blocks, the clearance for those in its margin. Terrain triangles are tested only against touched columns and floors away
+    // from the ground.
+    const auto flagFloors = [&](const Vec3& a, const Vec3& b, const Vec3& c, bool terrain, double distance, std::uint8_t flag)
     {
         const double minX = std::min({a.x, b.x, c.x});
         const double maxX = std::max({a.x, b.x, c.x});
         const double minZ = std::min({a.z, b.z, c.z});
         const double maxZ = std::max({a.z, b.z, c.z});
-        const int firstX = std::max(0, static_cast<int>(std::ceil((minX - radius - originX) / kRasterStep - 0.5)));
-        const int lastX = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxX + radius - originX) / kRasterStep - 0.5)));
-        const int firstZ = std::max(0, static_cast<int>(std::ceil((minZ - radius - originZ) / kRasterStep - 0.5)));
-        const int lastZ = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxZ + radius - originZ) / kRasterStep - 0.5)));
+        const int firstX = std::max(0, static_cast<int>(std::ceil((minX - distance - originX) / kRasterStep - 0.5)));
+        const int lastX = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxX + distance - originX) / kRasterStep - 0.5)));
+        const int firstZ = std::max(0, static_cast<int>(std::ceil((minZ - distance - originZ) / kRasterStep - 0.5)));
+        const int lastZ = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxZ + distance - originZ) / kRasterStep - 0.5)));
         const double lowest = std::min({a.y, b.y, c.y});
         const double highest = std::max({a.y, b.y, c.y});
         const auto canBlock = [&](const SurfaceSpan& span, double height)
         {
             const double floor = span.top;
-            return (span.flags & kSpanWalkableTop) != 0 && (span.flags & kSpanBlockedTop) == 0
+            return (span.flags & kSpanWalkableTop) != 0 && (span.flags & (kSpanBlockedTop | flag)) == 0
                 && !(terrain && !std::isnan(height) && std::abs(floor - height) <= step)
                 && highest > floor + step && lowest <= floor + headroom;
         };
@@ -2272,7 +2280,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                     }
                 }
                 const double x = originX + (sampleX + 0.5) * kRasterStep;
-                if (PointTriangleDistanceSquared(x, z, a, b, c) > radiusSquared)
+                if (PointTriangleDistanceSquared(x, z, a, b, c) > distance * distance)
                 {
                     continue;
                 }
@@ -2295,14 +2303,14 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                         if (!clipped)
                         {
                             clipped = true;
-                            overlaps = ClippedHeightRange(a, b, c, x - radius, x + radius, z - radius, z + radius, low, high);
+                            overlaps = ClippedHeightRange(a, b, c, x - distance, x + distance, z - distance, z + distance, low, high);
                         }
                         if (!overlaps || high <= floor + step || low > floor + headroom)
                         {
                             continue;
                         }
                     }
-                    span.flags |= kSpanBlockedTop;
+                    span.flags |= flag;
                 }
             }
         }
@@ -2311,7 +2319,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     std::vector<std::uint32_t> noInstances;
     const auto found = obstacles.tileInstances.find(tileY * 64 + tileX);
     const std::vector<std::uint32_t>& instanceIndices = found == obstacles.tileInstances.end() ? noInstances : found->second;
-    // The placed collision triangles within the player's radius of the tile.
+    // The placed collision triangles within the clearance of the tile.
     std::vector<std::array<Vec3, 3>> collision;
     std::vector<Vec3> placed;
     for (const std::uint32_t instanceIndex : instanceIndices)
@@ -2322,7 +2330,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         {
             placed.push_back(ObstacleSet::Place(instance, vertex));
         }
-        const double reach = radius + kRasterStep;
+        const double reach = clearance + kRasterStep;
         for (const Face& face : instance.mesh->faces)
         {
             const Vec3& a = placed[face.indices[0]];
@@ -2377,49 +2385,55 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
 
     timer.Mark(kStageSpans);
 
-    // Block floors under collision in their headroom band: placed collision first, then the terrain.
-    for (const auto& [a, b, c] : collision)
+    // Flag floors beside or under collision in their headroom band: placed collision first, then the terrain.
+    const auto flagAll = [&](double distance, std::uint8_t flag)
     {
-        blockFloors(a, b, c, false);
-    }
-    for (int triangle = 0; triangle < kTriangleSlotCount; ++triangle)
-    {
-        if (!occupiedSlots[triangle])
+        for (const auto& [a, b, c] : collision)
         {
-            continue;
+            flagFloors(a, b, c, false, distance, flag);
         }
-        const int type = triangle / kTrianglesPerType;
-        const int cellZ = triangle % kTrianglesPerType / kCellsPerAxis;
-        const int cellX = triangle % kCellsPerAxis;
-        // Terrain blocks floors in touched columns only, and the player's radius reaches no farther than the next cell.
-        bool near = false;
-        for (int z = std::max(0, cellZ - 1); z <= std::min(kCellsPerAxis - 1, cellZ + 1) && !near; ++z)
+        for (int triangle = 0; triangle < kTriangleSlotCount; ++triangle)
         {
-            for (int x = std::max(0, cellX - 1); x <= std::min(kCellsPerAxis - 1, cellX + 1); ++x)
+            if (!occupiedSlots[triangle])
             {
-                near = near || touchedCells[z * kCellsPerAxis + x] != 0;
+                continue;
+            }
+            const int type = triangle / kTrianglesPerType;
+            const int cellZ = triangle % kTrianglesPerType / kCellsPerAxis;
+            const int cellX = triangle % kCellsPerAxis;
+            // Terrain blocks floors in touched columns only, and the distance reaches no farther than the next cell.
+            bool near = false;
+            for (int z = std::max(0, cellZ - 1); z <= std::min(kCellsPerAxis - 1, cellZ + 1) && !near; ++z)
+            {
+                for (int x = std::max(0, cellX - 1); x <= std::min(kCellsPerAxis - 1, cellX + 1); ++x)
+                {
+                    near = near || touchedCells[z * kCellsPerAxis + x] != 0;
+                }
+            }
+            if (!near)
+            {
+                continue;
+            }
+            std::array<Vec3, 3> points{};
+            bool missing = false;
+            for (int vertex = 0; vertex < 3; ++vertex)
+            {
+                const int gridX = cellX * 2 + kRuntimePatterns[type][vertex][0];
+                const int gridZ = cellZ * 2 + kRuntimePatterns[type][vertex][1];
+                const std::size_t offset = HeightSampleIndex(gridX, gridZ) * 2;
+                const unsigned int encoded = heightBytes[offset] + static_cast<unsigned int>(heightBytes[offset + 1]) * 256;
+                missing = missing || encoded == kMissingHeight;
+                points[vertex] = {originX + gridX * kGridStep, heightMinimum + encoded * heightScale, originZ + gridZ * kGridStep};
+            }
+            if (!missing)
+            {
+                flagFloors(points[0], points[1], points[2], true, distance, flag);
             }
         }
-        if (!near)
-        {
-            continue;
-        }
-        std::array<Vec3, 3> points{};
-        bool missing = false;
-        for (int vertex = 0; vertex < 3; ++vertex)
-        {
-            const int gridX = cellX * 2 + kRuntimePatterns[type][vertex][0];
-            const int gridZ = cellZ * 2 + kRuntimePatterns[type][vertex][1];
-            const std::size_t offset = HeightSampleIndex(gridX, gridZ) * 2;
-            const unsigned int encoded = heightBytes[offset] + static_cast<unsigned int>(heightBytes[offset + 1]) * 256;
-            missing = missing || encoded == kMissingHeight;
-            points[vertex] = {originX + gridX * kGridStep, heightMinimum + encoded * heightScale, originZ + gridZ * kGridStep};
-        }
-        if (!missing)
-        {
-            blockFloors(points[0], points[1], points[2], true);
-        }
-    }
+    };
+    flagAll(radius, kSpanBlockedTop);
+    const std::vector<std::uint8_t> collided = touched; // Columns holding placed collision, or within the player's radius of it.
+    flagAll(clearance, kSpanMarginTop);
 
     timer.Mark(kStageBlocking);
 
@@ -2645,7 +2659,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         {
             const std::int32_t root = findRoot(floor.id);
             rootFlags[root] |= static_cast<std::uint8_t>(kComponentAny | (atTerrainLevel(column, floor.height) ? kComponentLevel : 0)
-                | (!touched[column] ? kComponentOpen : 0) | (border ? kComponentBorder : 0));
+                | (!collided[column] ? kComponentOpen : 0) | (border ? kComponentBorder : 0));
             ++rootSizes[root];
         }
     }
@@ -2764,6 +2778,234 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         result.smallComponents += rootFlags[root] != 0 && rootSizes[root] < kRasterPerCell * kRasterPerCell ? 1 : 0;
     }
 
+    const double steepGradientSquared = std::pow(std::tan(kWalkableSlopeDegrees * (std::numbers::pi / 180.0)), 2.0);
+    const std::array<std::uint8_t, kCellSamples>& sampleTriangle = SampleTriangles();
+    std::vector<std::uint8_t> steep(kTriangleSlotCount, 0);
+    for (int slot = 0; slot < kTriangleSlotCount; ++slot)
+    {
+        const int cell = slot % kTrianglesPerType;
+        double gradientX = 0.0;
+        double gradientZ = 0.0;
+        steep[slot] = TriangleGradient(heightBytes, heightMinimum, heightScale, cell % kCellsPerAxis, cell / kCellsPerAxis, 1,
+            slot / kTrianglesPerType, gradientX, gradientZ) && gradientX * gradientX + gradientZ * gradientZ >= steepGradientSquared ? 1 : 0;
+    }
+    // Whether a floor is bare steep terrain, which a player only slides down.
+    const auto isSlide = [&](std::size_t column, float height)
+    {
+        const std::size_t sample = column / kRasterSide % kRasterPerCell * kRasterPerCell + column % kRasterSide % kRasterPerCell;
+        return steep[sampleTriangle[sample] * kTrianglesPerType + cellOf(column)] != 0 && !isSwum(column)
+            && std::abs(height - base[column]) <= kCoveringFloorTolerance;
+    };
+
+    // Keep routes clear of collision and ledges where there is room. Of the floors within the clearance of collision, or beside
+    // a ledge of placed collision, peel off from the outside in those that do not connect the floors around them. Where a passage is
+    // too narrow for the clearance, its floors stay, so whatever connects without the clearance still does. Floors on the tile's
+    // border always stay, so that tiles join the same. Steep terrain takes no part: no one walks there, and a slide needs only the
+    // player's radius. The floors along its edge stay, since slides start and land there.
+    struct MarginFloor
+    {
+        std::size_t column = 0;
+        std::int32_t span = -1;
+        std::array<std::int32_t, 8> around{}; // Floors to each side, then in the corner between each side and the next.
+        int distance = std::numeric_limits<int>::max(); // Samples to a floor with full clearance.
+        bool kept = true;
+        bool fixed = false;
+    };
+    constexpr std::int32_t kNoFloor = -1;
+    constexpr std::int32_t kClearFloor = -2; // A floor with full clearance, which always stays.
+    std::vector<MarginFloor> margin;
+    std::vector<std::int32_t> marginOf(spans.size(), kClearFloor);
+    for (std::size_t column = 0; column < columnCount; ++column)
+    {
+        if (!touched[column])
+        {
+            continue;
+        }
+        const int sampleX = static_cast<int>(column % kRasterSide);
+        const int sampleZ = static_cast<int>(column / kRasterSide);
+        const bool border = sampleX == 0 || sampleZ == 0 || sampleX + 1 == kRasterSide || sampleZ + 1 == kRasterSide;
+        floorsOf(column, here);
+        for (const SurfaceFloor& floor : here)
+        {
+            const std::int32_t span = floor.id - static_cast<std::int32_t>(columnCount);
+            if (isSlide(column, floor.height))
+            {
+                continue;
+            }
+            bool flagged = (spans[span].flags & kSpanMarginTop) != 0;
+            for (int side = 0; side < 4 && !flagged && !border && collided[column]; ++side)
+            {
+                // A drop from one terrain-level floor to another is a slope of the terrain, which its triangles describe.
+                const std::size_t neighbor = static_cast<std::size_t>(sampleZ + kSideZ[side]) * kRasterSide + sampleX + kSideX[side];
+                floorsOf(neighbor, there);
+                flagged = matchFloor(there, floor.height) < 0 && !(atTerrainLevel(column, floor.height) && groundWalk[neighbor]);
+            }
+            if (flagged)
+            {
+                marginOf[span] = static_cast<std::int32_t>(margin.size());
+                MarginFloor& added = margin.emplace_back();
+                added.column = column;
+                added.span = span;
+                added.fixed = border;
+            }
+        }
+    }
+    const auto marginNode = [&](std::size_t column, const SurfaceFloor& floor)
+    {
+        const std::int32_t id = floor.id;
+        return isSlide(column, floor.height) ? kNoFloor
+            : id < static_cast<std::int32_t>(columnCount) ? kClearFloor : marginOf[id - static_cast<std::int32_t>(columnCount)];
+    };
+    for (MarginFloor& floor : margin)
+    {
+        const int sampleX = static_cast<int>(floor.column % kRasterSide);
+        const int sampleZ = static_cast<int>(floor.column / kRasterSide);
+        const auto columnAt = [](int x, int z)
+        {
+            return static_cast<std::size_t>(z) * kRasterSide + x;
+        };
+        const auto connected = [&](int x, int z, float height)
+        {
+            if (x < 0 || x >= kRasterSide || z < 0 || z >= kRasterSide)
+            {
+                return SurfaceFloor{0.0f, kNoFloor};
+            }
+            floorsOf(columnAt(x, z), there);
+            const int match = matchFloor(there, height);
+            return match < 0 ? SurfaceFloor{0.0f, kNoFloor} : there[match];
+        };
+        std::array<SurfaceFloor, 4> sides{};
+        for (int side = 0; side < 4; ++side)
+        {
+            sides[side] = connected(sampleX + kSideX[side], sampleZ + kSideZ[side], spans[floor.span].top);
+            if (sides[side].id == kNoFloor)
+            {
+                floor.around[side] = kNoFloor;
+                continue;
+            }
+            const std::size_t neighbor = columnAt(sampleX + kSideX[side], sampleZ + kSideZ[side]);
+            floor.around[side] = marginNode(neighbor, sides[side]);
+            floor.fixed = floor.fixed || isSlide(neighbor, sides[side].height); // Slides start and land at the edge of steep terrain.
+        }
+        for (int side = 0; side < 4; ++side)
+        {
+            const int next = (side + 1) % 4;
+            floor.around[4 + side] = kNoFloor;
+            if (sides[side].id != kNoFloor && sides[next].id != kNoFloor)
+            {
+                const int x = sampleX + kSideX[side] + kSideX[next];
+                const int z = sampleZ + kSideZ[side] + kSideZ[next];
+                const SurfaceFloor corner = connected(x, z, sides[side].height);
+                if (corner.id != kNoFloor && corner.id == connected(x, z, sides[next].height).id)
+                {
+                    floor.around[4 + side] = marginNode(columnAt(x, z), corner);
+                }
+            }
+        }
+    }
+
+    // Floors far from any with full clearance lie in a narrow passage, or a dead end of one, and stay.
+    std::vector<std::int32_t> queue;
+    for (std::size_t index = 0; index < margin.size(); ++index)
+    {
+        if (std::find(margin[index].around.begin(), margin[index].around.begin() + 4, kClearFloor) != margin[index].around.begin() + 4)
+        {
+            margin[index].distance = 1;
+            queue.push_back(static_cast<std::int32_t>(index));
+        }
+    }
+    for (std::size_t item = 0; item < queue.size(); ++item)
+    {
+        const MarginFloor& floor = margin[queue[item]];
+        for (int side = 0; side < 4; ++side)
+        {
+            const std::int32_t next = floor.around[side];
+            if (next >= 0 && margin[next].distance > floor.distance + 1)
+            {
+                margin[next].distance = floor.distance + 1;
+                queue.push_back(next);
+            }
+        }
+    }
+    for (MarginFloor& floor : margin)
+    {
+        floor.fixed = floor.fixed || floor.distance > kClearanceReach;
+    }
+    const auto stays = [&](std::int32_t node)
+    {
+        return node == kClearFloor || (node >= 0 && margin[node].kept);
+    };
+    std::vector<std::int32_t> peel;
+    do
+    {
+        peel.clear();
+        for (std::size_t index = 0; index < margin.size(); ++index)
+        {
+            const MarginFloor& floor = margin[index];
+            if (floor.kept && !floor.fixed && !std::all_of(floor.around.begin(), floor.around.begin() + 4, stays))
+            {
+                peel.push_back(static_cast<std::int32_t>(index));
+            }
+        }
+        std::size_t removed = 0;
+        for (const std::int32_t index : peel)
+        {
+            MarginFloor& floor = margin[index];
+            int groups = 0; // Groups of floors around this one that connect without it.
+            for (int side = 0; side < 4; ++side)
+            {
+                const int next = (side + 1) % 4;
+                groups += stays(floor.around[side]) ? 1 : 0;
+                groups -= stays(floor.around[side]) && stays(floor.around[4 + side]) && stays(floor.around[next]) ? 1 : 0;
+            }
+            if (groups == 1)
+            {
+                floor.kept = false;
+                ++removed;
+            }
+        }
+        if (removed == 0)
+        {
+            break;
+        }
+    }
+    while (true);
+
+    // Peeling leaves a passage one sample wide: give it back the floors beside it.
+    std::vector<std::int32_t> restored;
+    for (const MarginFloor& floor : margin)
+    {
+        if (floor.kept && !(floor.fixed && floor.distance <= kClearanceReach))
+        {
+            std::copy_if(floor.around.begin(), floor.around.end(), std::back_inserter(restored), [](std::int32_t node) { return node >= 0; });
+        }
+    }
+    for (const std::int32_t index : restored)
+    {
+        margin[index].kept = true;
+    }
+    // Take the floors that do not stay out of the surfaces, or put them back.
+    const auto dropMargin = [&](bool drop)
+    {
+        for (const MarginFloor& floor : margin)
+        {
+            const bool blocked = drop && !floor.kept;
+            const bool level = atTerrainLevel(floor.column, spans[floor.span].top);
+            spans[floor.span].flags = static_cast<std::uint8_t>(blocked ? spans[floor.span].flags | kSpanBlockedTop
+                : spans[floor.span].flags & ~kSpanBlockedTop);
+            if (level)
+            {
+                groundWalk[floor.column] = blocked ? 0 : 1;
+            }
+            else
+            {
+                floorsOf(floor.column, here);
+                layered[floor.column] = std::any_of(here.begin(), here.end(),
+                    [&](const SurfaceFloor& other) { return !atTerrainLevel(floor.column, other.height); }) ? 1 : 0;
+            }
+        }
+    };
+
     for (std::size_t column = 0; column < columnCount; ++column)
     {
         // A hazard's samples and the cut edges of water are not floors, so their cells need masks even without collision.
@@ -2773,7 +3015,6 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         }
     }
     timer.Mark(kStageCulling);
-    const std::array<std::uint8_t, kCellSamples>& sampleTriangle = SampleTriangles();
     const auto columnOf = [](int cell, int sample)
     {
         return static_cast<std::size_t>(cell / kCellsPerAxis * kRasterPerCell + sample / kRasterPerCell) * kRasterSide
@@ -2792,270 +3033,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         }
     }
 
-    // Ground masks: a cell needs one when a triangle it keeps is partly blocked. A triangle without a walkable sample
-    // is carved. The search reaches a triangle only through its largest walkable piece; the others stay walkable.
-    out.groundMaskOf.assign(kTrianglesPerType, -1);
-    out.carvedSlots.assign(kTriangleSlotCount, false);
-    for (int cell = 0; cell < kTrianglesPerType; ++cell)
-    {
-        if (!touchedCells[cell])
-        {
-            continue;
-        }
-        std::array<int, kTriangleTypeCount> walkable{};
-        std::array<int, kTriangleTypeCount> total{};
-        for (int sample = 0; sample < kCellSamples; ++sample)
-        {
-            const int type = sampleTriangle[sample];
-            if (occupiedSlots[type * kTrianglesPerType + cell])
-            {
-                ++total[type];
-                walkable[type] += groundWalk[columnOf(cell, sample)];
-            }
-        }
-        bool partial = false;
-        for (int type = 0; type < kTriangleTypeCount; ++type)
-        {
-            if (total[type] > 0 && walkable[type] == 0)
-            {
-                out.carvedSlots[type * kTrianglesPerType + cell] = true;
-                ++result.carvedTriangles;
-            }
-            partial = partial || (walkable[type] > 0 && walkable[type] < total[type]);
-        }
-        if (!partial)
-        {
-            continue;
-        }
-        SampleMask mask{};
-        SampleMask major{};
-        for (int sample = 0; sample < kCellSamples; ++sample)
-        {
-            if (groundWalk[columnOf(cell, sample)] && occupiedSlots[sampleTriangle[sample] * kTrianglesPerType + cell])
-            {
-                SetMaskBit(mask, sample);
-            }
-        }
-        for (int type = 0; type < kTriangleTypeCount; ++type)
-        {
-            std::array<int, kCellSamples> piece{};
-            piece.fill(-1);
-            std::vector<int> sizes;
-            for (int start = 0; start < kCellSamples; ++start)
-            {
-                if (sampleTriangle[start] != type || !MaskBit(mask, start) || piece[start] >= 0)
-                {
-                    continue;
-                }
-                const int number = static_cast<int>(sizes.size());
-                sizes.push_back(0);
-                std::vector<int> stack{start};
-                piece[start] = number;
-                while (!stack.empty())
-                {
-                    const int sample = stack.back();
-                    stack.pop_back();
-                    ++sizes[number];
-                    for (int side = 0; side < 4; ++side)
-                    {
-                        const int x = sample % kRasterPerCell + kSideX[side];
-                        const int z = sample / kRasterPerCell + kSideZ[side];
-                        const int next = z * kRasterPerCell + x;
-                        if (x >= 0 && x < kRasterPerCell && z >= 0 && z < kRasterPerCell && sampleTriangle[next] == type
-                            && MaskBit(mask, next) && piece[next] < 0)
-                        {
-                            piece[next] = number;
-                            stack.push_back(next);
-                        }
-                    }
-                }
-            }
-            if (sizes.empty())
-            {
-                continue;
-            }
-            const int largest = static_cast<int>(std::max_element(sizes.begin(), sizes.end()) - sizes.begin());
-            if (sizes.size() > 1)
-            {
-                ++result.splitTriangles;
-                result.minorSamples += static_cast<std::size_t>(walkable[type] - sizes[largest]);
-            }
-            for (int sample = 0; sample < kCellSamples; ++sample)
-            {
-                if (piece[sample] == largest)
-                {
-                    SetMaskBit(major, sample);
-                }
-            }
-        }
-        std::uint8_t open = 0;
-        for (int sample = 0; sample < kCellSamples; ++sample)
-        {
-            const int x = sample % kRasterPerCell;
-            const int z = sample / kRasterPerCell;
-            for (int side = 0; side < 2; ++side)
-            {
-                const int next = sample + (side == 0 ? 1 : kRasterPerCell);
-                if ((side == 0 ? x + 1 : z + 1) >= kRasterPerCell || !MaskBit(major, sample) || !MaskBit(major, next))
-                {
-                    continue;
-                }
-                const int a = sampleTriangle[sample];
-                const int b = sampleTriangle[next];
-                if ((a + 1) % kTriangleTypeCount == b)
-                {
-                    open |= static_cast<std::uint8_t>(1u << (4 + a));
-                }
-                else if ((b + 1) % kTriangleTypeCount == a)
-                {
-                    open |= static_cast<std::uint8_t>(1u << (4 + b));
-                }
-            }
-        }
-        out.groundMaskOf[cell] = static_cast<std::int32_t>(out.groundMasks.size());
-        out.groundMasks.push_back(mask);
-        out.majorMasks.push_back(major);
-        out.openSides.push_back(open);
-        ++result.maskedCells;
-    }
-
-    // Terrain buried under stairs or a ramp can be a cliff that comes within step height of them, so that their floor counts
-    // as ground there. A steep triangle walked only on such a floor takes the floor's slope instead of its own: that of the
-    // plane fitted to the floor. It stays steep where the floor is more than step height from a walkable neighboring sample.
-    const double steepGradientSquared = std::pow(std::tan(kWalkableSlopeDegrees * (std::numbers::pi / 180.0)), 2.0);
-    out.coveredSlots.assign(kTriangleSlotCount, false);
-    std::vector<float> levelFloor(columnCount, std::numeric_limits<float>::quiet_NaN()); // Terrain-level floors read so far.
-    const auto levelFloorOf = [&](std::size_t column)
-    {
-        if (std::isnan(levelFloor[column]))
-        {
-            floorsOf(column, here);
-            for (const SurfaceFloor& floor : here)
-            {
-                if (atTerrainLevel(column, floor.height))
-                {
-                    levelFloor[column] = floor.height;
-                }
-            }
-        }
-        return levelFloor[column];
-    };
-    for (int slot = 0; slot < kTriangleSlotCount; ++slot)
-    {
-        const int cell = slot % kTrianglesPerType;
-        const int type = slot / kTrianglesPerType;
-        double gradientX = 0.0;
-        double gradientZ = 0.0;
-        if (!touchedCells[cell] || !occupiedSlots[slot] || out.carvedSlots[slot]
-            || !TriangleGradient(heightBytes, heightMinimum, heightScale, cell % kCellsPerAxis, cell / kCellsPerAxis, 1, type, gradientX, gradientZ)
-            || gradientX * gradientX + gradientZ * gradientZ < steepGradientSquared)
-        {
-            continue;
-        }
-        int covered = 0;
-        int bare = 0;
-        bool even = true;
-        double sumX = 0.0, sumZ = 0.0, sumY = 0.0, sumXX = 0.0, sumZZ = 0.0, sumXZ = 0.0, sumXY = 0.0, sumZY = 0.0;
-        for (int sample = 0; sample < kCellSamples; ++sample)
-        {
-            const std::size_t column = columnOf(cell, sample);
-            if (sampleTriangle[sample] != type || !groundWalk[column])
-            {
-                continue;
-            }
-            const double height = levelFloorOf(column);
-            if (isSwum(column) || height - base[column] <= kCoveringFloorTolerance)
-            {
-                ++bare;
-                continue;
-            }
-            ++covered;
-            const double x = sample % kRasterPerCell * kRasterStep;
-            const double z = sample / kRasterPerCell * kRasterStep;
-            const double y = height - heightMinimum;
-            sumX += x;
-            sumZ += z;
-            sumY += y;
-            sumXX += x * x;
-            sumZZ += z * z;
-            sumXZ += x * z;
-            sumXY += x * y;
-            sumZY += z * y;
-            for (int side = 0; side < 4; ++side)
-            {
-                const int sampleX = static_cast<int>(column % kRasterSide) + kSideX[side];
-                const int sampleZ = static_cast<int>(column / kRasterSide) + kSideZ[side];
-                if (sampleX < 0 || sampleX >= kRasterSide || sampleZ < 0 || sampleZ >= kRasterSide)
-                {
-                    continue;
-                }
-                const std::size_t neighbor = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
-                even = even && (!groundWalk[neighbor] || std::abs(levelFloorOf(neighbor) - height) <= step);
-            }
-        }
-        if (covered == 0 || bare > 0)
-        {
-            result.partlyCoveredTriangles += covered > 0 ? 1 : 0;
-            continue;
-        }
-        const double varianceX = sumXX - sumX * sumX / covered;
-        const double varianceZ = sumZZ - sumZ * sumZ / covered;
-        const double covariance = sumXZ - sumX * sumZ / covered;
-        const double slopeX = sumXY - sumX * sumY / covered;
-        const double slopeZ = sumZY - sumZ * sumY / covered;
-        const double determinant = varianceX * varianceZ - covariance * covariance;
-        bool gentle = false;
-        if (even && determinant > kRasterStep * kRasterStep * kRasterStep * kRasterStep * 0.1) // Samples in one line span no plane.
-        {
-            const double floorX = (slopeX * varianceZ - slopeZ * covariance) / determinant;
-            const double floorZ = (slopeZ * varianceX - slopeX * covariance) / determinant;
-            gentle = floorX * floorX + floorZ * floorZ < steepGradientSquared;
-        }
-        out.coveredSlots[slot] = gentle;
-        ++(gentle ? result.coveredTriangles : result.coveredSteepTriangles);
-    }
-
-    // Movement classes: a triangle takes the class most of its walkable samples have, water on a tie. A steep triangle that
-    // is partly dry stays ground, since leaving the water there means climbing it.
-    out.moveClasses.assign(kTriangleSlotCount, 0);
-    for (int cell = 0; cell < kTrianglesPerType; ++cell)
-    {
-        std::array<std::array<int, kMoveClassCount>, kTriangleTypeCount> counts{};
-        for (int sample = 0; sample < kCellSamples; ++sample)
-        {
-            const std::size_t column = columnOf(cell, sample);
-            if (groundWalk[column])
-            {
-                ++counts[sampleTriangle[sample]][!isSwum(column) ? 0 : liquidClass(column) == kLiquidDeep ? 2 : 1];
-            }
-        }
-        for (int type = 0; type < kTriangleTypeCount; ++type)
-        {
-            const int slot = type * kTrianglesPerType + cell;
-            const int dry = counts[type][0];
-            const int wet = counts[type][1] + counts[type][2];
-            if (!occupiedSlots[slot] || wet == 0)
-            {
-                continue;
-            }
-            bool steep = false;
-            if (dry > 0)
-            {
-                double gradientX = 0.0;
-                double gradientZ = 0.0;
-                steep = TriangleGradient(heightBytes, heightMinimum, heightScale, cell % kCellsPerAxis, cell / kCellsPerAxis, 1, type,
-                    gradientX, gradientZ) && gradientX * gradientX + gradientZ * gradientZ >= steepGradientSquared;
-                ++result.mixedTriangles;
-                result.steepShoreTriangles += steep ? 1 : 0;
-            }
-            if (!steep && wet >= dry)
-            {
-                const bool deep = counts[type][2] > counts[type][1];
-                out.moveClasses[slot] = deep ? 2 : 1;
-                ++(deep ? result.deepTriangles : result.swimTriangles);
-            }
-        }
-    }
+    std::vector<std::int32_t> pieceOfSpan;
 
     // Whether a terrain-level floor of a column is a ground node: it is, unless its cell is masked and the sample lies
     // outside its triangle's largest piece.
@@ -3064,125 +3042,6 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         const std::int32_t masked = out.groundMaskOf[cell];
         return masked < 0 || MaskBit(out.majorMasks[masked], sample);
     };
-
-    // Open outer sides of masked cells toward cells of the same tile: some sample pair across the side, short of the
-    // corners, lies in the two facing triangles' largest pieces. Sides on the tile border are opened when tiles join.
-    for (int cell = 0; cell < kTrianglesPerType; ++cell)
-    {
-        const std::int32_t masked = out.groundMaskOf[cell];
-        if (masked < 0)
-        {
-            continue;
-        }
-        for (int side = 0; side < 4; ++side)
-        {
-            const int x = cell % kCellsPerAxis + kSideX[side];
-            const int z = cell / kCellsPerAxis + kSideZ[side];
-            if (x < 0 || x >= kCellsPerAxis || z < 0 || z >= kCellsPerAxis)
-            {
-                continue;
-            }
-            const int neighbor = z * kCellsPerAxis + x;
-            for (int k = 1; k + 1 < kRasterPerCell; ++k)
-            {
-                const int inner = EdgeSample(side, k);
-                const int outer = EdgeSample((side + 2) % 4, k);
-                if (MaskBit(out.majorMasks[masked], inner) && groundWalk[columnOf(neighbor, outer)] && groundNode(neighbor, outer))
-                {
-                    out.openSides[masked] |= static_cast<std::uint8_t>(1u << side);
-                    break;
-                }
-            }
-        }
-    }
-
-    // Layer pieces: the floors of a cell away from terrain level, joined where neighboring samples of the cell connect.
-    std::vector<std::int32_t> pieceOfSpan(spans.size(), -1);
-    std::array<std::vector<SurfaceFloor>, kCellSamples> cellFloors;
-    std::vector<std::pair<int, int>> entries; // Sample and floor index of each floor away from terrain level.
-    std::vector<int> entryParent;
-    std::array<std::vector<int>, kCellSamples> entryOf;
-    for (int cell = 0; cell < kTrianglesPerType; ++cell)
-    {
-        if (!layeredCells[cell])
-        {
-            continue;
-        }
-        entries.clear();
-        for (int sample = 0; sample < kCellSamples; ++sample)
-        {
-            const std::size_t column = columnOf(cell, sample);
-            floorsOf(column, cellFloors[sample]);
-            entryOf[sample].assign(cellFloors[sample].size(), -1);
-            for (std::size_t index = 0; index < cellFloors[sample].size(); ++index)
-            {
-                if (!atTerrainLevel(column, cellFloors[sample][index].height))
-                {
-                    entryOf[sample][index] = static_cast<int>(entries.size());
-                    entries.emplace_back(sample, static_cast<int>(index));
-                }
-            }
-        }
-        if (entries.empty())
-        {
-            continue;
-        }
-        entryParent.resize(entries.size());
-        for (std::size_t index = 0; index < entries.size(); ++index)
-        {
-            entryParent[index] = static_cast<int>(index);
-        }
-        const auto entryRoot = [&](int index)
-        {
-            while (entryParent[index] != index)
-            {
-                entryParent[index] = entryParent[entryParent[index]];
-                index = entryParent[index];
-            }
-            return index;
-        };
-        for (std::size_t index = 0; index < entries.size(); ++index)
-        {
-            const int sample = entries[index].first;
-            const float height = cellFloors[sample][entries[index].second].height;
-            for (int side = 0; side < 2; ++side)
-            {
-                const int x = sample % kRasterPerCell + kSideX[side];
-                const int z = sample / kRasterPerCell + kSideZ[side];
-                if (x >= kRasterPerCell || z >= kRasterPerCell)
-                {
-                    continue;
-                }
-                const int next = z * kRasterPerCell + x;
-                const int match = matchFloor(cellFloors[next], height);
-                if (match >= 0 && entryOf[next][match] >= 0)
-                {
-                    entryParent[entryRoot(static_cast<int>(index))] = entryRoot(entryOf[next][match]);
-                }
-            }
-        }
-        std::unordered_map<int, std::size_t> pieceOfRoot;
-        for (std::size_t index = 0; index < entries.size(); ++index)
-        {
-            const int sample = entries[index].first;
-            const SurfaceFloor& floor = cellFloors[sample][entries[index].second];
-            const auto inserted = pieceOfRoot.emplace(entryRoot(static_cast<int>(index)), out.pieces.size());
-            if (inserted.second)
-            {
-                LayerPiece piece;
-                piece.cell = cell;
-                piece.low = floor.height;
-                piece.component = componentNumber[findRoot(floor.id)];
-                out.pieces.push_back(piece);
-            }
-            LayerPiece& piece = out.pieces[inserted.first->second];
-            SetMaskBit(piece.mask, sample);
-            piece.low = std::min(piece.low, floor.height);
-            ++piece.samples;
-            pieceOfSpan[floor.id - static_cast<std::int32_t>(columnCount)] = static_cast<std::int32_t>(inserted.first->second);
-        }
-    }
-    result.pieces = out.pieces.size();
 
     // The node of a floor: its ground triangle at terrain level, else its layer piece; kNoSurfaceNode for ground outside
     // its triangle's largest piece.
@@ -3199,66 +3058,717 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         return static_cast<std::uint32_t>(kLayerNodeBase + pieceOfSpan[floor.id - static_cast<std::int32_t>(columnCount)]);
     };
 
-    // Links: neighboring samples whose floors connect, unless both are at terrain level, between different nodes.
-    for (int sampleZ = 0; sampleZ < kRasterSide; ++sampleZ)
+    const TileSurfaces unencoded = result;
+    const auto encode = [&]()
     {
-        for (int sampleX = 0; sampleX < kRasterSide; ++sampleX)
+        result = unencoded;
+        out.groundMasks.clear();
+        out.majorMasks.clear();
+        out.openSides.clear();
+        out.pieces.clear();
+        out.links.clear();
+
+        // Ground masks: a cell needs one when a triangle it keeps is partly blocked. A triangle without a walkable sample
+        // is carved. The search reaches a triangle only through its largest walkable piece; the others stay walkable.
+        out.groundMaskOf.assign(kTrianglesPerType, -1);
+        out.carvedSlots.assign(kTriangleSlotCount, false);
+        for (int cell = 0; cell < kTrianglesPerType; ++cell)
         {
-            const std::size_t column = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
-            const int cell = sampleZ / kRasterPerCell * kCellsPerAxis + sampleX / kRasterPerCell;
-            for (int side = 0; side < 2; ++side)
+            if (!touchedCells[cell])
             {
-                if ((side == 0 && sampleX + 1 >= kRasterSide) || (side == 1 && sampleZ + 1 >= kRasterSide))
+                continue;
+            }
+            std::array<int, kTriangleTypeCount> walkable{};
+            std::array<int, kTriangleTypeCount> total{};
+            for (int sample = 0; sample < kCellSamples; ++sample)
+            {
+                const int type = sampleTriangle[sample];
+                if (occupiedSlots[type * kTrianglesPerType + cell])
+                {
+                    ++total[type];
+                    walkable[type] += groundWalk[columnOf(cell, sample)];
+                }
+            }
+            bool partial = false;
+            for (int type = 0; type < kTriangleTypeCount; ++type)
+            {
+                if (total[type] > 0 && walkable[type] == 0)
+                {
+                    out.carvedSlots[type * kTrianglesPerType + cell] = true;
+                    ++result.carvedTriangles;
+                }
+                partial = partial || (walkable[type] > 0 && walkable[type] < total[type]);
+            }
+            if (!partial)
+            {
+                continue;
+            }
+            SampleMask mask{};
+            SampleMask major{};
+            for (int sample = 0; sample < kCellSamples; ++sample)
+            {
+                if (groundWalk[columnOf(cell, sample)] && occupiedSlots[sampleTriangle[sample] * kTrianglesPerType + cell])
+                {
+                    SetMaskBit(mask, sample);
+                }
+            }
+            for (int type = 0; type < kTriangleTypeCount; ++type)
+            {
+                std::array<int, kCellSamples> piece{};
+                piece.fill(-1);
+                std::vector<int> sizes;
+                for (int start = 0; start < kCellSamples; ++start)
+                {
+                    if (sampleTriangle[start] != type || !MaskBit(mask, start) || piece[start] >= 0)
+                    {
+                        continue;
+                    }
+                    const int number = static_cast<int>(sizes.size());
+                    sizes.push_back(0);
+                    std::vector<int> stack{start};
+                    piece[start] = number;
+                    while (!stack.empty())
+                    {
+                        const int sample = stack.back();
+                        stack.pop_back();
+                        ++sizes[number];
+                        for (int side = 0; side < 4; ++side)
+                        {
+                            const int x = sample % kRasterPerCell + kSideX[side];
+                            const int z = sample / kRasterPerCell + kSideZ[side];
+                            const int next = z * kRasterPerCell + x;
+                            if (x >= 0 && x < kRasterPerCell && z >= 0 && z < kRasterPerCell && sampleTriangle[next] == type
+                                && MaskBit(mask, next) && piece[next] < 0)
+                            {
+                                piece[next] = number;
+                                stack.push_back(next);
+                            }
+                        }
+                    }
+                }
+                if (sizes.empty())
                 {
                     continue;
                 }
-                const std::size_t neighbor = side == 0 ? column + 1 : column + kRasterSide;
-                if (!layered[column] && !layered[neighbor]) // Links between two terrain-level floors are implicit.
+                const int largest = static_cast<int>(std::max_element(sizes.begin(), sizes.end()) - sizes.begin());
+                if (sizes.size() > 1)
                 {
-                    continue;
+                    ++result.splitTriangles;
+                    result.minorSamples += static_cast<std::size_t>(walkable[type] - sizes[largest]);
                 }
-                const int neighborX = sampleX + kSideX[side];
-                const int neighborZ = sampleZ + kSideZ[side];
-                const int neighborCell = neighborZ / kRasterPerCell * kCellsPerAxis + neighborX / kRasterPerCell;
+                for (int sample = 0; sample < kCellSamples; ++sample)
+                {
+                    if (piece[sample] == largest)
+                    {
+                        SetMaskBit(major, sample);
+                    }
+                }
+            }
+            std::uint8_t open = 0;
+            for (int sample = 0; sample < kCellSamples; ++sample)
+            {
+                const int x = sample % kRasterPerCell;
+                const int z = sample / kRasterPerCell;
+                for (int side = 0; side < 2; ++side)
+                {
+                    const int next = sample + (side == 0 ? 1 : kRasterPerCell);
+                    if ((side == 0 ? x + 1 : z + 1) >= kRasterPerCell || !MaskBit(major, sample) || !MaskBit(major, next))
+                    {
+                        continue;
+                    }
+                    const int a = sampleTriangle[sample];
+                    const int b = sampleTriangle[next];
+                    if ((a + 1) % kTriangleTypeCount == b)
+                    {
+                        open |= static_cast<std::uint8_t>(1u << (4 + a));
+                    }
+                    else if ((b + 1) % kTriangleTypeCount == a)
+                    {
+                        open |= static_cast<std::uint8_t>(1u << (4 + b));
+                    }
+                }
+            }
+            out.groundMaskOf[cell] = static_cast<std::int32_t>(out.groundMasks.size());
+            out.groundMasks.push_back(mask);
+            out.majorMasks.push_back(major);
+            out.openSides.push_back(open);
+            ++result.maskedCells;
+        }
+
+        // Terrain buried under stairs or a ramp can be a cliff that comes within step height of them, so that their floor counts
+        // as ground there. A steep triangle walked only on such a floor takes the floor's slope instead of its own: that of the
+        // plane fitted to the floor. It stays steep where the floor is more than step height from a walkable neighboring sample.
+        out.coveredSlots.assign(kTriangleSlotCount, false);
+        std::vector<float> levelFloor(columnCount, std::numeric_limits<float>::quiet_NaN()); // Terrain-level floors read so far.
+        const auto levelFloorOf = [&](std::size_t column)
+        {
+            if (std::isnan(levelFloor[column]))
+            {
                 floorsOf(column, here);
-                floorsOf(neighbor, there);
                 for (const SurfaceFloor& floor : here)
                 {
-                    const int match = matchFloor(there, floor.height);
-                    if (match < 0 || (atTerrainLevel(column, floor.height) && atTerrainLevel(neighbor, there[match].height)))
+                    if (atTerrainLevel(column, floor.height))
+                    {
+                        levelFloor[column] = floor.height;
+                    }
+                }
+            }
+            return levelFloor[column];
+        };
+        for (int slot = 0; slot < kTriangleSlotCount; ++slot)
+        {
+            const int cell = slot % kTrianglesPerType;
+            const int type = slot / kTrianglesPerType;
+            double gradientX = 0.0;
+            double gradientZ = 0.0;
+            if (!touchedCells[cell] || !occupiedSlots[slot] || out.carvedSlots[slot]
+                || !TriangleGradient(heightBytes, heightMinimum, heightScale, cell % kCellsPerAxis, cell / kCellsPerAxis, 1, type, gradientX, gradientZ)
+                || gradientX * gradientX + gradientZ * gradientZ < steepGradientSquared)
+            {
+                continue;
+            }
+            int covered = 0;
+            int bare = 0;
+            bool even = true;
+            double sumX = 0.0, sumZ = 0.0, sumY = 0.0, sumXX = 0.0, sumZZ = 0.0, sumXZ = 0.0, sumXY = 0.0, sumZY = 0.0;
+            for (int sample = 0; sample < kCellSamples; ++sample)
+            {
+                const std::size_t column = columnOf(cell, sample);
+                if (sampleTriangle[sample] != type || !groundWalk[column])
+                {
+                    continue;
+                }
+                const double height = levelFloorOf(column);
+                if (isSwum(column) || height - base[column] <= kCoveringFloorTolerance)
+                {
+                    ++bare;
+                    continue;
+                }
+                ++covered;
+                const double x = sample % kRasterPerCell * kRasterStep;
+                const double z = sample / kRasterPerCell * kRasterStep;
+                const double y = height - heightMinimum;
+                sumX += x;
+                sumZ += z;
+                sumY += y;
+                sumXX += x * x;
+                sumZZ += z * z;
+                sumXZ += x * z;
+                sumXY += x * y;
+                sumZY += z * y;
+                for (int side = 0; side < 4; ++side)
+                {
+                    const int sampleX = static_cast<int>(column % kRasterSide) + kSideX[side];
+                    const int sampleZ = static_cast<int>(column / kRasterSide) + kSideZ[side];
+                    if (sampleX < 0 || sampleX >= kRasterSide || sampleZ < 0 || sampleZ >= kRasterSide)
                     {
                         continue;
                     }
-                    const std::uint32_t source = nodeOf(column, floor);
-                    const std::uint32_t target = nodeOf(neighbor, there[match]);
-                    if (source == kNoSurfaceNode || target == kNoSurfaceNode || (cell == neighborCell && source == target))
-                    {
-                        continue;
-                    }
-                    const auto direction = static_cast<std::uint8_t>(cell == neighborCell ? 0 : side + 1);
-                    const auto reverse = static_cast<std::uint8_t>(cell == neighborCell ? 0 : side + 3);
-                    const auto sample = static_cast<std::uint8_t>(sampleZ % kRasterPerCell * kRasterPerCell + sampleX % kRasterPerCell);
-                    const auto neighborSample = static_cast<std::uint8_t>(neighborZ % kRasterPerCell * kRasterPerCell + neighborX % kRasterPerCell);
-                    if (!IsLinkCrossingReachable(source, sample, kSideX[side] * 0.5, kSideZ[side] * 0.5)
-                        || !IsLinkCrossingReachable(target, neighborSample, -kSideX[side] * 0.5, -kSideZ[side] * 0.5))
-                    {
-                        ++result.unreachableLinks;
-                        continue;
-                    }
-                    out.links.push_back({cell, source, direction, false, target, sample});
-                    out.links.push_back({neighborCell, target, reverse, false, source, neighborSample});
+                    const std::size_t neighbor = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
+                    even = even && (!groundWalk[neighbor] || std::abs(levelFloorOf(neighbor) - height) <= step);
+                }
+            }
+            if (covered == 0 || bare > 0)
+            {
+                result.partlyCoveredTriangles += covered > 0 ? 1 : 0;
+                continue;
+            }
+            const double varianceX = sumXX - sumX * sumX / covered;
+            const double varianceZ = sumZZ - sumZ * sumZ / covered;
+            const double covariance = sumXZ - sumX * sumZ / covered;
+            const double slopeX = sumXY - sumX * sumY / covered;
+            const double slopeZ = sumZY - sumZ * sumY / covered;
+            const double determinant = varianceX * varianceZ - covariance * covariance;
+            bool gentle = false;
+            if (even && determinant > kRasterStep * kRasterStep * kRasterStep * kRasterStep * 0.1) // Samples in one line span no plane.
+            {
+                const double floorX = (slopeX * varianceZ - slopeZ * covariance) / determinant;
+                const double floorZ = (slopeZ * varianceX - slopeX * covariance) / determinant;
+                gentle = floorX * floorX + floorZ * floorZ < steepGradientSquared;
+            }
+            out.coveredSlots[slot] = gentle;
+            ++(gentle ? result.coveredTriangles : result.coveredSteepTriangles);
+        }
+
+        // Movement classes: a triangle takes the class most of its walkable samples have, water on a tie. A steep triangle that
+        // is partly dry stays ground, since leaving the water there means climbing it.
+        out.moveClasses.assign(kTriangleSlotCount, 0);
+        for (int cell = 0; cell < kTrianglesPerType; ++cell)
+        {
+            std::array<std::array<int, kMoveClassCount>, kTriangleTypeCount> counts{};
+            for (int sample = 0; sample < kCellSamples; ++sample)
+            {
+                const std::size_t column = columnOf(cell, sample);
+                if (groundWalk[column])
+                {
+                    ++counts[sampleTriangle[sample]][!isSwum(column) ? 0 : liquidClass(column) == kLiquidDeep ? 2 : 1];
+                }
+            }
+            for (int type = 0; type < kTriangleTypeCount; ++type)
+            {
+                const int slot = type * kTrianglesPerType + cell;
+                const int dry = counts[type][0];
+                const int wet = counts[type][1] + counts[type][2];
+                if (!occupiedSlots[slot] || wet == 0)
+                {
+                    continue;
+                }
+                bool steep = false;
+                if (dry > 0)
+                {
+                    double gradientX = 0.0;
+                    double gradientZ = 0.0;
+                    steep = TriangleGradient(heightBytes, heightMinimum, heightScale, cell % kCellsPerAxis, cell / kCellsPerAxis, 1, type,
+                        gradientX, gradientZ) && gradientX * gradientX + gradientZ * gradientZ >= steepGradientSquared;
+                    ++result.mixedTriangles;
+                    result.steepShoreTriangles += steep ? 1 : 0;
+                }
+                if (!steep && wet >= dry)
+                {
+                    const bool deep = counts[type][2] > counts[type][1];
+                    out.moveClasses[slot] = deep ? 2 : 1;
+                    ++(deep ? result.deepTriangles : result.swimTriangles);
                 }
             }
         }
-    }
-    const auto linkKey = [](const LayerLink& link)
-    {
-        return std::make_tuple(link.cell, link.source, link.direction, link.target);
+
+        // Open outer sides of masked cells toward cells of the same tile: some sample pair across the side, short of the
+        // corners, lies in the two facing triangles' largest pieces. Sides on the tile border are opened when tiles join.
+        for (int cell = 0; cell < kTrianglesPerType; ++cell)
+        {
+            const std::int32_t masked = out.groundMaskOf[cell];
+            if (masked < 0)
+            {
+                continue;
+            }
+            for (int side = 0; side < 4; ++side)
+            {
+                const int x = cell % kCellsPerAxis + kSideX[side];
+                const int z = cell / kCellsPerAxis + kSideZ[side];
+                if (x < 0 || x >= kCellsPerAxis || z < 0 || z >= kCellsPerAxis)
+                {
+                    continue;
+                }
+                const int neighbor = z * kCellsPerAxis + x;
+                for (int k = 1; k + 1 < kRasterPerCell; ++k)
+                {
+                    const int inner = EdgeSample(side, k);
+                    const int outer = EdgeSample((side + 2) % 4, k);
+                    if (MaskBit(out.majorMasks[masked], inner) && groundWalk[columnOf(neighbor, outer)] && groundNode(neighbor, outer))
+                    {
+                        out.openSides[masked] |= static_cast<std::uint8_t>(1u << side);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Layer pieces: the floors of a cell away from terrain level, joined where neighboring samples of the cell connect.
+        pieceOfSpan.assign(spans.size(), -1);
+        std::array<std::vector<SurfaceFloor>, kCellSamples> cellFloors;
+        std::vector<std::pair<int, int>> entries; // Sample and floor index of each floor away from terrain level.
+        std::vector<int> entryParent;
+        std::array<std::vector<int>, kCellSamples> entryOf;
+        for (int cell = 0; cell < kTrianglesPerType; ++cell)
+        {
+            if (!layeredCells[cell])
+            {
+                continue;
+            }
+            entries.clear();
+            for (int sample = 0; sample < kCellSamples; ++sample)
+            {
+                const std::size_t column = columnOf(cell, sample);
+                floorsOf(column, cellFloors[sample]);
+                entryOf[sample].assign(cellFloors[sample].size(), -1);
+                for (std::size_t index = 0; index < cellFloors[sample].size(); ++index)
+                {
+                    if (!atTerrainLevel(column, cellFloors[sample][index].height))
+                    {
+                        entryOf[sample][index] = static_cast<int>(entries.size());
+                        entries.emplace_back(sample, static_cast<int>(index));
+                    }
+                }
+            }
+            if (entries.empty())
+            {
+                continue;
+            }
+            entryParent.resize(entries.size());
+            for (std::size_t index = 0; index < entries.size(); ++index)
+            {
+                entryParent[index] = static_cast<int>(index);
+            }
+            const auto entryRoot = [&](int index)
+            {
+                while (entryParent[index] != index)
+                {
+                    entryParent[index] = entryParent[entryParent[index]];
+                    index = entryParent[index];
+                }
+                return index;
+            };
+            for (std::size_t index = 0; index < entries.size(); ++index)
+            {
+                const int sample = entries[index].first;
+                const float height = cellFloors[sample][entries[index].second].height;
+                for (int side = 0; side < 2; ++side)
+                {
+                    const int x = sample % kRasterPerCell + kSideX[side];
+                    const int z = sample / kRasterPerCell + kSideZ[side];
+                    if (x >= kRasterPerCell || z >= kRasterPerCell)
+                    {
+                        continue;
+                    }
+                    const int next = z * kRasterPerCell + x;
+                    const int match = matchFloor(cellFloors[next], height);
+                    if (match >= 0 && entryOf[next][match] >= 0)
+                    {
+                        entryParent[entryRoot(static_cast<int>(index))] = entryRoot(entryOf[next][match]);
+                    }
+                }
+            }
+            std::unordered_map<int, std::size_t> pieceOfRoot;
+            for (std::size_t index = 0; index < entries.size(); ++index)
+            {
+                const int sample = entries[index].first;
+                const SurfaceFloor& floor = cellFloors[sample][entries[index].second];
+                const auto inserted = pieceOfRoot.emplace(entryRoot(static_cast<int>(index)), out.pieces.size());
+                if (inserted.second)
+                {
+                    LayerPiece piece;
+                    piece.cell = cell;
+                    piece.low = floor.height;
+                    piece.component = componentNumber[findRoot(floor.id)];
+                    out.pieces.push_back(piece);
+                }
+                LayerPiece& piece = out.pieces[inserted.first->second];
+                SetMaskBit(piece.mask, sample);
+                piece.low = std::min(piece.low, floor.height);
+                ++piece.samples;
+                pieceOfSpan[floor.id - static_cast<std::int32_t>(columnCount)] = static_cast<std::int32_t>(inserted.first->second);
+            }
+        }
+        result.pieces = out.pieces.size();
+
+        // Links: neighboring samples whose floors connect, unless both are at terrain level, between different nodes.
+        for (int sampleZ = 0; sampleZ < kRasterSide; ++sampleZ)
+        {
+            for (int sampleX = 0; sampleX < kRasterSide; ++sampleX)
+            {
+                const std::size_t column = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
+                const int cell = sampleZ / kRasterPerCell * kCellsPerAxis + sampleX / kRasterPerCell;
+                for (int side = 0; side < 2; ++side)
+                {
+                    if ((side == 0 && sampleX + 1 >= kRasterSide) || (side == 1 && sampleZ + 1 >= kRasterSide))
+                    {
+                        continue;
+                    }
+                    const std::size_t neighbor = side == 0 ? column + 1 : column + kRasterSide;
+                    if (!layered[column] && !layered[neighbor]) // Links between two terrain-level floors are implicit.
+                    {
+                        continue;
+                    }
+                    const int neighborX = sampleX + kSideX[side];
+                    const int neighborZ = sampleZ + kSideZ[side];
+                    const int neighborCell = neighborZ / kRasterPerCell * kCellsPerAxis + neighborX / kRasterPerCell;
+                    floorsOf(column, here);
+                    floorsOf(neighbor, there);
+                    for (const SurfaceFloor& floor : here)
+                    {
+                        const int match = matchFloor(there, floor.height);
+                        if (match < 0 || (atTerrainLevel(column, floor.height) && atTerrainLevel(neighbor, there[match].height)))
+                        {
+                            continue;
+                        }
+                        const std::uint32_t source = nodeOf(column, floor);
+                        const std::uint32_t target = nodeOf(neighbor, there[match]);
+                        if (source == kNoSurfaceNode || target == kNoSurfaceNode || (cell == neighborCell && source == target))
+                        {
+                            continue;
+                        }
+                        const auto direction = static_cast<std::uint8_t>(cell == neighborCell ? 0 : side + 1);
+                        const auto reverse = static_cast<std::uint8_t>(cell == neighborCell ? 0 : side + 3);
+                        const auto sample = static_cast<std::uint8_t>(sampleZ % kRasterPerCell * kRasterPerCell + sampleX % kRasterPerCell);
+                        const auto neighborSample = static_cast<std::uint8_t>(neighborZ % kRasterPerCell * kRasterPerCell + neighborX % kRasterPerCell);
+                        if (!IsLinkCrossingReachable(source, sample, kSideX[side] * 0.5, kSideZ[side] * 0.5)
+                            || !IsLinkCrossingReachable(target, neighborSample, -kSideX[side] * 0.5, -kSideZ[side] * 0.5))
+                        {
+                            ++result.unreachableLinks;
+                            continue;
+                        }
+                        out.links.push_back({cell, source, direction, false, target, sample});
+                        out.links.push_back({neighborCell, target, reverse, false, source, neighborSample});
+                    }
+                }
+            }
+        }
+        const auto linkKey = [](const LayerLink& link)
+        {
+            return std::make_tuple(link.cell, link.source, link.direction, link.target);
+        };
+        std::stable_sort(out.links.begin(), out.links.end(), [&](const LayerLink& a, const LayerLink& b) { return linkKey(a) < linkKey(b); });
+        out.links.erase(std::unique(out.links.begin(), out.links.end(),
+            [&](const LayerLink& a, const LayerLink& b) { return linkKey(a) == linkKey(b); }), out.links.end());
+        out.links.shrink_to_fit();
     };
-    std::stable_sort(out.links.begin(), out.links.end(), [&](const LayerLink& a, const LayerLink& b) { return linkKey(a) < linkKey(b); });
-    out.links.erase(std::unique(out.links.begin(), out.links.end(),
-        [&](const LayerLink& a, const LayerLink& b) { return linkKey(a) == linkKey(b); }), out.links.end());
-    out.links.shrink_to_fit();
+
+    // The encoding is coarser than the samples: it holds one piece of ground per triangle, and no way through the corner of a
+    // cell. So a narrow floor that connects its surroundings sample by sample may not do so once encoded. Encode the tile without
+    // the clearance and with it, compare which triangles and pieces connect, and return their floors to the cells where it broke.
+    struct NodeGraph
+    {
+        std::vector<std::uint8_t> present;
+        std::vector<std::int32_t> first;
+        std::vector<std::int32_t> targets;
+    };
+    // The walking connections between a tile's ground triangles, as slots, and its pieces, numbered after them.
+    const auto connect = [&]()
+    {
+        NodeGraph graph;
+        graph.present.assign(kTriangleSlotCount + out.pieces.size(), 1);
+        for (int slot = 0; slot < kTriangleSlotCount; ++slot)
+        {
+            graph.present[slot] = occupiedSlots[slot] && !out.carvedSlots[slot]
+                && (!steep[slot] || out.coveredSlots[slot] || out.moveClasses[slot] > 0) ? 1 : 0;
+        }
+        std::vector<std::pair<std::int32_t, std::int32_t>> edges;
+        const auto add = [&](std::int32_t from, std::int32_t to)
+        {
+            if (graph.present[from] && graph.present[to])
+            {
+                edges.emplace_back(from, to);
+            }
+        };
+        for (int cell = 0; cell < kTrianglesPerType; ++cell)
+        {
+            const std::int32_t masked = out.groundMaskOf[cell];
+            for (int type = 0; type < kTriangleTypeCount; ++type)
+            {
+                const int slot = type * kTrianglesPerType + cell;
+                const int next = (type + 1) % kTriangleTypeCount * kTrianglesPerType + cell;
+                if (masked < 0 || ((out.openSides[masked] >> (4 + type)) & 1) != 0)
+                {
+                    add(slot, next);
+                    add(next, slot);
+                }
+                const int x = cell % kCellsPerAxis + kSideX[type];
+                const int z = cell / kCellsPerAxis + kSideZ[type];
+                if (x >= 0 && x < kCellsPerAxis && z >= 0 && z < kCellsPerAxis)
+                {
+                    const int neighbor = z * kCellsPerAxis + x;
+                    const int facing = (type + 2) % kTriangleTypeCount;
+                    const std::int32_t other = out.groundMaskOf[neighbor];
+                    if (masked >= 0 ? ((out.openSides[masked] >> type) & 1) != 0 : other < 0 || ((out.openSides[other] >> facing) & 1) != 0)
+                    {
+                        add(slot, facing * kTrianglesPerType + neighbor);
+                    }
+                }
+            }
+        }
+        for (const LayerLink& link : out.links)
+        {
+            const int cell = link.direction == 0 ? link.cell
+                : link.cell + kSideZ[link.direction - 1] * kCellsPerAxis + kSideX[link.direction - 1];
+            const auto node = [&](std::uint32_t number, int where)
+            {
+                return number < static_cast<std::uint32_t>(kLayerNodeBase) ? static_cast<std::int32_t>(number) * kTrianglesPerType + where
+                    : static_cast<std::int32_t>(number) - kLayerNodeBase + kTriangleSlotCount;
+            };
+            add(node(link.source, link.cell), node(link.target, cell));
+        }
+        graph.first.assign(graph.present.size() + 1, 0);
+        for (const auto& edge : edges)
+        {
+            ++graph.first[edge.first + 1];
+        }
+        for (std::size_t node = 0; node < graph.present.size(); ++node)
+        {
+            graph.first[node + 1] += graph.first[node];
+        }
+        std::vector<std::int32_t> next(graph.first.begin(), graph.first.end() - 1);
+        graph.targets.resize(edges.size());
+        for (const auto& edge : edges)
+        {
+            graph.targets[next[edge.first]++] = edge.second;
+        }
+        return graph;
+    };
+    encode();
+    if (std::any_of(margin.begin(), margin.end(), [](const MarginFloor& floor) { return !floor.kept; }))
+    {
+        const NodeGraph wide = connect(); // The graph without the clearance.
+        const std::vector<std::int32_t> widePieceOfSpan = pieceOfSpan;
+        std::vector<int> cellOfNode(wide.present.size());
+        for (std::size_t node = 0; node < cellOfNode.size(); ++node)
+        {
+            cellOfNode[node] = node < static_cast<std::size_t>(kTriangleSlotCount) ? static_cast<int>(node) % kTrianglesPerType
+                : out.pieces[node - kTriangleSlotCount].cell;
+        }
+        // The border samples on ground nodes, which must stay on them for the tile to join its neighbors the same.
+        std::vector<std::pair<int, int>> borderNodes;
+        const auto isGroundNode = [&](int cell, int sample)
+        {
+            return groundWalk[columnOf(cell, sample)] && groundNode(cell, sample);
+        };
+        for (int side = 0; side < 4; ++side)
+        {
+            for (int k = 0; k < kRasterSide; ++k)
+            {
+                const int along = k / kRasterPerCell;
+                const int cell = side == 0 ? along * kCellsPerAxis + kCellsPerAxis - 1 : side == 1 ? (kCellsPerAxis - 1) * kCellsPerAxis + along
+                    : side == 2 ? along * kCellsPerAxis : along;
+                const int sample = EdgeSample(side, k % kRasterPerCell);
+                if (isGroundNode(cell, sample))
+                {
+                    borderNodes.emplace_back(cell, sample);
+                }
+            }
+        }
+        std::vector<std::uint8_t> restoredCells(kTrianglesPerType, 0);
+        std::vector<int> hops;
+        while (true)
+        {
+            dropMargin(true);
+            encode();
+            const NodeGraph narrow = connect();
+
+            // Where each node of the wide graph remains: its slot, or the pieces its piece was cut into.
+            std::vector<std::vector<std::int32_t>> remains(wide.present.size() - kTriangleSlotCount);
+            std::vector<std::uint8_t> seen(out.pieces.size(), 0);
+            for (std::size_t span = 0; span < pieceOfSpan.size(); ++span)
+            {
+                if (pieceOfSpan[span] >= 0 && !seen[pieceOfSpan[span]])
+                {
+                    seen[pieceOfSpan[span]] = 1;
+                    remains[widePieceOfSpan[span]].push_back(kTriangleSlotCount + pieceOfSpan[span]);
+                }
+            }
+            const auto remainOf = [&](std::int32_t node)
+            {
+                if (node < kTriangleSlotCount)
+                {
+                    return narrow.present[node] ? node : std::int32_t{-1};
+                }
+                const std::vector<std::int32_t>& left = remains[node - kTriangleSlotCount];
+                return left.empty() ? std::int32_t{-1} : left.front();
+            };
+
+            // Every node of the wide graph that is gone belongs to the nearest one that remains.
+            std::vector<std::int32_t> owner(wide.present.size(), -1);
+            std::vector<std::int32_t> previous(wide.present.size(), -1);
+            std::vector<int> depth(wide.present.size(), 0);
+            std::vector<std::int32_t> order;
+            for (std::size_t node = 0; node < wide.present.size(); ++node)
+            {
+                if (wide.present[node])
+                {
+                    owner[node] = remainOf(static_cast<std::int32_t>(node));
+                    if (owner[node] >= 0)
+                    {
+                        order.push_back(static_cast<std::int32_t>(node));
+                    }
+                }
+            }
+            for (std::size_t item = 0; item < order.size(); ++item)
+            {
+                const std::int32_t node = order[item];
+                for (std::int32_t edge = wide.first[node]; edge < wide.first[node + 1]; ++edge)
+                {
+                    const std::int32_t next = wide.targets[edge];
+                    if (owner[next] < 0)
+                    {
+                        owner[next] = owner[node];
+                        previous[next] = node;
+                        depth[next] = depth[node] + 1;
+                        order.push_back(next);
+                    }
+                }
+            }
+            std::vector<std::int32_t> search;
+            hops.assign(narrow.present.size(), -1);
+            const auto isNear = [&](std::int32_t from, std::int32_t to, int limit)
+            {
+                bool found = from == to;
+                search.assign(1, from);
+                hops[from] = 0;
+                for (std::size_t item = 0; item < search.size() && !found; ++item)
+                {
+                    const std::int32_t node = search[item];
+                    for (std::int32_t edge = narrow.first[node]; edge < narrow.first[node + 1] && !found && hops[node] < limit; ++edge)
+                    {
+                        const std::int32_t next = narrow.targets[edge];
+                        found = next == to;
+                        if (hops[next] < 0)
+                        {
+                            hops[next] = hops[node] + 1;
+                            search.push_back(next);
+                        }
+                    }
+                }
+                for (const std::int32_t node : search)
+                {
+                    hops[node] = -1;
+                }
+                return found;
+            };
+            std::vector<std::uint8_t> broken(kTrianglesPerType, 0);
+            for (std::int32_t node = 0; node < static_cast<std::int32_t>(wide.present.size()); ++node)
+            {
+                if (owner[node] < 0)
+                {
+                    continue;
+                }
+                if (node >= kTriangleSlotCount)
+                {
+                    const std::vector<std::int32_t>& left = remains[node - kTriangleSlotCount];
+                    for (std::size_t index = 1; index < left.size(); ++index)
+                    {
+                        broken[cellOfNode[node]] |= isNear(left[0], left[index], kClearanceDetour) ? 0 : 1;
+                    }
+                }
+                for (std::int32_t edge = wide.first[node]; edge < wide.first[node + 1]; ++edge)
+                {
+                    const std::int32_t next = wide.targets[edge];
+                    if (next < node || isNear(owner[node], owner[next], depth[node] + depth[next] + 1 + kClearanceDetour))
+                    {
+                        continue;
+                    }
+                    for (const std::int32_t end : {node, next})
+                    {
+                        for (std::int32_t at = end; at >= 0; at = previous[at])
+                        {
+                            broken[cellOfNode[at]] = 1;
+                        }
+                    }
+                }
+            }
+            for (const auto& [cell, sample] : borderNodes)
+            {
+                broken[cell] |= isGroundNode(cell, sample) ? 0 : 1;
+            }
+            bool changed = false;
+            for (MarginFloor& floor : margin)
+            {
+                const std::size_t cell = cellOf(floor.column);
+                if (broken[cell] && !floor.kept)
+                {
+                    floor.kept = true;
+                    changed = true;
+                    restoredCells[cell] = 1;
+                }
+            }
+            if (!changed)
+            {
+                break;
+            }
+        }
+        result.restoredCells = static_cast<std::size_t>(std::count(restoredCells.begin(), restoredCells.end(), std::uint8_t{1}));
+    }
+    for (const MarginFloor& floor : margin)
+    {
+        ++(floor.kept ? result.narrowFloors : result.marginFloors);
+    }
 
     // Seams: the floors of each border column, for joining tiles.
     for (int side = 0; side < 4; ++side)
@@ -7447,6 +7957,9 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         total.smallComponents += surfaces.smallComponents;
         total.blockedSamples += surfaces.blockedSamples;
         total.culledSamples += surfaces.culledSamples;
+        total.marginFloors += surfaces.marginFloors;
+        total.narrowFloors += surfaces.narrowFloors;
+        total.restoredCells += surfaces.restoredCells;
         total.dropPockets.insert(total.dropPockets.end(), surfaces.dropPockets.begin(), surfaces.dropPockets.end());
         tilesWithLayers += surfaces.maximumFloors > 1 ? 1 : 0;
     }
@@ -7464,6 +7977,8 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         << " smaller than a cell; " << total.blockedSamples
         << " samples with no walkable floor at terrain level, " << total.culledSamples
         << " of them culled as ground no step-height path joins to open ground\n";
+    std::cout << "Surfaces: " << total.marginFloors << " floors dropped for clearance from collision and ledges, " << total.narrowFloors
+        << " kept without it; " << total.restoredCells << " cells kept theirs to stay connected once encoded\n";
     std::size_t dropSamples = 0;
     std::size_t dropEntries = 0;
     for (const DropPocket& pocket : total.dropPockets)
