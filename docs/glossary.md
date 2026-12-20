@@ -37,7 +37,8 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 - **Masked cell**: a fine cell that objects only partly block. Its ground mask holds one bit per raster sample, set where a player can stand at terrain level.
 - **Layer piece**: the connected floors away from terrain level within one cell, such as a piece of a bridge deck. Each has its own mask and is a leaf of its own.
-- **Layer link**: a stored connection between a layer piece and a neighboring piece or ground triangle, with the sample where it crosses.
+- **Layer link**: a stored connection between a layer piece and a neighboring piece or ground triangle, with the sample where the search crosses it.
+- **Link gap**: a pair of neighboring samples where two linked surfaces are a step too high apart, so that a segment cannot step across there.
 - **Sealed ground**: terrain enclosed by placed objects, which no walk from open ground reaches. The compiler drops it.
 - **Swim floor**: the height of a swimmer's feet, the water's surface minus the swim depth. It replaces the bed as the ground of water deep enough to swim in.
 - **Deep water**: water where the player fatigues, as the client's data marks it.
@@ -70,6 +71,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Flat search**: A\* over the whole portal graph, used when a map has no cluster graph or a hop cannot be refined. Neither happens on the bundled data; it also serves to check the cluster search.
 - **Segment walk**: the exact test of whether a straight segment is walkable: it follows the segment leaf by leaf and triangle by triangle and checks that each one can be walked.
 - **Smoothing**: removing waypoints by replacing runs of them with longer straight segments that pass the segment walk.
+- **Pulling tight**: moving the corners that smoothing leaves to where the route is shortest, and splitting or dropping them where that helps.
 - **Verification**: a final segment walk over every segment of the returned route; a failure makes the query return `NO_PATH`.
 
 ## Generated Data

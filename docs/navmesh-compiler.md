@@ -63,6 +63,7 @@ The generated data has schema version 1. Each tile file calls `LibNavMesh.Regist
 | [`layerPieces`](#layerpieces) | 2 bytes per piece | The shape of a floor above or below the ground |
 | [`layerMasks`](#layermasks) | 32 bytes per distinct mask | The samples a partial layer piece covers |
 | [`layerLinks`](#layerlinks) | 4 bytes per link | Where a player can step between the ground and a piece, or between two pieces |
+| [`linkGaps`](#linkgaps) | 6 bytes per gap | Where two linked nodes are next to each other but a step too high apart |
 | [`slides`](#slides) | 6 bytes per slide | Where a player can slide down steep ground, and how far the fall is |
 | [`clusterGraph`](#cluster-graph-layout) | variable | The tile's part of the map-wide search graph |
 
@@ -219,6 +220,21 @@ The cell is stored so that a link's cell can be found from the link's index alon
 
 Directions 5 to 7 are unused. The other sample of a crossing is the facing one in the target's cell. Both cells store the link, each as its own source, also across a tile border. A ground triangle's link crosses inside the triangle: half a sample from its sample's center toward the neighbor lies in the triangle's closed region.
 
+The sample is only where the search's portal lies. The nodes of a link touch wherever they hold neighboring samples, and a segment may step from one to the other at any of them, except at a [link gap](#linkgaps).
+
+#### linkGaps
+
+6 bytes per gap, sorted by cell, then sample, source, side and target. A gap is a pair of neighboring samples held by two linked nodes whose floors lie more than a step apart there, such as beside a ramp that rises off the ground it starts on. Tiles store no heights, so without gaps the runtime could not tell such a place from one where a player can step across. Only pairs of linked nodes are stored, as no segment steps between others.
+
+| Bytes | Type | Meaning |
+| --- | --- | --- |
+| 0–1 | uint16 | Cell of the source's sample, `cellZ * 128 + cellX` |
+| 2 | uint8 | That sample, as in `layerLinks` |
+| 3 | uint8 | Source node |
+| 4–5 | uint16 | Bits 0–2: side the neighboring sample lies on, 1 to 4 as the directions above, also within the cell. Bits 3–15: target node in the neighboring sample's cell |
+
+Each gap is stored twice, once from either side, also across a tile border. A ground node here means any ground of that triangle, not only its largest piece.
+
 #### slides
 
 Each slide is a one-way move down steep ground: from its mouth, a sample at the edge of the gentle ground above, to its landing, a sample on the first gentle ground below (see [Slides](world-features.md#slides)). The field starts with 32 bytes, sixteen uint16, one per cluster in order: the index of the cluster's first slide, from 0. A cluster's slides end where the next cluster's start, and the last cluster's at the end of the field. A slide belongs to the cluster its mouth lies in. Its 6 bytes are two uint24:
@@ -284,7 +300,7 @@ A cluster may have at most 512 entrances and an edge's first length may be at mo
 
 ### Field Budget
 
-Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles (2026-12-18):
+Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles (2026-12-20):
 
 | Field | Bytes per tile | Read by |
 | --- | --- | --- |
@@ -298,11 +314,12 @@ Generated data is loaded in full when the addon loads, so every byte of a tile c
 | `fineTriangles` | 3,568 | Endpoint location, leaf walkability in portal searches, segment walks |
 | `slides` | 3,243 | Portal searches, cluster graph endpoints, route assembly |
 | `layerPieces` | 1,204 | Every phase that reads a layer |
+| `linkGaps` | 499 | Segment walks; needed for correct routes, it speeds up nothing |
 
 | | Azeroth | Kalimdor | 2991 |
 | --- | --- | --- | --- |
-| Memory once loaded | 61.8 MiB | 77.7 MiB | 2.9 MiB |
-| Disk | 31.9 MiB | 39.8 MiB | 1.3 MiB |
+| Memory once loaded | 62.2 MiB | 79.0 MiB | 2.9 MiB |
+| Disk | 32.2 MiB | 40.5 MiB | 1.3 MiB |
 
 A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](path-search-optimization.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate.
 

@@ -19,6 +19,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     layerPieces = "eNoFwYUBgCAAALAhdqGC+f+hbkElqjVand5gNJktVslmd8iK0+X2eH1+GcwBYA==",
     layerMasks = "eNpjYMAKGlC5P/4zEAF+/Aeqe4BNhp+gXgMizD/M8J/hP+M/7FagAGYGogAHXlkFnDINYEgAsBG0XgAI4UCCgQcMCWsi3b2kqQEDRgyNBkCrDYA0FiNqGPge8D/4/+AhbvN4gGmAnYEUIAGMHpQIYmxgBxqCN1iZiDeesYH5APMDXAnlARAmgBnMDxgP4HE6AHEkHDk=",
     layerLinks = "eNoVzqFuwnAUxeFf2/tvK8FVttlEM0wJkCyZQAzMGAkOzAIOyROAhsAD8BIkbJ5QMU+yIcHtFeY5iKvOzXeOZRwto+3qzChYeQXbIKUZ5LqCoSU07IHCJXRCWIaxLmEa1pj4KV9W4VP5Pqpy8l8ovZRfL+dsMT8u5o+MEyl9ctby+zyzkP9m8C6752Aj9yOCuby9vNICSv20lHe1bSzvW1lH2au6BnLPyu/bRvbEv/ydei8yD+q9WpWje8T52nUDSZEj7A==",
+    linkGaps = "eNqr0l3PLshQrbuAyZqhztCaWQlI2jCASG8WGSDpw8ICJHtYmYDkHAYdBgACjgnm",
     slides = "eNpjYMAOWKHwe+K53z9Yr2xf/uEf5/P7xgyCbF+en2eV5nr+/z0TP9sdcY//XGyzJW+yv2YNMFT98Yd1e6Ig02fWw+minJ85HfLPvv/HG9xpyPCd9XDnWd7vnCHbt95+oBm9cyPTc8GY47X/frDGn7/Ie1q0/WEm43tOnpdH/3xj3fxSlfu66O6fW0WPS7YzijF+5HzOeIn1J+sC/q73twTP88vx/hS9z3+I7Tfne/4kgY+8h9WLgHa91+cS/Cko4bjvwz5JFnemR88Ud3sGAfUyR666807xdPo7U3Yjh/xvP/+wspRPus2g1N74iqHXc3K7k+x2S5bpWo+llGqm252+4Skx3+yhk9bs5e9C/waWbJfadSqw/3yepqLa/vezOJm5zr//pvhbsvm717d7becFp+t9Vf0vmMzxl1NBP/4XB9drS3uF+4q7w9f/4WJ7Hv+YR1psS/rvUxV+h8vPs1jLXS4/LlZv9b3+NCsn2/f5yxlFuY7vlweG4ff9ykyCXN/vmwPD9vbzx6y8bBvehz+TUwIA2COsEA==",
 })
 if not success then

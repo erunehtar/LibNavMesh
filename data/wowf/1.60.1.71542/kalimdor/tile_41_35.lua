@@ -19,6 +19,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     layerPieces = "eNpjZGBiYGZgYWBlYGNgZwAAALYAHQ==",
     layerMasks = "eNpjYMABfBhqgNAOiwwjVvUNKPAAEDoAYQJDPRjaN0Cg/AEgfCD/gP8DEP7g/8HOoMCAF/xh/8P8j/kf438g/Mfwg6EAaCSqY9AhKgAAp/AcnQ==",
     layerLinks = "eNpj0WL4yajAMJ2Fg2EGiyKDP4sSw19WLYbPrCoMnIwaDMuYNBgSWFQYeFk5GKaxCjAEsOowMLMoMzgAABl9CKA=",
+    linkGaps = "eNrrtFZg0mTotFZkFWYAABCxAg0=",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

@@ -115,7 +115,7 @@ local TILE_ENCODING = {
     NAME = "zlib-base64", -- Must match the compiler's kByteEncoding.
     ZLIB = 1, -- Enum.CompressionMethod.Zlib.
     FIELDS = {
-        "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "slides",
+        "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "linkGaps", "slides",
     },
     DecodeBase64 = C_EncodingUtil and C_EncodingUtil.DecodeBase64,
     DecompressString = C_EncodingUtil and C_EncodingUtil.DecompressString,
@@ -150,6 +150,9 @@ local SURFACE = {
     SAMPLE_MASK_BYTES = 32, -- Bytes of a sample mask: bit sampleX % 8 of byte sampleZ * 2 + floor(sampleX / 8).
     LAYER_CELL_BYTES = 10, -- Bytes of a layer cell: cell, first piece, piece count, first link (uint24) and link count.
     LAYER_PIECE_BYTES = 2, -- Bytes of a layer piece: its mask number.
+    LINK_GAP_BYTES = 6, -- Bytes of a link gap: cell, sample, source node, and side + target node * 8 as uint16.
+    GROUND_LOOK_BACK = 1.5, -- Samples before the blocked part of a segment from which its walk looks for where the ground ends.
+    GROUND_LOOK_AHEAD = 40, -- Most samples that search goes on over ground.
     LAYER_LINK_BYTES = 4, -- Bytes of a link: source node, direction + target node * 8 as uint16, and the source-side sample.
     NODE_BASE = 4, -- A cell's nodes are its ground triangles 0 to 3, then its layer pieces from this number up.
     PIECE_LEAF_BASE = 268435456, -- 2^28: leaf keys of layer pieces, above every triangle leaf key; must match navmesh_compile.
@@ -292,6 +295,14 @@ local PATH_SMOOTH_SEAM_TOLERANCE = 0.01 -- Grid units a probe may overshoot a ti
 local PATH_BOUNDARY_TOLERANCE = 0.003 -- Yards within which a segment is treated as lying on a leaf boundary line; covers tile origins up to 0.0013 yd off the grid.
 local PATH_BOUNDARY_OFFSET = 0.005 -- Yards to each side at which a segment on a leaf boundary is also checked; must clear the widest seam gap.
 local PATH_SMOOTH_YIELD_INTERVAL = 500 -- Segment tests between yields of a sliced search.
+local PATH_SMOOTH_LOOK_AHEAD = 32 -- Most waypoints the second smoothing pass looks ahead.
+local PATH_PULL = { -- Moving the corners of a route to where it is shortest.
+    NEAR_STEP = 0.1, -- Yards of the first move tried for a corner pulled before, which is mostly near its place; each that works doubles the next.
+    TOLERANCE = 0.05, -- Yards within which a corner's place is settled.
+    LEAST_GAIN = 0.0001, -- Seconds a move must save.
+    SPLIT_GAIN = 0.05, -- Seconds splitting a corner in two must save, as it adds a waypoint.
+    MAX_PASSES = 12, -- Most times the corners of a route are gone through.
+}
 
 -- Asynchronous searches
 local ASYNC_FRAME_BUDGET_MS = 8 -- Milliseconds per frame spent advancing asynchronous searches.
@@ -359,6 +370,7 @@ LibNavMesh.DEBUG = false
 --- @field layerPieces string? Layer pieces of 2 bytes, the mask number, bottom up within a cell.
 --- @field layerMasks string? Partial layer piece masks of 32 bytes.
 --- @field layerLinks string? Links of 4 bytes between a cell's nodes and those of the same or a neighboring cell.
+--- @field linkGaps string? Sample pairs of 6 bytes where two linked nodes are a step too high apart, by cell.
 --- @field slides string? Ways down steep ground: the first slide of each cluster, then slides of 6 bytes.
 
 --- Stable registration errors returned for generated data.
@@ -547,6 +559,7 @@ function LibNavMesh.RegisterTile(tile)
         layerPieces = SURFACE.LAYER_PIECE_BYTES,
         layerMasks = SURFACE.SAMPLE_MASK_BYTES,
         layerLinks = SURFACE.LAYER_LINK_BYTES,
+        linkGaps = SURFACE.LINK_GAP_BYTES,
     }
     for field, recordBytes in pairs(surfaceFields) do
         local value = not invalidTile and tile[field]
@@ -582,6 +595,7 @@ function LibNavMesh.RegisterTile(tile)
             and existing.layerPieces == tile.layerPieces
             and existing.layerMasks == tile.layerMasks
             and existing.layerLinks == tile.layerLinks
+            and existing.linkGaps == tile.linkGaps
             and existing.slides == tile.slides
         if identical then
             return true
@@ -2036,127 +2050,6 @@ function Surface.IsMaskRunWalkable(data, offset, positionX, positionZ, slopeX, s
     end
 end
 
---- Test whether a straight segment can be walked on layer pieces: within a cell on the samples its piece holds, and into a
---- neighboring cell only through a link of its piece to a piece holding the next sample.
---- @param context LibNavMesh.SearchContext Query state.
---- @param startX number Segment start on the vertical-on-map axis.
---- @param startY number Segment start on the horizontal-on-map axis.
---- @param endX number Segment end on the vertical-on-map axis.
---- @param endY number Segment end on the horizontal-on-map axis.
---- @param startLeafKey integer Layer piece the segment starts on.
---- @param endLeafKey integer Layer piece the segment must end on.
---- @param otherEndLeafKey integer? Another layer piece it may end on, when the end joins two.
---- @return boolean walkable Whether the whole segment is allowed.
-function Surface.IsLayerSegmentWalkable(context, startX, startY, endX, endY, startLeafKey, endLeafKey, otherEndLeafKey)
-    local tiles = context.tiles
-    local tileIndex, cellX, cellZ, node = Surface.DecodeLeafKey(startLeafKey)
-    local tile = tiles[tileIndex]
-    local deltaX, deltaY = endX - startX, endY - startY
-    local length = sqrt(deltaX * deltaX + deltaY * deltaY)
-    if not tile or length < PATH_SMOOTH_PROBE_STEP then
-        return tile ~= nil and (startLeafKey == endLeafKey or startLeafKey == otherEndLeafKey)
-    end
-
-    -- Samples counted from the start tile's corner, continued across its edges; neighboring tiles' rasters line up with it to
-    -- within their origins' offsets from the tile grid, a few thousandths of a sample.
-    local tileSamples, cellSide = SURFACE.SAMPLES_PER_TILE, SURFACE.SAMPLES_PER_CELL
-    local baseTileY, baseTileX = tile.tileY, tile.tileX
-    local slopeX, slopeZ = deltaY / SURFACE.STEP, deltaX / SURFACE.STEP
-    -- A link crossing on a tile seam can lie a hair inside the neighboring tile's raster, so the ends are skipped by the seam tolerance.
-    local first, last = PATH_BOUNDARY_TOLERANCE / length, 1 - PATH_BOUNDARY_TOLERANCE / length
-    if first > last then
-        first, last = 0.5, 0.5
-    end
-    local x = (startY - tile.originX) / SURFACE.STEP + first * slopeX
-    local z = (startX - tile.originZ) / SURFACE.STEP + first * slopeZ
-    local sampleX, sampleZ = x - x % 1, z - z % 1
-    local nextX, stepX, spanX = huge, 0, 0
-    if slopeX > 0 then
-        nextX, stepX, spanX = first + (sampleX + 1 - x) / slopeX, 1, 1 / slopeX
-    elseif slopeX < 0 then
-        nextX, stepX, spanX = first + (sampleX - x) / slopeX, -1, -1 / slopeX
-    end
-    local nextZ, stepZ, spanZ = huge, 0, 0
-    if slopeZ > 0 then
-        nextZ, stepZ, spanZ = first + (sampleZ + 1 - z) / slopeZ, 1, 1 / slopeZ
-    elseif slopeZ < 0 then
-        nextZ, stepZ, spanZ = first + (sampleZ - z) / slopeZ, -1, -1 / slopeZ
-    end
-
-    -- The first sample must be the start piece's.
-    local pieceIndex, firstLink, linkCount
-    local function EnterCell()
-        local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
-        if layerNumber == 0 then
-            return false
-        end
-        local firstPiece, pieceCount
-        firstPiece, pieceCount, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
-        if node - SURFACE.NODE_BASE >= pieceCount then
-            return false
-        end
-        pieceIndex = firstPiece + node - SURFACE.NODE_BASE
-        return true
-    end
-    if sampleX - sampleX % cellSide ~= cellX * cellSide or sampleZ - sampleZ % cellSide ~= cellZ * cellSide or not EnterCell()
-        or not Surface.PieceHas(tile, pieceIndex, sampleZ % cellSide * cellSide + sampleX % cellSide) then
-        return false
-    end
-
-    while nextX < last or nextZ < last do
-        local direction
-        if nextX <= nextZ then
-            sampleX, nextX = sampleX + stepX, nextX + spanX
-            direction = stepX > 0 and 1 or 3
-        else
-            sampleZ, nextZ = sampleZ + stepZ, nextZ + spanZ
-            direction = stepZ > 0 and 2 or 4
-        end
-        local sample = sampleZ % cellSide * cellSide + sampleX % cellSide
-        local wrappedX, wrappedZ = sampleX % tileSamples, sampleZ % tileSamples
-        local newCellX = (wrappedX - wrappedX % cellSide) / cellSide
-        local newCellZ = (wrappedZ - wrappedZ % cellSide) / cellSide
-        local newTileY = baseTileY - (sampleX - wrappedX) / tileSamples
-        local newTileX = baseTileX - (sampleZ - wrappedZ) / tileSamples
-        if newCellX == cellX and newCellZ == cellZ and newTileY == tile.tileY and newTileX == tile.tileX then
-            if not Surface.PieceHas(tile, pieceIndex, sample) then
-                return false
-            end
-        else
-            -- Cross into the neighboring cell through a link of this piece, in this direction, to a piece holding the sample.
-            local layerLinks = tile.layerLinks --[[@as string]]
-            local nextTile, nextTileIndex, nextNode
-            for linkIndex = firstLink, firstLink + linkCount - 1 do
-                local offset = linkIndex * SURFACE.LAYER_LINK_BYTES
-                local linkSource, low, high = byte(layerLinks, offset + 1, offset + 3)
-                local packed = low + high * 256
-                local linkTarget = (packed - packed % 8) / 8
-                if not nextNode and linkSource == node and packed % 8 == direction and linkTarget >= SURFACE.NODE_BASE then
-                    local targetTile, targetTileIndex = Surface.GetLinkTarget(tiles, tile, tileIndex, cellX, cellZ, direction)
-                    if targetTile then
-                        local _, layerNumber = Surface.GetCellSurface(targetTile, newCellX, newCellZ)
-                        if layerNumber > 0 then
-                            local firstPiece = Surface.ReadLayerCell(targetTile, layerNumber)
-                            if Surface.PieceHas(targetTile, firstPiece + linkTarget - SURFACE.NODE_BASE, sample) then
-                                nextTile, nextTileIndex, nextNode = targetTile, targetTileIndex, linkTarget
-                            end
-                        end
-                    end
-                end
-            end
-            if not nextNode then
-                return false
-            end
-            tile, tileIndex, cellX, cellZ, node = nextTile, nextTileIndex, newCellX, newCellZ, nextNode
-            if not EnterCell() then
-                return false
-            end
-        end
-    end
-    local reached = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, node)
-    return reached == endLeafKey or reached == otherEndLeafKey
-end
-
 ------------------------------------------------------------------------------------------------------------------------
 -- Path search
 ------------------------------------------------------------------------------------------------------------------------
@@ -2518,6 +2411,11 @@ end
 --- @field portalA table<integer, integer> Owner leaf key of each registered link portal, by portal key.
 --- @field portalB table<integer, integer> Other leaf key * PORTAL_SIDE_SLOTS + its side, set only for registered portals, so test this, not portalX, for registration; the owner and its side are the portal key.
 --- @field majorPieces table<integer, table<integer, boolean>|false> Samples of each masked triangle's largest piece, or false when unmasked, by leaf key.
+--- @field blockedAt number? Fraction of the last ground segment tested that its test got to when it failed.
+--- @field legEnds table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint>? End of the last leg walked from each waypoint while pulling the route tight.
+--- @field legCosts table<LibNavMesh.RoutePoint, number>? Cost of that leg, in seconds.
+--- @field pullTests integer? Corner places tried while pulling the route tight.
+--- @field groundRuns number[]? Scratch of the mixed segment walk: start and end of each run on the ground, as fractions of the segment.
 --- @field crossings table<integer, table> Where a route crosses each portal and the samples on its two sides, by portal key.
 --- @field portalList integer[] Portal keys of every enumerated leaf, each leaf's portals contiguous.
 --- @field portalListSide integer[] Leaf side (1 to 3) holding each portal of portalList.
@@ -3630,6 +3528,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             tile = GetTileAtWorldPosition(tiles, worldX, worldY)
             if not tile then
                 -- Off the loaded tiles; allowed only for a vanishing remainder at the segment's end.
+                context.blockedAt = progress
                 return (1 - progress) * length < PATH_SMOOTH_EDGE_TOLERANCE, cost * length
             end
             gridX, gridZ = (worldY - tile.originX) / TILE_GRID_STEP, (worldX - tile.originZ) / TILE_GRID_STEP
@@ -3691,6 +3590,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                 gridZ = TILE_GRID_LAST - PATH_SMOOTH_TIE_TOLERANCE
             end
             if gridX < 0 or gridX >= TILE_GRID_LAST or gridZ < 0 or gridZ >= TILE_GRID_LAST then
+                context.blockedAt = progress
                 return false
             end
             tileBase = (tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX) * TILE_TRIANGLE_SLOTS
@@ -3797,6 +3697,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                         leaf = GetSearchLeaf(context, leafKey)
                     end
                     if not leaf then
+                        context.blockedAt = progress
                         return false
                     end
                     pace, paceKey = leaf[2], leafKey
@@ -3818,6 +3719,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             if maskLow + maskHigh > 0 and last > first and not Surface.IsMaskRunWalkable(tile.groundMasks,
                 (maskLow + maskHigh * 256 - 1) * groundMaskBytes, (gridX - leafGridX) * samplesPerGridStep,
                 (gridZ - leafGridZ) * samplesPerGridStep, gridDeltaX * samplesPerGridStep, gridDeltaZ * samplesPerGridStep, first, last) then
+                context.blockedAt = progress
                 return false
             end
         end
@@ -3863,7 +3765,354 @@ local function IsSegmentWalkable(context, startX, startY, endX, endY)
             context.travel = travel
         end
     end
+    if not walkable then
+        context.blockedAt = nil -- Only a line beside the segment is blocked.
+    end
     return walkable, cost
+end
+
+--- Whether the ground holds a sample: its triangle is present and not steep, and its cell's mask, if it has one, holds the sample.
+--- @param tile LibNavMesh.CompiledTile Compiled tile.
+--- @param cellX integer Fine cell X.
+--- @param cellZ integer Fine cell Z.
+--- @param sample integer Sample of the cell.
+--- @return boolean holds Whether a player can stand on the ground there.
+function Surface.GroundHas(tile, cellX, cellZ, sample)
+    -- A fine ID inside a merged leaf names no leaf, but merged leaves are walkable throughout.
+    if GetLeafCode(tile, SURFACE.SAMPLE_TRIANGLE[sample] * TILE_TRIANGLES_PER_TYPE + cellZ * TILE_CELLS_PER_AXIS + cellX) == TRIANGLE_ABSENT then
+        return false
+    end
+    local maskNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    return maskNumber == 0 or Surface.MaskHas(tile.groundMasks, (maskNumber - 1) * SURFACE.GROUND_MASK_BYTES, sample)
+end
+
+--- Whether two linked nodes do not touch at a sample, although both hold floor on its two sides: the step there is too high.
+--- @param tile LibNavMesh.CompiledTile Tile of the link's cell.
+--- @param cell integer The link's cell, cellZ * 128 + cellX.
+--- @param sample integer Sample of the cell.
+--- @param side integer Direction of the neighboring sample: 1 +X, 2 +Z, 3 -X or 4 -Z.
+--- @param source integer Source node.
+--- @param target integer Target node, in the neighboring sample's cell.
+--- @return boolean gap Whether the nodes are apart there.
+function Surface.IsLinkGap(tile, cell, sample, side, source, target)
+    local gaps = tile.linkGaps
+    if not gaps then
+        return false
+    end
+    local size = SURFACE.LINK_GAP_BYTES
+    local low, high = 0, #gaps / size -- The first record of the cell lies in this range.
+    while low < high do
+        local middle = (low + high - (low + high) % 2) / 2
+        local cellLow, cellHigh = byte(gaps, middle * size + 1, middle * size + 2)
+        if cellLow + cellHigh * 256 < cell then
+            low = middle + 1
+        else
+            high = middle
+        end
+    end
+    local packed = side + target * 8
+    for offset = low * size, #gaps - size, size do
+        local cellLow, cellHigh, gapSample, gapSource, packedLow, packedHigh = byte(gaps, offset + 1, offset + size)
+        if cellLow + cellHigh * 256 ~= cell then
+            return false
+        elseif gapSample == sample and gapSource == source and packedLow + packedHigh * 256 == packed then
+            return true
+        end
+    end
+    return false
+end
+
+--- Find the surface a player steps onto from one sample to the next, where that is another surface than the one they are on.
+--- Two linked nodes touch wherever they hold neighboring samples, other than at the tile's link gaps.
+--- @param tile LibNavMesh.CompiledTile Tile of the sample left.
+--- @param cellX integer Its cell X.
+--- @param cellZ integer Its cell Z.
+--- @param node integer Node left: a ground triangle or a layer piece.
+--- @param sample integer Sample left.
+--- @param side integer Direction of the step: 1 +X, 2 +Z, 3 -X or 4 -Z.
+--- @param leavesCell boolean Whether the step leaves the cell.
+--- @param nextTile LibNavMesh.CompiledTile Tile of the sample entered.
+--- @param nextCellX integer Its cell X.
+--- @param nextCellZ integer Its cell Z.
+--- @param nextSample integer Sample entered.
+--- @return integer? target Node entered, or nil when the surfaces do not touch there.
+function Surface.FindContact(tile, cellX, cellZ, node, sample, side, leavesCell, nextTile, nextCellX, nextCellZ, nextSample)
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    if layerNumber == 0 then
+        return nil
+    end
+    local _, _, firstLink, linkCount = Surface.ReadLayerCell(tile, layerNumber)
+    local layerLinks = tile.layerLinks --[[@as string]]
+    local direction = leavesCell and side or 0
+    for offset = firstLink * SURFACE.LAYER_LINK_BYTES, (firstLink + linkCount - 1) * SURFACE.LAYER_LINK_BYTES, SURFACE.LAYER_LINK_BYTES do
+        local source, low, high = byte(layerLinks, offset + 1, offset + 3)
+        local packed = low + high * 256
+        if source == node and packed % 8 == direction then
+            local target = (packed - direction) / 8
+            local held
+            if target < SURFACE.NODE_BASE then
+                held = SURFACE.SAMPLE_TRIANGLE[nextSample] == target and Surface.GroundHas(nextTile, nextCellX, nextCellZ, nextSample)
+            else
+                local _, nextLayerNumber = Surface.GetCellSurface(nextTile, nextCellX, nextCellZ)
+                held = nextLayerNumber > 0 and Surface.PieceHas(nextTile, Surface.ReadLayerCell(nextTile, nextLayerNumber) + target - SURFACE.NODE_BASE, nextSample)
+            end
+            if held and not Surface.IsLinkGap(tile, cellZ * TILE_CELLS_PER_AXIS + cellX, sample, side, source, target) then
+                return target
+            end
+        end
+    end
+    return nil
+end
+
+--- Locate a sample counted from a tile's corner, also beyond the tile's edges.
+--- @param tiles table<integer, LibNavMesh.CompiledTile> Tiles by index.
+--- @param baseTileY integer The tile's Y on the world grid.
+--- @param baseTileX integer The tile's X on the world grid.
+--- @param sampleX integer Sample X from the tile's corner.
+--- @param sampleZ integer Sample Z from the tile's corner.
+--- @return LibNavMesh.CompiledTile? tile Tile holding the sample, or nil off the loaded tiles.
+--- @return integer tileIndex Index of that tile.
+--- @return integer cellX Cell X in that tile.
+--- @return integer cellZ Cell Z in that tile.
+--- @return integer sample Sample of that cell.
+function Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
+    local tileSamples, cellSide = SURFACE.SAMPLES_PER_TILE, SURFACE.SAMPLES_PER_CELL
+    local wrappedX, wrappedZ = sampleX % tileSamples, sampleZ % tileSamples
+    local tileY = baseTileY - (sampleX - wrappedX) / tileSamples
+    local tileX = baseTileX - (sampleZ - wrappedZ) / tileSamples
+    local localX, localZ = wrappedX % cellSide, wrappedZ % cellSide
+    local tileIndex = tileY * WORLD_TILES_PER_AXIS + tileX
+    local onGrid = tileY >= 0 and tileY < WORLD_TILES_PER_AXIS and tileX >= 0 and tileX < WORLD_TILES_PER_AXIS
+    return onGrid and tiles[tileIndex] or nil, tileIndex, (wrappedX - localX) / cellSide, (wrappedZ - localZ) / cellSide, localZ * cellSide + localX
+end
+
+--- Whether the cell at a position has layer pieces.
+--- @param tiles table<integer, LibNavMesh.CompiledTile> Tiles by index.
+--- @param baseTileY integer Y on the world grid of the tile the position is counted from.
+--- @param baseTileX integer X on the world grid of that tile.
+--- @param x number Position along X, in samples from the tile's corner.
+--- @param z number Position along Z, in samples from the tile's corner.
+--- @return boolean hasLayers Whether it has any.
+function Surface.HasLayers(tiles, baseTileY, baseTileX, x, z)
+    local tile, _, cellX, cellZ = Surface.LocateSample(tiles, baseTileY, baseTileX, x - x % 1, z - z % 1)
+    if not tile then
+        return false
+    end
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    return layerNumber > 0
+end
+
+--- Find the sample at a fraction of a segment, and where the segment next crosses to another one on each axis.
+--- @param progress number Fraction of the segment.
+--- @param originX number Segment start along X, in samples.
+--- @param originZ number Segment start along Z, in samples.
+--- @param slopeX number Samples along X over the whole segment.
+--- @param slopeZ number Samples along Z over the whole segment.
+--- @return integer sampleX Sample X.
+--- @return integer sampleZ Sample Z.
+--- @return number nextX Fraction of the next crossing along X.
+--- @return number nextZ Fraction of the next crossing along Z.
+function Surface.SeekSample(progress, originX, originZ, slopeX, slopeZ)
+    local x, z = originX + progress * slopeX, originZ + progress * slopeZ
+    local sampleX, sampleZ = x - x % 1, z - z % 1
+    local nextX = slopeX ~= 0 and progress + (sampleX + (slopeX > 0 and 1 or 0) - x) / slopeX or huge
+    local nextZ = slopeZ ~= 0 and progress + (sampleZ + (slopeZ > 0 and 1 or 0) - z) / slopeZ or huge
+    return sampleX, sampleZ, nextX, nextZ
+end
+
+--- Find the piece a layer node stands for, where it holds a sample.
+--- @param tile LibNavMesh.CompiledTile Tile of the cell.
+--- @param cellX integer Cell X.
+--- @param cellZ integer Cell Z.
+--- @param node integer Layer node of the cell.
+--- @param sample integer Sample of the cell.
+--- @return integer? pieceIndex Index among the tile's pieces, or nil when the cell has no such piece or it does not hold the sample.
+function Surface.FindPiece(tile, cellX, cellZ, node, sample)
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    if layerNumber == 0 then
+        return nil
+    end
+    local firstPiece, pieceCount = Surface.ReadLayerCell(tile, layerNumber)
+    local pieceIndex = firstPiece + node - SURFACE.NODE_BASE
+    return node - SURFACE.NODE_BASE < pieceCount and Surface.PieceHas(tile, pieceIndex, sample) and pieceIndex or nil
+end
+
+--- Test whether a straight segment can be walked over the ground and layer pieces, stepping from one surface to another wherever
+--- linked ones touch. It stays on the ground as long as the ground allows, so a segment on the ground alone is for IsSegmentWalkable.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param startX number Segment start on the vertical-on-map axis.
+--- @param startY number Segment start on the horizontal-on-map axis.
+--- @param endX number Segment end on the vertical-on-map axis.
+--- @param endY number Segment end on the horizontal-on-map axis.
+--- @param startSurface integer Surface the segment starts on: 0 for the ground, else a layer piece's leaf key.
+--- @param endSurface integer Surface it must end on.
+--- @param otherEndSurface integer? Another surface it may end on, when the end joins two.
+--- @param blockedAt number? Where the ground is known to block the segment, as a fraction of it, for a segment starting on the ground.
+--- @return boolean walkable Whether the whole segment is allowed.
+--- @return number? cost Cost of walking it, in seconds, when it is allowed.
+function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, startSurface, endSurface, otherEndSurface, blockedAt)
+    local tiles = context.tiles
+    local deltaX, deltaY = endX - startX, endY - startY
+    local length = sqrt(deltaX * deltaX + deltaY * deltaY)
+    if length < PATH_SMOOTH_PROBE_STEP then
+        return startSurface == endSurface or startSurface == otherEndSurface, 0
+    end
+    local tile, tileIndex, cellX, cellZ
+    local node = nil --- @type integer? Layer piece walked on, or nil on the ground.
+    if startSurface == 0 then
+        tile = GetTileAtWorldPosition(tiles, startX, startY)
+    else
+        tileIndex, cellX, cellZ, node = Surface.DecodeLeafKey(startSurface)
+        tile = tiles[tileIndex]
+    end
+    if not tile then
+        return false
+    end
+
+    -- Samples counted from the start tile's corner, continued across its edges; neighboring tiles' rasters line up with it to
+    -- within their origins' offsets from the tile grid, a few thousandths of a sample.
+    local baseTileY, baseTileX = tile.tileY, tile.tileX
+    local slopeX, slopeZ = deltaY / SURFACE.STEP, deltaX / SURFACE.STEP
+    local originX, originZ = (startY - tile.originX) / SURFACE.STEP, (startX - tile.originZ) / SURFACE.STEP
+    -- A link crossing on a tile seam can lie a hair inside the neighboring tile's raster, so the ends are skipped by the seam tolerance.
+    local first, last = PATH_BOUNDARY_TOLERANCE / length, 1 - PATH_BOUNDARY_TOLERANCE / length
+    if first > last then
+        first, last = 0.5, 0.5
+    end
+    local sampleX, sampleZ, sample
+    local nextX, stepX, spanX = huge, slopeX > 0 and 1 or -1, slopeX > 0 and 1 / slopeX or slopeX < 0 and -1 / slopeX or 0
+    local nextZ, stepZ, spanZ = huge, slopeZ > 0 and 1 or -1, slopeZ > 0 and 1 / slopeZ or slopeZ < 0 and -1 / slopeZ or 0
+
+    local pieceIndex = nil --- @type integer? Piece walked on, as an index among its tile's pieces.
+    local travel = context.travel
+    local runs, runCount = context.groundRuns, 0 -- Start and end of each run on the ground, as fractions of the segment.
+
+    if not runs then
+        runs = {}
+        context.groundRuns = runs
+    end
+
+    local groundStart = not node and 0 or nil --- @type number?
+    if node then
+        local pieceCellX, pieceCellZ, pieceTile = cellX, cellZ, tileIndex
+        sampleX, sampleZ, nextX, nextZ = Surface.SeekSample(first, originX, originZ, slopeX, slopeZ)
+        tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
+        if not tile or cellX ~= pieceCellX or cellZ ~= pieceCellZ or tileIndex ~= pieceTile then
+            return false
+        end
+        pieceIndex = Surface.FindPiece(tile, cellX, cellZ, node, sample)
+        if not pieceIndex then
+            return false
+        end
+    end
+    while true do
+        if groundStart then
+            -- Follow the ground to where it ends, then sample by sample from a little before, to see whether a piece goes on there.
+            local reached = false
+            if blockedAt then
+                context.blockedAt, blockedAt = blockedAt, nil
+            else
+                context.travel = nil
+                reached = IsSegmentInteriorWalkable(context, startX + groundStart * deltaX, startY + groundStart * deltaY, endX, endY)
+                context.travel = travel
+            end
+            if reached then
+                runs[runCount + 1], runs[runCount + 2], runCount = groundStart, 1, runCount + 2
+                break
+            end
+            -- Only a cell with layers has links, so the ground must end in one or right after one.
+            local blocked = groundStart + context.blockedAt * (1 - groundStart)
+            local from = blocked - SURFACE.GROUND_LOOK_BACK * SURFACE.STEP / length
+            if not Surface.HasLayers(tiles, baseTileY, baseTileX, originX + from * slopeX, originZ + from * slopeZ)
+                and not Surface.HasLayers(tiles, baseTileY, baseTileX, originX + blocked * slopeX + (slopeX * SURFACE.STEP / length) / 2,
+                    originZ + blocked * slopeZ + (slopeZ * SURFACE.STEP / length) / 2) then
+                return false
+            end
+            local earliest = groundStart > first and groundStart + PATH_SMOOTH_PROBE_STEP / length or first
+            sampleX, sampleZ, nextX, nextZ = Surface.SeekSample(from > earliest and from or earliest, originX, originZ, slopeX, slopeZ)
+            tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
+            if not tile or not Surface.GroundHas(tile, cellX, cellZ, sample) then
+                return false
+            end
+        end
+
+        local steps, switched = 0, false
+        while nextX < last or nextZ < last do
+            local progress, side
+            local fromTile, fromCellX, fromCellZ, fromSample = tile, cellX, cellZ, sample
+            if nextX <= nextZ then
+                progress, sampleX, nextX = nextX, sampleX + stepX, nextX + spanX
+                side = stepX > 0 and 1 or 3
+            else
+                progress, sampleZ, nextZ = nextZ, sampleZ + stepZ, nextZ + spanZ
+                side = stepZ > 0 and 2 or 4
+            end
+            tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
+            if not tile then
+                return false
+            end
+            local leavesCell = cellX ~= fromCellX or cellZ ~= fromCellZ or tile ~= fromTile
+            if groundStart then
+                steps = steps + 1
+                if not Surface.GroundHas(tile, cellX, cellZ, sample) then
+                    node = Surface.FindContact(fromTile, fromCellX, fromCellZ, SURFACE.SAMPLE_TRIANGLE[fromSample], fromSample, side, leavesCell,
+                        tile, cellX, cellZ, sample)
+                    pieceIndex = node and Surface.FindPiece(tile, cellX, cellZ, node, sample)
+                    if not pieceIndex then
+                        return false
+                    end
+                    runs[runCount + 1], runs[runCount + 2], runCount = groundStart, progress, runCount + 2
+                    groundStart = nil
+                elseif steps > SURFACE.GROUND_LOOK_AHEAD then
+                    return false
+                end
+            elseif leavesCell or not Surface.PieceHas(tile, pieceIndex, sample) then
+                local target = Surface.FindContact(fromTile, fromCellX, fromCellZ, node, fromSample, side, leavesCell, tile, cellX, cellZ, sample)
+                if not target then
+                    return false
+                elseif target < SURFACE.NODE_BASE then
+                    node = nil
+                    groundStart, switched = progress, true
+                    break
+                end
+                node = target
+                pieceIndex = Surface.FindPiece(tile, cellX, cellZ, node, sample)
+                if not pieceIndex then
+                    return false
+                end
+            end
+        end
+        if not switched then
+            if groundStart then
+                return false -- The ground is blocked, but not at a sample.
+            end
+            break
+        end
+    end
+
+    local surface = node and Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, node) or 0
+    if surface ~= endSurface and surface ~= otherEndSurface then
+        return false
+    end
+    -- Each run on the ground is checked as any segment on it; the layer pieces between them hold no water.
+    local cost, reached = 0, 0
+    runs[runCount + 1], runs[runCount + 2] = 1, 1
+    for index = 1, runCount + 1, 2 do
+        local from, to = runs[index], runs[index + 1]
+        if from > reached then
+            cost = cost + (from - reached) * length * context.paces[TRIANGLE_WALKABLE]
+            if travel then
+                Surface.AddTravel(travel, TRIANGLE_WALKABLE, (from - reached) * length)
+            end
+        end
+        reached = to
+        local walkable, runCost = IsSegmentWalkable(context, startX + from * deltaX, startY + from * deltaY, startX + to * deltaX, startY + to * deltaY)
+        if not walkable then
+            return false
+        end
+        cost = cost + runCost
+    end
+    return true, cost
 end
 
 --- Lengths of a finished route by movement class, as the segment walks add them.
@@ -3939,11 +4188,11 @@ end
 --- @field worldY number Position on the horizontal-on-map axis.
 --- @field inSurface integer Surface walked into the point: 0 for the ground, else the layer piece's leaf key.
 --- @field outSurface integer Surface walked out of the point.
---- @field otherInSurface integer? At a link between two layer pieces, the piece that is not inSurface; a segment may reach the point on either.
---- @field otherOutSurface integer? At a link between two layer pieces, the piece that is not outSurface; a segment may leave the point on either.
+--- @field otherInSurface integer? At a link, the surface that is not inSurface; a segment may reach the point on either.
+--- @field otherOutSurface integer? At a link, the surface that is not outSurface; a segment may leave the point on either.
 --- @field slideTo LibNavMesh.RoutePoint? At the mouth of a slide, the point it lands on.
 
---- Test whether a straight segment between two route points can be walked on one surface: the ground, or layer pieces joined by links.
+--- Test whether a straight segment between two route points can be walked, on the ground, on layer pieces or from one to another.
 --- The segment of a slide, from its mouth to its landing, is allowed too.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param from LibNavMesh.RoutePoint Segment start.
@@ -3959,27 +4208,39 @@ function Surface.IsRouteSegmentWalkable(context, from, to)
         end
         return true, length * context.paces[TRIANGLE_WALKABLE]
     end
-    local startSurface, endSurface = from.outSurface, to.inSurface
-    if startSurface == 0 and endSurface == 0 then
-        return IsSegmentWalkable(context, from.worldX, from.worldY, to.worldX, to.worldY)
-    elseif startSurface == 0 or endSurface == 0 then
-        return false
-    end
-    -- A link point lies on both its pieces, and the route may touch it without crossing, so the piece it was reached on does not bind.
     local fromX, fromY, toX, toY = from.worldX, from.worldY, to.worldX, to.worldY
+    local startSurface, endSurface = from.outSurface, to.inSurface
     local otherStart, otherEnd = from.otherOutSurface, to.otherInSurface
-    if not Surface.IsLayerSegmentWalkable(context, fromX, fromY, toX, toY, startSurface, endSurface, otherEnd)
-        and not (otherStart and Surface.IsLayerSegmentWalkable(context, fromX, fromY, toX, toY, otherStart, endSurface, otherEnd)) then
-        return false
+    -- A test that fails may have measured part of the segment, so measure only once it is known to pass.
+    local travel = context.travel
+    if travel then
+        context.travel = nil
     end
-
-    -- Layers hold no water.
-    local deltaX, deltaY = to.worldX - from.worldX, to.worldY - from.worldY
-    local length = sqrt(deltaX * deltaX + deltaY * deltaY)
-    if context.travel then
-        Surface.AddTravel(context.travel, TRIANGLE_WALKABLE, length)
+    local walkable, cost = false, nil
+    local onGround = (startSurface == 0 or otherStart == 0) and (endSurface == 0 or otherEnd == 0)
+    local blockedAt ---@type number?
+    if onGround then
+        walkable, cost = IsSegmentWalkable(context, fromX, fromY, toX, toY)
+        onGround = walkable
+        blockedAt = not walkable and context.blockedAt or nil
     end
-    return true, length * context.paces[TRIANGLE_WALKABLE]
+    -- A link point lies on both its surfaces, and the route may touch it without crossing, so the one it was reached on does not bind.
+    if not walkable then
+        walkable, cost = Surface.IsMixedSegmentWalkable(context, fromX, fromY, toX, toY, startSurface, endSurface, otherEnd, startSurface == 0 and blockedAt or nil)
+        if not walkable and otherStart then
+            startSurface = otherStart
+            walkable, cost = Surface.IsMixedSegmentWalkable(context, fromX, fromY, toX, toY, startSurface, endSurface, otherEnd, startSurface == 0 and blockedAt or nil)
+        end
+    end
+    if travel then
+        context.travel = travel
+        if onGround then
+            IsSegmentWalkable(context, fromX, fromY, toX, toY)
+        elseif walkable then
+            Surface.IsMixedSegmentWalkable(context, fromX, fromY, toX, toY, startSurface, endSurface, otherEnd)
+        end
+    end
+    return walkable, cost
 end
 
 --- Return where a route passes a search node, and whether it lies on the ground. For a slide, that is its landing.
@@ -4074,10 +4335,11 @@ function Surface.BuildRoute(context, nodes, directHops)
     points[count].outSurface = points[count].inSurface
     for index = 2, count - 1 do
         local leafA, leafB = leaves[index][1], leaves[index][2]
-        if leafB and leafA >= SURFACE.PIECE_LEAF_BASE and leafB >= SURFACE.PIECE_LEAF_BASE then
+        if leafB and (leafA >= SURFACE.PIECE_LEAF_BASE or leafB >= SURFACE.PIECE_LEAF_BASE) then
             local point = points[index]
-            point.otherInSurface = point.inSurface == leafA and leafB or leafA
-            point.otherOutSurface = point.outSurface == leafA and leafB or leafA
+            local surfaceA, surfaceB = leafA >= SURFACE.PIECE_LEAF_BASE and leafA or 0, leafB >= SURFACE.PIECE_LEAF_BASE and leafB or 0
+            point.otherInSurface = point.inSurface == surfaceA and surfaceB or surfaceA
+            point.otherOutSurface = point.outSurface == surfaceA and surfaceB or surfaceA
         end
     end
 
@@ -4104,7 +4366,7 @@ end
 --- Drop waypoints that a straight, walkable segment makes unnecessary, unless the segment is slower, such as one through water.
 --- @param path LibNavMesh.RoutePoint[] Route points.
 --- @param context LibNavMesh.SearchContext Query state, for walkability tests and yielding.
---- @param exhaustive boolean? Whether to try every later waypoint, since reachability is not monotonic along a route.
+--- @param exhaustive boolean? Whether to try every waypoint up to the look-ahead, since reachability is not monotonic along a route.
 --- @return LibNavMesh.RoutePoint[] smoothed Route with redundant points removed.
 local function SmoothPass(path, context, exhaustive)
     local count = #path
@@ -4147,8 +4409,8 @@ local function SmoothPass(path, context, exhaustive)
     while index < count do
         local reachable = index + 1
         if exhaustive then
-            -- Reachability is not monotonic along the route, so look back from the farthest waypoint.
-            for candidate = count, index + 2, -1 do
+            -- Reachability is not monotonic along the route, so look back from a farther waypoint.
+            for candidate = min(count, index + PATH_SMOOTH_LOOK_AHEAD), index + 2, -1 do
                 if IsWalkable(index, candidate) then
                     reachable = candidate
                     break
@@ -4183,14 +4445,285 @@ local function SmoothPass(path, context, exhaustive)
     return smoothed
 end
 
---- Drop waypoints that a straight, walkable segment makes unnecessary.
---- The first pass is fast but can stop at a blocked probe; a second pass tries every later waypoint.
---- A further exhaustive pass cannot shrink the route: each waypoint's farthest walkable successor is still a candidate, and every candidate past it already failed.
+--- Let a sliced search yield now and then while it tests segments of its route.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param from LibNavMesh.RoutePoint Waypoint worked on.
+--- @param goal LibNavMesh.RoutePoint Destination.
+function Surface.YieldWhilePulling(context, from, goal)
+    context.pullTests = (context.pullTests or 0) + 1
+    if context.sliced and context.pullTests % PATH_SMOOTH_YIELD_INTERVAL == 0 then
+        if context.reportProgress then
+            coyield(context.expanded, sqrt((goal.worldX - from.worldX) ^ 2 + (goal.worldY - from.worldY) ^ 2))
+        else
+            coyield()
+        end
+    end
+end
+
+--- Walk a leg of a route that is being pulled tight, or recall the last walk from its first waypoint when that was the same leg.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param from LibNavMesh.RoutePoint First waypoint.
+--- @param to LibNavMesh.RoutePoint Second waypoint.
+--- @return boolean walkable Whether the leg is allowed.
+--- @return number? cost Cost of walking it, in seconds, when it is allowed.
+function Surface.WalkLeg(context, from, to)
+    if context.legEnds[from] == to then
+        return true, context.legCosts[from]
+    end
+    local walkable, cost = Surface.IsRouteSegmentWalkable(context, from, to)
+    if walkable then
+        context.legEnds[from], context.legCosts[from] = to, cost
+    end
+    return walkable, cost
+end
+
+--- Whether two waypoints are as good as in the same place.
+--- @param a LibNavMesh.RoutePoint? A waypoint, if any.
+--- @param b LibNavMesh.RoutePoint Another.
+--- @return boolean near Whether they are.
+function Surface.IsNear(a, b)
+    if not a or a == b then
+        return a ~= nil
+    end
+    local deltaX, deltaY = a.worldX - b.worldX, a.worldY - b.worldY
+    return deltaX * deltaX + deltaY * deltaY < PATH_PULL.TOLERANCE * PATH_PULL.TOLERANCE
+end
+
+--- List the corners a route could have at a position, one on each surface that holds it.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param worldX number Position on the vertical-on-map axis.
+--- @param worldY number Position on the horizontal-on-map axis.
+--- @return LibNavMesh.RoutePoint[] corners The corners; none where nothing can be walked on.
+function Surface.ListCorners(context, worldX, worldY)
+    local corners = {}
+    local tile = GetTileAtWorldPosition(context.tiles, worldX, worldY)
+    if not tile then
+        return corners
+    end
+    local x, z = (worldY - tile.originX) / SURFACE.STEP, (worldX - tile.originZ) / SURFACE.STEP
+    local tileIndex, cellX, cellZ, sample
+    tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(context.tiles, tile.tileY, tile.tileX, x - x % 1, z - z % 1)
+    if not tile then
+        return corners
+    end
+    if Surface.GroundHas(tile, cellX, cellZ, sample) then
+        corners[1] = { worldX = worldX, worldY = worldY, inSurface = 0, outSurface = 0 }
+    end
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    if layerNumber > 0 then
+        local firstPiece, pieceCount = Surface.ReadLayerCell(tile, layerNumber)
+        for piece = 0, pieceCount - 1 do
+            if Surface.PieceHas(tile, firstPiece + piece, sample) then
+                local surface = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, SURFACE.NODE_BASE + piece)
+                corners[#corners + 1] = { worldX = worldX, worldY = worldY, inSurface = surface, outSurface = surface }
+            end
+        end
+    end
+    return corners
+end
+
+--- Find the fastest corner at a position between two waypoints.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param from LibNavMesh.RoutePoint Waypoint before the corner.
+--- @param to LibNavMesh.RoutePoint Waypoint after the corner.
+--- @param worldX number Position on the vertical-on-map axis.
+--- @param worldY number Position on the horizontal-on-map axis.
+--- @param limit number Cost the two legs together must stay under, in seconds.
+--- @return LibNavMesh.RoutePoint? corner The corner, or nil when no surface there allows both legs under the limit.
+--- @return number cost Cost of the two legs, or the limit.
+function Surface.TryCorner(context, from, to, worldX, worldY, limit)
+    local corner, best = nil, limit
+    local corners = Surface.ListCorners(context, worldX, worldY)
+    for index = 1, #corners do
+        local walkable, cost = Surface.WalkLeg(context, from, corners[index])
+        if walkable and cost < best then
+            local onward, onwardCost = Surface.WalkLeg(context, corners[index], to)
+            if onward and cost + onwardCost < best then
+                corner, best = corners[index], cost + onwardCost
+            end
+        end
+    end
+    return corner, best
+end
+
+--- Pull a corner of a route along one of its legs, as far as both legs stay walkable and get faster.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param from LibNavMesh.RoutePoint Waypoint before the corner.
+--- @param corner LibNavMesh.RoutePoint The corner.
+--- @param to LibNavMesh.RoutePoint Waypoint after the corner.
+--- @param forward boolean Whether it is pulled along the leg after it, not the one before it.
+--- @param cost number Cost of the two legs, in seconds.
+--- @param goal LibNavMesh.RoutePoint Destination.
+--- @param near boolean Whether the corner was pulled before, so its place is likely near.
+--- @param exact boolean? Whether to check both legs at every place tried, not only the one that is not part of a leg walked before.
+--- @return LibNavMesh.RoutePoint corner The corner in its new place, or the same one.
+--- @return number cost Cost of its two legs.
+function Surface.PullCorner(context, from, corner, to, forward, cost, goal, near, exact)
+    local startX, startY = corner.worldX, corner.worldY
+    local toward, anchor = forward and to or from, forward and from or to
+    local deltaX, deltaY = toward.worldX - startX, toward.worldY - startY
+    local length = sqrt(deltaX * deltaX + deltaY * deltaY)
+    local pulled, pulledCost = corner, cost
+    local low, high = 0, length -- Yards along the leg: the farthest place that works, and one that does not.
+    local step = near and PATH_PULL.NEAR_STEP or huge
+    -- What matters is how far the corner is off sideways from its other leg, so a gentle turn needs less precision along this one.
+    local otherX, otherY = anchor.worldX - startX, anchor.worldY - startY
+    local sine = (deltaX * otherY - deltaY * otherX) / (length * sqrt(otherX * otherX + otherY * otherY))
+    local tolerance = PATH_PULL.TOLERANCE / (sine < 0 and -sine or sine)
+    while high - low > tolerance do
+        local distance = low + step
+        if distance >= high then
+            distance = (low + high) / 2
+        end
+        local worldX, worldY = startX + deltaX * distance / length, startY + deltaY * distance / length
+        Surface.YieldWhilePulling(context, corner, goal)
+        local works = false
+        if exact then
+            local moved, movedCost = Surface.TryCorner(context, from, to, worldX, worldY, pulledCost)
+            if moved then
+                pulled, pulledCost, works = moved, movedCost, true
+            end
+        else
+            -- What blocks the new line is mostly near the corner, so walk it from there.
+            local corners = Surface.ListCorners(context, worldX, worldY)
+            for index = 1, #corners do
+                works = works or Surface.IsRouteSegmentWalkable(context, corners[index], anchor)
+            end
+        end
+        if works then
+            low, step = distance, step * 2
+        else
+            high, step = distance, huge
+        end
+    end
+    if exact or low == 0 then
+        return pulled, pulledCost
+    end
+    local moved, movedCost = Surface.TryCorner(context, from, to, startX + deltaX * low / length, startY + deltaY * low / length, cost)
+    if moved then
+        return moved, movedCost
+    end
+    return Surface.PullCorner(context, from, corner, to, forward, cost, goal, near, true)
+end
+
+--- Cut a corner of a route: two corners as far along its legs as a straight walk between them allows. One corner cannot follow an
+--- obstacle that has several.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param from LibNavMesh.RoutePoint Waypoint before the corner.
+--- @param corner LibNavMesh.RoutePoint The corner.
+--- @param to LibNavMesh.RoutePoint Waypoint after the corner.
+--- @param cost number Cost of its two legs, in seconds.
+--- @param goal LibNavMesh.RoutePoint Destination.
+--- @return LibNavMesh.RoutePoint? first First new corner, or nil when a cut saves too little.
+--- @return LibNavMesh.RoutePoint? second Second new corner.
+function Surface.SplitCorner(context, from, corner, to, cost, goal)
+    local x, y = corner.worldX, corner.worldY
+    local inX, inY, outX, outY = from.worldX - x, from.worldY - y, to.worldX - x, to.worldY - y
+    local inLength, outLength = sqrt(inX * inX + inY * inY), sqrt(outX * outX + outY * outY)
+    local first, second
+    local low, high = 0, inLength < outLength and inLength or outLength
+    while high - low > PATH_PULL.TOLERANCE do
+        local distance = (low + high) / 2
+        Surface.YieldWhilePulling(context, corner, goal)
+        local befores = Surface.ListCorners(context, x + inX * distance / inLength, y + inY * distance / inLength)
+        local afters = Surface.ListCorners(context, x + outX * distance / outLength, y + outY * distance / outLength)
+        local works = false
+        for beforeIndex = 1, #befores do
+            for afterIndex = 1, #afters do
+                if not works and Surface.IsRouteSegmentWalkable(context, befores[beforeIndex], afters[afterIndex]) then
+                    first, second, works = befores[beforeIndex], afters[afterIndex], true
+                end
+            end
+        end
+        if works then
+            low = distance
+        else
+            high = distance
+        end
+    end
+    if not first then
+        return nil
+    end
+    local walkableIn, costIn = Surface.WalkLeg(context, from, first)
+    local walkableOut, costOut = Surface.WalkLeg(context, second, to)
+    local _, costCut = Surface.WalkLeg(context, first, second)
+    if walkableIn and walkableOut and costIn + costCut + costOut < cost - PATH_PULL.SPLIT_GAIN then
+        return first, second
+    end
+    return nil
+end
+
+--- Pull a route tight. Smoothing can only keep or drop the points the search passed, which lie in the middle of portals, so its corners
+--- stand off what they go around. Here each corner is pulled along one leg to the last place seen from the far end of the other, then
+--- along the other leg: that leaves it at the edge of what it goes around. A corner the route no longer needs is dropped, and one that
+--- still stands off is split in two.
+--- @param route LibNavMesh.RoutePoint[] Route points, changed in place.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @return LibNavMesh.RoutePoint[] route The same table.
+function Surface.PullTight(route, context)
+    local settledFrom, settledTo = {}, {} --- @type table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint> Neighbors a corner was last settled between.
+    context.legEnds, context.legCosts = {}, {}
+    for pass = 1, PATH_PULL.MAX_PASSES do
+        local changed = false
+        local index = 2
+        while index < #route do
+            local from, corner, to = route[index - 1], route[index], route[index + 1]
+            local advance = true
+            if not corner.slideTo and from.slideTo ~= corner
+                and not (Surface.IsNear(settledFrom[corner], from) and Surface.IsNear(settledTo[corner], to)) then
+                local _, costIn = Surface.WalkLeg(context, from, corner)
+                local _, costOut = Surface.WalkLeg(context, corner, to)
+                if costIn and costOut then
+                    local before = costIn + costOut
+                    local direct, directCost = Surface.IsRouteSegmentWalkable(context, from, to)
+                    if direct and directCost <= before * (1 + TRAVEL.COST_TOLERANCE) then
+                        tremove(route, index)
+                        changed, advance = true, false
+                    else
+                        local goal = route[#route]
+                        local spanX, spanY = to.worldX - from.worldX, to.worldY - from.worldY
+                        local least = sqrt(spanX * spanX + spanY * spanY) * context.fastestPace -- No corner can beat a straight line at the fastest pace.
+                        local moved, cost = corner, before
+                        if cost - least > PATH_PULL.LEAST_GAIN then
+                            moved, cost = Surface.PullCorner(context, from, moved, to, true, cost, goal, pass > 1)
+                            moved, cost = Surface.PullCorner(context, from, moved, to, false, cost, goal, pass > 1)
+                        end
+                        if before - cost > PATH_PULL.LEAST_GAIN then
+                            corner, changed = moved, true
+                            route[index] = moved
+                        end
+                        local first, second
+                        if cost - least > PATH_PULL.SPLIT_GAIN then
+                            first, second = Surface.SplitCorner(context, from, corner, to, cost, goal)
+                        end
+                        if first then
+                            route[index] = first
+                            tinsert(route, index + 1, second)
+                            changed = true
+                        end
+                        settledFrom[corner], settledTo[corner] = from, to
+                    end
+                end
+            end
+            if advance then
+                index = index + 1
+            end
+        end
+        if not changed then
+            break
+        end
+    end
+    return route
+end
+
+--- Drop waypoints that a straight, walkable segment makes unnecessary, then move those left to where the route is shortest.
+--- The first pass is fast but can stop at a blocked probe; a second pass tries each of the next few waypoints.
 --- @param path LibNavMesh.RoutePoint[] Route points.
 --- @param context LibNavMesh.SearchContext Query state, for walkability tests and yielding.
 --- @return LibNavMesh.RoutePoint[] smoothed Route with redundant points removed.
 local function SmoothPath(path, context)
-    return SmoothPass(SmoothPass(path, context), context, true)
+    local route = Surface.PullTight(SmoothPass(SmoothPass(path, context), context, true), context)
+    return route
 end
 
 --- Search again from or to the other floors under the endpoints, after the floors located first had no route.

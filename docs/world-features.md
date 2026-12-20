@@ -130,7 +130,7 @@ A path between portal midpoints zigzags, by 4% over open water and 7% over broke
 
 Edges are dropped when a route through another entrance is at most 1 yd plus 1% longer. Over 257 random routes that leaves a mean excess time of 0.26%; 2 yd plus 3% left 0.52% for a third less data, and 0.5 yd plus 0.5% left 0.22% for a quarter more.
 
-Not solved: smoothing can drop a waypoint but not move one, so a route may still clip water that a small bend would avoid. From Light's Hope Chapel to the Thandol Span it swims 30 yd near worldX 1006, worldY −2889, and no penalty up to 30% changes that. Moving the points where a route enters and leaves water is the next step.
+Not solved: smoothing drops waypoints and pulls corners toward a shorter route, but never bends a straight segment, so a route may still clip water that a small bend would avoid. From Light's Hope Chapel to the Thandol Span it swims 30 yd near worldX 1006, worldY −2889, and no penalty up to 30% changes that. Moving the points where a route enters and leaves water is the next step.
 
 ### Lava and Slime
 

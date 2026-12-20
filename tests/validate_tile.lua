@@ -8,7 +8,7 @@ LibStub = function()
             tile = value
             assert(tile.encoding == "zlib-base64", "tile has the encoding " .. tostring(tile.encoding))
             for _, field in ipairs({ "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces",
-                "layerMasks", "layerLinks", "slides" }) do
+                "layerMasks", "layerLinks", "linkGaps", "slides" }) do
                 if tile[field] then
                     local compressed = assert(C_EncodingUtil.DecodeBase64(tile[field]), field .. " is not Base64")
                     tile[field] = assert(C_EncodingUtil.DecompressString(compressed, 1), field .. " does not decompress")
@@ -117,6 +117,8 @@ local groundMasks, layerCells = tile.groundMasks or "", tile.layerCells or ""
 local layerPieces, layerMasks, layerLinks = tile.layerPieces or "", tile.layerMasks or "", tile.layerLinks or ""
 assert(#groundMasks % 33 == 0 and #layerCells % 10 == 0 and #layerPieces % 2 == 0 and #layerMasks % 32 == 0 and #layerLinks % 4 == 0,
     "surface field of a wrong size")
+local linkedNodes = {} -- Links by cell, source, direction and target: cell * 2^24 + source * 2^16 + direction + target * 8.
+local cellPieces = {} -- First piece and piece count of each layer cell, by cell.
 local maskedCells, nextGroundMask, nextLayerCell, nextPiece, nextLink = 0, 1, 1, 0, 0
 for record = 0, extendedRecords - 1 do
     local any = false
@@ -145,6 +147,7 @@ for record = 0, extendedRecords - 1 do
                 local mask = u16(layerPieces, piece * 2)
                 assert(mask <= #layerMasks / 32, "invalid layer piece")
             end
+            cellPieces[cell] = { firstPiece, pieceCount }
             local cellLinks = {}
             for link = firstLink, firstLink + linkCount - 1 do
                 cellLinks[link] = true
@@ -155,6 +158,7 @@ for record = 0, extendedRecords - 1 do
                 local direction, node = target % 8, math.floor(target / 8)
                 local sample = string.byte(layerLinks, link * 4 + 4)
                 assert(source < 4 + pieceCount and direction <= 4, "invalid layer link")
+                linkedNodes[cell * 2 ^ 24 + source * 2 ^ 16 + target] = true
                 assert(direction ~= 0 or (node < 4 + pieceCount and node ~= source), "invalid link within a cell")
                 assert(source >= 4 or node >= 4, "a link between two ground triangles")
                 -- A ground triangle's link crosses at a point inside the triangle: half a sample toward the neighbor, which
@@ -185,6 +189,35 @@ end
 assert(nextGroundMask - 1 == #groundMasks / 33, "ground masks not referenced")
 assert(nextLayerCell - 1 == #layerCells / 10 and nextPiece == #layerPieces / 2 and nextLink == #layerLinks / 4,
     "layer records not referenced")
+
+-- Link gaps: pairs of neighboring samples, sorted by cell, which linked nodes hold but a step too high apart. The source node holds
+-- its sample, as does a target in the same cell.
+local linkGaps = tile.linkGaps or ""
+assert(#linkGaps % 6 == 0, "link gaps of a wrong size")
+do
+    local function holds(cell, node, sample)
+        local x, z = sample % 16 - 7.5, math.floor(sample / 16) - 7.5
+        if node < 4 then
+            return node == (x >= math.abs(z) and 0 or z >= math.abs(x) and 1 or -x >= math.abs(z) and 2 or 3)
+        end
+        local pieces = cellPieces[cell]
+        assert(node - 4 < pieces[2], "a link gap names no piece")
+        local mask = u16(layerPieces, (pieces[1] + node - 4) * 2)
+        return mask == 0 or math.floor(string.byte(layerMasks, (mask - 1) * 32 + math.floor(sample / 8) + 1) / 2 ^ (sample % 8)) % 2 == 1
+    end
+    local lastCell = 0
+    for gap = 0, #linkGaps / 6 - 1 do
+        local cell, sample, source, target = u16(linkGaps, gap * 6), string.byte(linkGaps, gap * 6 + 3), string.byte(linkGaps, gap * 6 + 4), u16(linkGaps, gap * 6 + 4)
+        local side, node = target % 8, math.floor(target / 8)
+        assert(cell >= lastCell, "link gaps out of order")
+        lastCell = cell
+        assert(side >= 1 and side <= 4, "a link gap without a side")
+        local x, z = sample % 16 + DIRECTION_X[side], math.floor(sample / 16) + DIRECTION_Z[side]
+        local leavesCell = x < 0 or x > 15 or z < 0 or z > 15
+        assert(linkedNodes[cell * 2 ^ 24 + source * 2 ^ 16 + (leavesCell and side or 0) + node * 8], "a link gap between nodes without a link")
+        assert(holds(cell, source, sample) and (leavesCell or holds(cell, node, z * 16 + x)), "a link gap off its nodes")
+    end
+end
 
 -- Slides: the index of each cluster's first slide, then per slide its mouth, which lies on present ground of the tile, its landing and
 -- its drop. A landing on another tile is not checked.

@@ -78,6 +78,26 @@ The times were measured with this macro, with each route's coordinates. Line 12 
 /run local t,d={},debugprofilestop C_Timer.NewTicker(3,function()local s,_,e=d(),LibStub("LibNavMesh").FindPath({mapID=0,worldX=-9143.166,worldY=376.158},{mapID=0,worldX=-7952.633,worldY=-1139.558})t[#t+1]=d()-s sort(t)print("SB",#t,t[6],t[#t],e)end,12)
 ```
 
+### Straighter Corners (2026-12-20)
+
+Two changes against small left and right kinks. A segment may step between the ground and a layer piece, or between two pieces, wherever they touch, other than at the tile's [link gaps](navmesh-compiler.md#linkgaps); before, it could only do so at the one point stored per link. And the corners that smoothing leaves are [pulled tight](path-search.md#smoothing-and-verification) instead of staying where the search passed. Desktop Lua 5.1; each time is the median of the medians of eight rounds of `measure.lua`, with the range in parentheses, and the order of before and after swapped every round:
+
+| Axis | Before | After |
+| --- | --- | --- |
+| stormwind-blackrock, 81 and 59 points | 241 ms (234 to 245), 18.45 MiB | 334 ms (316 to 348), 18.20 MiB |
+| stratholme-thandol, 183 and 164 points | 380 ms (363 to 390), 26.89 MiB | 476 ms (451 to 502), 26.35 MiB |
+| plaguelands-stranglethorn, 446 and 398 points | 1,722 ms (1,641 to 1,740), 83.24 MiB | 1,548 ms (1,528 to 1,588), 77.33 MiB |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 61.8 / 77.7 / 2.9 MiB | 62.2 / 79.0 / 2.9 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 31.9 / 39.8 / 1.3 MiB | 32.2 / 40.5 / 1.3 MiB |
+| Disk, all data | 73.0 MiB | 74.0 MiB |
+
+- **Short and medium searches are slower, the longest is faster:** 39% and 25% more time, and 10% less. The time goes to pulling tight, which adds 20 million Lua instructions to the 46 million of a search on stormwind-blackrock. The second smoothing pass now looks only 32 waypoints ahead, which saves more the longer the route is.
+- **Routes have 72% fewer small kinks** other than at slides: 31,832 before, 21,370 with the crossings alone and 9,013 with both, over 12,769 random and flight point routes on the three maps. Those left lie at about 620 places that many of the routes share.
+- **Travel is 0.8 to 1.3% faster** in total, depending on the set of routes. No route is lost, and none is more than 1.5 s slower.
+- **Searches allocate 1 to 7% less.**
+- **Footprint and disk grow by up to 2%,** the price of `linkGaps`: 499 bytes per tile on Azeroth and 1,299 on Kalimdor.
+- **In game,** stormwind-blackrock takes 593 ms (median of 12, slowest 612), stratholme-thandol 861 ms (slowest 895) and plaguelands-stranglethorn 2,709 ms (slowest 2,825), against 424, 671 and 2,903 ms in the [reference](#in-game-reference-2026-12-18), which predates the clearance.
+
 ### Clearance From Obstacles (2026-12-18)
 
 The compiler keeps routes twice the player's radius from obstacles [where there is room](world-features.md#clearance). Desktop Lua 5.1; each time is the median of the medians of eight rounds of `measure.lua`, with the range in parentheses, and the order of before and after swapped every round:
@@ -198,7 +218,8 @@ From 3,030 ms to 91 ms for stormwind-blackrock on terrain-only data, 2026-12-11 
 - **Reachability hubs** (226 s to 38 ms for an unreachable destination). No group of entrances dominates, so one "main component" would not do; 16 hubs prove most answers before the search, at 8 bytes per entrance, or 20 with a pair of masks per fall tier.
 - **Portals instead of triangle centroids.** Centroids of large merged leaves distort costs so much that the search chose a wrong corridor.
 - **Entrances group only mutually reachable portals,** which costs more entrances than grouping by position, but loses no connection next to steep terrain.
-- **One exhaustive smoothing pass.** A second can never shrink the route further.
+- **Pulling tight, what did not help:** walking only the part of a trial line near the corner (the final check then failed too often, 5% more instructions), trying places past the middle of the range (no clear gain), and testing first where the last line was blocked (2% fewer, for 50 lines of code).
+- **A second smoothing pass with a short look-ahead.** Trying the next 32 waypoints instead of every later one takes a third fewer instructions for smoothing on stormwind-blackrock, for the same travel time on 12,769 test routes.
 - **Straight-line hops.** Most hops need no portal search; that removed about two thirds of them for routes about 0.1% longer.
 - **Reading packed data in place,** with as few C calls and table allocations as possible: search leaves are arrays, portal lists are shared per query, an expanded node is marked by negating its cost, and the heap push is inlined in the two hottest loops. Relaxing edges inline instead of through a closure, and caching cluster blocks per query, cut the cluster search by about a quarter.
 
@@ -227,7 +248,6 @@ Same quality if done carefully:
 Trading quality for speed:
 
 - A second hierarchy level for very long routes; coarser abstraction gives worse coarse paths.
-- Cheaper exhaustive smoothing, for example a bounded look-ahead.
 
 Size:
 

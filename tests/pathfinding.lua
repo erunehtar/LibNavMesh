@@ -92,9 +92,17 @@ for index = 2, #wallRoute do
         local fraction = sample / 100
         local gridX = (wallRoute[index - 1].worldY + fraction * (wallRoute[index].worldY - wallRoute[index - 1].worldY)) / gridStep
         local gridZ = (wallRoute[index - 1].worldX + fraction * (wallRoute[index].worldX - wallRoute[index - 1].worldX)) / gridStep
-        assert(not (gridX > 10 and gridX < 12 and gridZ < 14 - 0.000001))
+        assert(not (gridX > 10 and gridX < 12 and gridZ < 14 - 0.0001 / gridStep)) -- The walk itself looks 0.0001 yd past a boundary.
     end
 end
+
+-- Pulled tight, the route hugs the wall: around its corners (10, 14) and (12, 14), in grid steps.
+local wallLength, tightLength = 0, (math.sqrt(7 * 7 + 11 * 11) + 2 + math.sqrt(5 * 5 + 11 * 11)) * gridStep
+for index = 2, #wallRoute do
+    local from, to = wallRoute[index - 1], wallRoute[index]
+    wallLength = wallLength + math.sqrt((to.worldX - from.worldX) ^ 2 + (to.worldY - from.worldY) ^ 2)
+end
+assert(wallLength > tightLength - 0.001 and wallLength < tightLength + 0.3, ("%.3f yd around the wall, not %.3f"):format(wallLength, tightLength))
 
 local centroidOffsets = { { 5 / 3, 1 }, { 1, 5 / 3 }, { 1 / 3, 1 }, { 1, 1 / 3 } }
 local function triangleID(triangleType, cellX, cellZ)
@@ -566,6 +574,42 @@ do
     end
     assert(not surface.IsRouteSegmentWalkable(context, west, routePoint(4, eastPiece)))
     assert(not surface.IsRouteSegmentWalkable(context, west, routePoint(4, eastPiece, eastPiece + 1)))
+end
+
+-- Linked surfaces touch wherever they hold neighboring samples, other than at link gaps. In cell 0 the ground holds the low half of
+-- the cell along X and a piece the high half, and their one link crosses at the far end of the line between them.
+do
+    local surface = support.upvalue(support.upvalue(library.FindPath, "FindPathCore"), "Surface")
+    local seam = makeTile(96, 1, { triangleID(0, 0, 0), triangleID(1, 0, 0), triangleID(2, 0, 0), triangleID(3, 0, 0) })
+    seam.groupExtras = record("22222222", 1, 0, 0, 0, 1, 0, 0, 0)
+    seam.groundMasks = string.char(255, 0):rep(16) .. string.char(255)
+    seam.layerMasks = string.char(0, 255):rep(16)
+    seam.layerCells, seam.layerPieces = record("22132", 0, 0, 1, 0, 2), record("2", 1)
+    -- The ground triangle at the low Z side ends at the diagonal, on sample 7 of row 0.
+    seam.layerLinks = record("121", 3, 4 * 8, 7) .. record("121", 4, 3 * 8, 8)
+    local tileIndex = seam.tileY * 64 + seam.tileX
+    local piece = surface.GetNodeLeafKey(tileIndex, 0, 0, 4)
+    local context = { tiles = { [tileIndex] = seam }, leaves = {}, paces = { 1, 1, 1 } }
+    local originX, originZ, step = seam.originX, seam.originZ, gridStep / 8
+    local function routePoint(sampleX, sampleZ, onSurface)
+        return { worldX = originZ + (sampleZ + 0.5) * step, worldY = originX + (sampleX + 0.5) * step, inSurface = onSurface, outSurface = onSurface }
+    end
+    local function isWalkable(from, to)
+        return (surface.IsRouteSegmentWalkable(context, from, to))
+    end
+    -- Off the link's own crossing, in both directions.
+    assert(isWalkable(routePoint(5, 1, 0), routePoint(12, 1.4, piece)) and isWalkable(routePoint(12, 1.4, piece), routePoint(5, 1, 0)))
+    -- The surfaces must be the ones held, and a crossing needs a link of the triangle it leaves.
+    assert(not isWalkable(routePoint(5, 1, 0), routePoint(12, 1.4, 0)) and not isWalkable(routePoint(5, 1, piece), routePoint(12, 1.4, piece)))
+    assert(not isWalkable(routePoint(5, 14, 0), routePoint(12, 14, piece)))
+    -- Not across a link gap, which only closes its own pair of samples.
+    seam.linkGaps = record("2112", 0, 16 + 7, 3, 4 * 8 + 1) .. record("2112", 0, 16 + 8, 4, 3 * 8 + 3)
+    assert(not isWalkable(routePoint(5, 1, 0), routePoint(12, 1, piece)) and not isWalkable(routePoint(12, 1, piece), routePoint(5, 1, 0)))
+    assert(isWalkable(routePoint(5, 2, 0), routePoint(12, 2, piece)) and isWalkable(routePoint(12, 2, piece), routePoint(5, 2, 0)))
+    -- The travel measured is the length walked, also when the ground alone fails first.
+    context.travel = { walked = 0, swum = 0, deep = 0, longestDeep = 0 }
+    assert(isWalkable(routePoint(5, 2, 0), routePoint(12, 2, piece)))
+    assert(math.abs(context.travel.walked - 7 * step) < 1e-6 and context.travel.swum == 0)
 end
 
 -- Water: a lake of cells 20 to 29 lies between two points on its west and east shores, centered on them or reaching far north.

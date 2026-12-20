@@ -19,6 +19,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     layerPieces = "eNpjZAAAAAQAAg==",
     layerMasks = "eNpjYGCoYPjZ8L+hviGdAQsAAHi+BNc=",
     layerLinks = "eNpjUGDwZ1ZgUGdhYLBnkWDQAAAKsQFB",
+    linkGaps = "eNp7Y8/HrMTwxl4CTEoxKwJJaRZpICnHIgMkNcCkGVjcHCwey8IEJOPAZC6DCpDMA5IAluQSDQ==",
     slides = "eNpjYMAGmBkkoPDL96ifLwTvsD/+9on3uX38bxmuyTfMGJ7zzr5xjvU7q8YDN4b7ojzPzv1+pjr5WR7zT9aGd7d+3JNk+Wb184yq9Y8qzvOywWz7WY4r5rCl/z6mOp+vXZCVb7ZaNSsr22Kz7dy8XOx2xd+UxGTCrr+VE2oOuy2gLBRcNl/QUSm5zJ7LUEqnov69gph73XQGYyWTNv+venIAon08pA==",
 })
 if not success then

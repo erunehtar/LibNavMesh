@@ -18,6 +18,7 @@
 #include <numbers>
 #include <optional>
 #include <queue>
+#include <set>
 #include <regex>
 #include <unordered_map>
 #include <sstream>
@@ -107,6 +108,7 @@ constexpr int kGroupExtraBytes = 16;
 constexpr int kLayerCellBytes = 10;
 constexpr int kLayerPieceBytes = 2;
 constexpr int kLayerLinkBytes = 4;
+constexpr int kLinkGapBytes = 6;
 constexpr std::uint32_t kNoSurfaceNode = 0xFFFFFFFFu;
 constexpr std::uint32_t kLinkPortalTileSlots = 1u << 18; // Links per tile: a link's portal key holds its index in 18 bits.
 constexpr int kSideX[4] = {1, 0, -1, 0}; // Cell sides: 0 is +X, 1 is +Z, 2 is -X and 3 is -Z; triangle type t faces side t.
@@ -1945,6 +1947,7 @@ struct SurfaceEncoding
     std::vector<std::uint8_t> moveClasses; // The movement class of every triangle slot.
     std::vector<LayerPiece> pieces;
     std::vector<LayerLink> links;
+    std::vector<LayerLink> linkGaps; // Where linked nodes hold neighboring samples too far apart in height; direction is always a side plus one.
     std::vector<std::uint8_t> seeded; // Per component: it holds the ground of a column without collision.
     std::vector<std::uint8_t> kept; // Per component: a path from such open ground reaches it.
     std::vector<std::uint8_t> borderGround; // Per component: it holds kept ground, reaches the border and is not seeded here.
@@ -3067,6 +3070,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         out.openSides.clear();
         out.pieces.clear();
         out.links.clear();
+        out.linkGaps.clear();
 
         // Ground masks: a cell needs one when a triangle it keeps is partly blocked. A triangle without a walkable sample
         // is carved. The search reaches a triangle only through its largest walkable piece; the others stay walkable.
@@ -3510,6 +3514,56 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         std::stable_sort(out.links.begin(), out.links.end(), [&](const LayerLink& a, const LayerLink& b) { return linkKey(a) < linkKey(b); });
         out.links.erase(std::unique(out.links.begin(), out.links.end(),
             [&](const LayerLink& a, const LayerLink& b) { return linkKey(a) == linkKey(b); }), out.links.end());
+
+        // Linked nodes touch wherever they hold neighboring samples, except where the step between their floors is too high. The
+        // ground counts whole here, as routes may walk all of a triangle.
+        const auto heldNode = [&](std::size_t column, const SurfaceFloor& floor)
+        {
+            const std::size_t sample = column / kRasterSide % kRasterPerCell * kRasterPerCell + column % kRasterPerCell;
+            return atTerrainLevel(column, floor.height) ? static_cast<std::uint32_t>(sampleTriangle[sample])
+                : static_cast<std::uint32_t>(kLayerNodeBase + pieceOfSpan[floor.id - static_cast<std::int32_t>(columnCount)]);
+        };
+        const auto addGap = [&](std::size_t column, const SurfaceFloor& floor, std::size_t neighbor, const SurfaceFloor& other, int side)
+        {
+            const int cell = static_cast<int>(cellOf(column));
+            LayerLink gap{cell, heldNode(column, floor), static_cast<std::uint8_t>(cell == static_cast<int>(cellOf(neighbor)) ? 0 : side + 1), false,
+                heldNode(neighbor, other), static_cast<std::uint8_t>(column / kRasterSide % kRasterPerCell * kRasterPerCell + column % kRasterPerCell)};
+            const auto found = std::lower_bound(out.links.begin(), out.links.end(), gap,
+                [&](const LayerLink& a, const LayerLink& b) { return linkKey(a) < linkKey(b); });
+            if (found != out.links.end() && linkKey(*found) == linkKey(gap))
+            {
+                gap.direction = static_cast<std::uint8_t>(side + 1);
+                out.linkGaps.push_back(gap);
+            }
+        };
+        for (std::size_t column = 0; column < columnCount; ++column)
+        {
+            for (int side = 0; side < 2; ++side)
+            {
+                if (side == 0 ? column % kRasterSide + 1 >= kRasterSide : column + kRasterSide >= columnCount)
+                {
+                    continue;
+                }
+                const std::size_t neighbor = side == 0 ? column + 1 : column + kRasterSide;
+                if (!layered[column] && !layered[neighbor])
+                {
+                    continue;
+                }
+                floorsOf(column, here);
+                floorsOf(neighbor, there);
+                for (const SurfaceFloor& floor : here)
+                {
+                    for (const SurfaceFloor& other : there)
+                    {
+                        if (std::abs(floor.height - other.height) > step)
+                        {
+                            addGap(column, floor, neighbor, other, side);
+                            addGap(neighbor, other, column, floor, side + 2);
+                        }
+                    }
+                }
+            }
+        }
         out.links.shrink_to_fit();
     };
 
@@ -4400,6 +4454,7 @@ struct CompiledTile
     std::vector<std::uint8_t> layerPieces;
     std::vector<std::uint8_t> layerMasks;
     std::vector<std::uint8_t> layerLinks;
+    std::vector<std::uint8_t> linkGaps;
     std::vector<Slide> slides; // Every slide that starts on the tile, until the graph keeps the useful ones.
     std::vector<std::uint8_t> slideData;
 
@@ -4590,13 +4645,14 @@ void WriteLuaFile(const fs::path& outputPath, const Options& options, const Comp
     {
         WriteByteString(output, "clusterGraph", tile.clusterGraph);
     }
-    const std::array<std::pair<const char*, const std::vector<std::uint8_t>*>, 7> surfaceFields = {{
+    const std::array<std::pair<const char*, const std::vector<std::uint8_t>*>, 8> surfaceFields = {{
         {"groupExtras", &tile.groupExtras},
         {"groundMasks", &tile.groundMasks},
         {"layerCells", &tile.layerCells},
         {"layerPieces", &tile.layerPieces},
         {"layerMasks", &tile.layerMasks},
         {"layerLinks", &tile.layerLinks},
+        {"linkGaps", &tile.linkGaps},
         {"slides", &tile.slideData},
     }};
     for (const auto& field : surfaceFields)
@@ -4694,6 +4750,7 @@ void JoinSurfaceTiles(std::vector<CompiledTile>& tiles)
             SurfaceEncoding& b = tiles[other].surfaceData;
             const SurfaceSeam& seamA = a.seams[side];
             const SurfaceSeam& seamB = b.seams[side + 2];
+            std::set<std::tuple<int, std::uint32_t, std::uint32_t>> linked; // Cell of a, then the nodes of a and b that links join.
             for (int k = 0; k < kRasterSide; ++k)
             {
                 const int cellA = side == 0 ? k / kRasterPerCell * kCellsPerAxis + kCellsPerAxis - 1
@@ -4753,6 +4810,32 @@ void JoinSurfaceTiles(std::vector<CompiledTile>& tiles)
                         static_cast<std::uint8_t>(EdgeSample(side, position))});
                     b.links.push_back({cellB, fb->node, static_cast<std::uint8_t>(side + 3), true, fa.node,
                         static_cast<std::uint8_t>(EdgeSample(side + 2, position))});
+                    linked.insert({cellA, fa.node, fb->node});
+                }
+            }
+
+            // Where the step between linked nodes is too high, as BuildSurfaces finds it within the tile.
+            for (int k = 0; k < kRasterSide; ++k)
+            {
+                const int cellA = side == 0 ? k / kRasterPerCell * kCellsPerAxis + kCellsPerAxis - 1
+                                            : (kCellsPerAxis - 1) * kCellsPerAxis + k / kRasterPerCell;
+                const int cellB = side == 0 ? k / kRasterPerCell * kCellsPerAxis : k / kRasterPerCell;
+                const int sampleA = EdgeSample(side, k % kRasterPerCell);
+                const int sampleB = EdgeSample(side + 2, k % kRasterPerCell);
+                for (std::uint32_t floorA = seamA.first[k]; floorA < seamA.first[k + 1]; ++floorA)
+                {
+                    const SeamFloor& fa = seamA.floors[floorA];
+                    const std::uint32_t nodeA = fa.level ? SampleTriangles()[sampleA] : fa.node;
+                    for (std::uint32_t floorB = seamB.first[k]; floorB < seamB.first[k + 1]; ++floorB)
+                    {
+                        const SeamFloor& fb = seamB.floors[floorB];
+                        const std::uint32_t nodeB = fb.level ? SampleTriangles()[sampleB] : fb.node;
+                        if (std::abs(fb.height - fa.height) > kStepHeight && linked.count({cellA, nodeA, nodeB}) > 0)
+                        {
+                            a.linkGaps.push_back({cellA, nodeA, static_cast<std::uint8_t>(side + 1), true, nodeB, static_cast<std::uint8_t>(sampleA)});
+                            b.linkGaps.push_back({cellB, nodeB, static_cast<std::uint8_t>(side + 3), true, nodeA, static_cast<std::uint8_t>(sampleB)});
+                        }
+                    }
                 }
             }
         }
@@ -4825,18 +4908,23 @@ void FinishSurfaceTile(CompiledTile& tile, const std::array<const SurfaceEncodin
         int target;
         int sample;
     };
-    std::vector<PackedLink> links;
-    for (const LayerLink& link : encoding.links)
+    const auto packLinks = [&](const std::vector<LayerLink>& all)
     {
-        const SurfaceEncoding* targetTile = link.crossTile ? neighbors[link.direction - 1] : &encoding;
-        const int source = link.source < kLayerNodeBase ? static_cast<int>(link.source) : encoding.pieceNode[link.source - kLayerNodeBase];
-        const int target = targetTile == nullptr ? -1
-            : link.target < kLayerNodeBase ? static_cast<int>(link.target) : targetTile->pieceNode[link.target - kLayerNodeBase];
-        if (source >= 0 && target >= 0)
+        std::vector<PackedLink> packed;
+        for (const LayerLink& link : all)
         {
-            links.push_back({link.cell, source, link.direction, target, link.sample});
+            const SurfaceEncoding* targetTile = link.crossTile ? neighbors[link.direction - 1] : &encoding;
+            const int source = link.source < kLayerNodeBase ? static_cast<int>(link.source) : encoding.pieceNode[link.source - kLayerNodeBase];
+            const int target = targetTile == nullptr ? -1
+                : link.target < kLayerNodeBase ? static_cast<int>(link.target) : targetTile->pieceNode[link.target - kLayerNodeBase];
+            if (source >= 0 && target >= 0)
+            {
+                packed.push_back({link.cell, source, link.direction, target, link.sample});
+            }
         }
-    }
+        return packed;
+    };
+    std::vector<PackedLink> links = packLinks(encoding.links);
     const auto key = [](const PackedLink& link)
     {
         return std::make_tuple(link.cell, link.source, link.direction, link.target);
@@ -4845,6 +4933,21 @@ void FinishSurfaceTile(CompiledTile& tile, const std::array<const SurfaceEncodin
     links.erase(std::unique(links.begin(), links.end(), [&](const PackedLink& a, const PackedLink& b) { return key(a) == key(b); }),
         links.end());
     stats.keptLinks = links.size();
+
+    // Link gaps by cell, for the runtime to find a cell's by bisection.
+    std::vector<PackedLink> gaps = packLinks(encoding.linkGaps);
+    const auto gapKey = [](const PackedLink& gap)
+    {
+        return std::make_tuple(gap.cell, gap.sample, gap.source, gap.direction, gap.target);
+    };
+    std::sort(gaps.begin(), gaps.end(), [&](const PackedLink& a, const PackedLink& b) { return gapKey(a) < gapKey(b); });
+    for (const PackedLink& gap : gaps)
+    {
+        PutUnsigned(tile.linkGaps, static_cast<std::uint32_t>(gap.cell), 2);
+        PutUnsigned(tile.linkGaps, static_cast<std::uint32_t>(gap.sample), 1);
+        PutUnsigned(tile.linkGaps, static_cast<std::uint32_t>(gap.source), 1);
+        PutUnsigned(tile.linkGaps, static_cast<std::uint32_t>(gap.direction | gap.target << 3), 2);
+    }
 
     std::vector<std::vector<std::size_t>> cellPieces(kTrianglesPerType);
     for (std::size_t piece = 0; piece < encoding.pieces.size(); ++piece)
@@ -5926,7 +6029,12 @@ struct PathPoint
     double worldY;
     int inPiece;
     int outPiece;
+    bool joins = false; // A link crossing within the path, which lies on both; the path's ends count only on the surface it has there.
 };
+constexpr int kGroundSurface = -1;
+constexpr int kNoSurface = -2;
+constexpr double kGroundLookBack = 1.5; // Samples before the end of the ground from which a segment is followed onto a layer piece.
+constexpr int kGroundLookAhead = 40; // Samples after that within which it must reach one.
 
 class MapGraphBuilder
 {
@@ -6915,7 +7023,8 @@ private:
     }
 
     // Visit the raster samples a segment passes, in order, with positions in samples and the fractions from and to; stop and
-    // return false when the visitor does. The visitor gets the sample and the side it was entered through, or -1 for the first.
+    // return false when the visitor does. The visitor gets the sample, the side it was entered through, or -1 for the first, and the
+    // fraction at which it was entered.
     template <typename Visitor>
     static bool WalkSamples(double x, double z, double slopeX, double slopeZ, double from, double to, Visitor visit)
     {
@@ -6927,7 +7036,7 @@ private:
         double nextX = slopeX > 0 ? from + (sampleX + 1 - x) / slopeX : slopeX < 0 ? from + (sampleX - x) / slopeX : kNever;
         double nextZ = slopeZ > 0 ? from + (sampleZ + 1 - z) / slopeZ : slopeZ < 0 ? from + (sampleZ - z) / slopeZ : kNever;
         int side = -1;
-        while (visit(sampleX, sampleZ, side))
+        while (visit(sampleX, sampleZ, side, from))
         {
             if (nextX >= to && nextZ >= to)
             {
@@ -6936,12 +7045,14 @@ private:
             if (nextX <= nextZ)
             {
                 sampleX += slopeX > 0 ? 1 : -1;
+                from = nextX;
                 nextX += 1.0 / std::abs(slopeX);
                 side = slopeX > 0 ? 0 : 2;
             }
             else
             {
                 sampleZ += slopeZ > 0 ? 1 : -1;
+                from = nextZ;
                 nextZ += 1.0 / std::abs(slopeZ);
                 side = slopeZ > 0 ? 1 : 3;
             }
@@ -6950,8 +7061,8 @@ private:
     }
 
     // Whether a straight segment on the ground is walkable, as the runtime's IsSegmentInteriorWalkable tests it, adding its length
-    // in each movement class to lengths.
-    bool IsGroundLineWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths) const
+    // in each movement class to lengths. blockedAt gets the fraction at which the leaf that blocks it begins.
+    bool IsGroundLineWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths, double* blockedAt = nullptr) const
     {
         const double deltaX = endX - startX;
         const double deltaY = endY - startY;
@@ -6964,13 +7075,21 @@ private:
         const double slopeX = deltaY / kGridStep; // Grid steps along exported X over the whole segment.
         const double slopeZ = deltaX / kGridStep;
         double progress = 0.0;
+        const auto refuse = [&]()
+        {
+            if (blockedAt != nullptr)
+            {
+                *blockedAt = progress;
+            }
+            return false;
+        };
         while (progress < 1.0 - probeStep)
         {
             const double probe = progress + probeStep;
             const GraphTileView* view = ViewAt(startX + probe * deltaX, startY + probe * deltaY);
             if (view == nullptr)
             {
-                return false;
+                return refuse();
             }
             constexpr double kGridLast = kCellsPerAxis * 2 - 1e-6;
             const double originX = (startY - view->tile->originX) / kGridStep; // The segment's start in this tile's grid.
@@ -7031,7 +7150,7 @@ private:
                     const int index = view->leafIndex[type * kTrianglesPerType + leafZ * kCellsPerAxis + leafX];
                     if (index < 0)
                     {
-                        return false;
+                        return refuse();
                     }
                     moveClass = leaves_[index].moveClass;
                 }
@@ -7043,13 +7162,13 @@ private:
             {
                 constexpr double kSamplesPerGridStep = kRasterPerCell / 2.0;
                 if (!WalkSamples((originX - leafX * 2) * kSamplesPerGridStep, (originZ - leafZ * 2) * kSamplesPerGridStep,
-                    slopeX * kSamplesPerGridStep, slopeZ * kSamplesPerGridStep, progress + probeStep, exit - probeStep, [&](int sampleX, int sampleZ, int)
+                    slopeX * kSamplesPerGridStep, slopeZ * kSamplesPerGridStep, progress + probeStep, exit - probeStep, [&](int sampleX, int sampleZ, int, double)
                 {
                     return sampleX < 0 || sampleX >= kRasterPerCell || sampleZ < 0 || sampleZ >= kRasterPerCell
                         || GroundHolds(*view, cell, sampleZ * kRasterPerCell + sampleX);
                 }))
                 {
-                    return false;
+                    return refuse();
                 }
             }
             progress = exit;
@@ -7095,80 +7214,241 @@ private:
             && IsGroundLineWalkable(startX - offsetX, startY - offsetY, endX - offsetX, endY - offsetY, unused);
     }
 
-    // Whether a straight segment stays on layer pieces joined by links, as the runtime's IsLayerSegmentWalkable tests it.
-    bool IsLayerSegmentWalkable(double startX, double startY, double endX, double endY, int startPiece, int endPiece) const
+    /// Where a segment is in the raster: a sample of a cell.
+    struct SampleSpot
+    {
+        const GraphTileView* view = nullptr;
+        int cell = 0;
+        int sample = 0;
+    };
+
+    // The spot of a sample counted from a tile's corner, continued across its edges; its view is null off the compiled map.
+    SampleSpot SpotOf(const CompiledTile& base, int sampleX, int sampleZ) const
+    {
+        const int wrappedX = (sampleX % kRasterSide + kRasterSide) % kRasterSide;
+        const int wrappedZ = (sampleZ % kRasterSide + kRasterSide) % kRasterSide;
+        return {View(base.tileY - (sampleX - wrappedX) / kRasterSide, base.tileX - (sampleZ - wrappedZ) / kRasterSide),
+            wrappedZ / kRasterPerCell * kCellsPerAxis + wrappedX / kRasterPerCell,
+            wrappedZ % kRasterPerCell * kRasterPerCell + wrappedX % kRasterPerCell};
+    }
+
+    // Whether a player can stand on the ground at a spot, as the runtime's GroundHas tests it.
+    static bool IsGroundAt(const SampleSpot& spot)
+    {
+        return (spot.view->levels[spot.cell] > 0 || spot.view->leafIndex[SampleTriangles()[spot.sample] * kTrianglesPerType + spot.cell] >= 0)
+            && GroundHolds(*spot.view, spot.cell, spot.sample);
+    }
+
+    // Whether two linked nodes do not touch at a sample, as the runtime's IsLinkGap tests it.
+    static bool IsLinkGap(const CompiledTile& tile, int cell, int sample, int side, int source, int target)
+    {
+        std::size_t low = 0;
+        std::size_t high = tile.linkGaps.size() / kLinkGapBytes;
+        while (low < high)
+        {
+            const std::size_t middle = (low + high) / 2;
+            (ReadU16(tile.linkGaps, middle * kLinkGapBytes) < cell ? low : high) = ReadU16(tile.linkGaps, middle * kLinkGapBytes) < cell ? middle + 1 : middle;
+        }
+        for (std::size_t offset = low * kLinkGapBytes; offset < tile.linkGaps.size() && ReadU16(tile.linkGaps, offset) == cell; offset += kLinkGapBytes)
+        {
+            if (tile.linkGaps[offset + 2] == sample && tile.linkGaps[offset + 3] == source
+                && ReadU16(tile.linkGaps, offset + 4) == (side + 1 | target << 3))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The node a player steps onto from one spot to the next where that is another one than the node left, or -1 when the two do
+    // not touch there, as the runtime's FindContact finds it. A layer piece is returned as its leaf in pieceLeaf.
+    static int FindContact(const SampleSpot& from, int node, int side, bool leavesCell, const SampleSpot& to, int& pieceLeaf)
+    {
+        const std::int32_t record = from.view->layerCell[from.cell];
+        if (record < 0)
+        {
+            return -1;
+        }
+        const CompiledTile& tile = *from.view->tile;
+        const std::size_t at = static_cast<std::size_t>(record);
+        const std::uint32_t firstLink = tile.layerCells[at + 5] | tile.layerCells[at + 6] << 8 | tile.layerCells[at + 7] << 16;
+        const int linkCount = ReadU16(tile.layerCells, at + 8);
+        const int direction = leavesCell ? side + 1 : 0;
+        for (int index = 0; index < linkCount; ++index)
+        {
+            const std::size_t offset = static_cast<std::size_t>(firstLink + static_cast<std::uint32_t>(index)) * kLayerLinkBytes;
+            const int packed = ReadU16(tile.layerLinks, offset + 1);
+            if (tile.layerLinks[offset] != node || (packed & 7) != direction)
+            {
+                continue;
+            }
+            const int target = packed >> 3;
+            bool held = false;
+            if (target < kLayerNodeBase)
+            {
+                held = SampleTriangles()[to.sample] == target && IsGroundAt(to);
+            }
+            else if (pieceLeaf = LeafOfNode(*to.view, to.cell, target); pieceLeaf >= 0)
+            {
+                held = PieceHoldsAt(to, target);
+            }
+            if (held && !IsLinkGap(tile, from.cell, from.sample, side, node, target))
+            {
+                return target;
+            }
+        }
+        return -1;
+    }
+
+    static bool PieceHoldsAt(const SampleSpot& spot, int node)
+    {
+        GraphLeaf piece{};
+        piece.cell = spot.cell;
+        piece.node = node;
+        return PieceHolds(*spot.view, piece, spot.sample);
+    }
+
+    // Whether a straight segment can be walked over the ground and layer pieces, as the runtime's IsMixedSegmentWalkable tests it,
+    // adding its length in each movement class to lengths. Surfaces are a layer piece's leaf, or kGroundSurface.
+    bool IsMixedSegmentWalkable(double startX, double startY, double endX, double endY, int startSurface, int endSurface, int otherEndSurface,
+        MoveLengths& lengths) const
     {
         const double deltaX = endX - startX;
         const double deltaY = endY - startY;
         const double length = std::sqrt(deltaX * deltaX + deltaY * deltaY);
         if (length < kWalkProbe)
         {
-            return startPiece == endPiece;
+            return startSurface == endSurface || startSurface == otherEndSurface;
         }
-        int current = startPiece;
-        const CompiledTile& base = *views_[leaves_[startPiece].tile].tile;
-        const double skip = std::min(0.5, kWalkProbe / length); // A link crossing on a seam can lie a hair inside the neighboring raster.
-        const bool walkable = WalkSamples((startY - base.originX) / kRasterStep, (startX - base.originZ) / kRasterStep, deltaY / kRasterStep,
-            deltaX / kRasterStep, skip, 1.0 - skip, [&](int sampleX, int sampleZ, int side)
+        const GraphTileView* startView = startSurface == kGroundSurface ? ViewAt(startX, startY) : &views_[leaves_[startSurface].tile];
+        if (startView == nullptr)
         {
-            // Samples continue across the start tile's edges.
-            const int wrappedX = (sampleX % kRasterSide + kRasterSide) % kRasterSide;
-            const int wrappedZ = (sampleZ % kRasterSide + kRasterSide) % kRasterSide;
-            const int cell = wrappedZ / kRasterPerCell * kCellsPerAxis + wrappedX / kRasterPerCell;
-            const int sample = wrappedZ % kRasterPerCell * kRasterPerCell + wrappedX % kRasterPerCell;
-            const GraphLeaf& leaf = leaves_[current];
-            const GraphTileView& view = views_[leaf.tile];
-            const bool entersCell = side >= 0 && (side % 2 == 0 ? wrappedX % kRasterPerCell == (side == 0 ? 0 : kRasterPerCell - 1)
-                : wrappedZ % kRasterPerCell == (side == 1 ? 0 : kRasterPerCell - 1));
-            if (!entersCell)
+            return false;
+        }
+        const CompiledTile& base = *startView->tile;
+        const double skip = std::min(0.5, kBoundaryTolerance / length); // A link crossing on a seam can lie a hair inside the neighboring raster.
+        int surface = startSurface;
+        int node = surface == kGroundSurface ? -1 : leaves_[surface].node;
+        double groundStart = 0.0;
+        double layerShare = 1.0; // Fraction of the segment off those runs.
+        std::vector<std::pair<double, double>> runs; // Start and end of each run on the ground, as fractions of the segment.
+        while (true)
+        {
+            double from = skip;
+            if (node < 0)
             {
-                return cell == leaf.cell && PieceHolds(view, leaf, sample);
+                // Follow the ground to where it ends, then sample by sample from a little before, to see whether a piece goes on there.
+                MoveLengths unused{};
+                double blockedAt = 0.0;
+                if (IsGroundLineWalkable(startX + groundStart * deltaX, startY + groundStart * deltaY, endX, endY, unused, &blockedAt))
+                {
+                    runs.push_back({groundStart, 1.0});
+                    break;
+                }
+                from = std::max(groundStart > skip ? groundStart + kWalkProbe / length : skip,
+                    groundStart + blockedAt * (1.0 - groundStart) - kGroundLookBack * kRasterStep / length);
             }
-
-            const CompiledTile& tile = *view.tile;
-            const std::size_t record = static_cast<std::size_t>(view.layerCell[leaf.cell]);
-            const std::uint32_t firstLink = tile.layerCells[record + 5] | tile.layerCells[record + 6] << 8 | tile.layerCells[record + 7] << 16;
-            const int linkCount = ReadU16(tile.layerCells, record + 8);
-            int targetCell = 0;
-            const GraphTileView* target = LinkTarget(view, leaf.cell, side + 1, targetCell);
-            if (target == nullptr)
+            SampleSpot last;
+            int steps = 0;
+            bool switched = false;
+            const bool walked = WalkSamples((startY - base.originX) / kRasterStep, (startX - base.originZ) / kRasterStep, deltaY / kRasterStep,
+                deltaX / kRasterStep, from, 1.0 - skip, [&](int sampleX, int sampleZ, int side, double progress)
+            {
+                const SampleSpot spot = SpotOf(base, sampleX, sampleZ);
+                if (spot.view == nullptr)
+                {
+                    return false;
+                }
+                const SampleSpot before = last;
+                last = spot;
+                if (side < 0)
+                {
+                    return node < 0 ? IsGroundAt(spot) : spot.view == startView && spot.cell == leaves_[surface].cell && PieceHoldsAt(spot, node);
+                }
+                const bool leavesCell = spot.cell != before.cell || spot.view != before.view;
+                if (node < 0 ? IsGroundAt(spot) : !leavesCell && PieceHoldsAt(spot, node))
+                {
+                    return node >= 0 || ++steps <= kGroundLookAhead;
+                }
+                int pieceLeaf = -1;
+                const int target = FindContact(before, node < 0 ? SampleTriangles()[before.sample] : node, side, leavesCell, spot, pieceLeaf);
+                if (target < 0)
+                {
+                    return false;
+                }
+                if (node < 0)
+                {
+                    if (target < kLayerNodeBase)
+                    {
+                        return false;
+                    }
+                    runs.push_back({groundStart, progress});
+                }
+                else if (target < kLayerNodeBase)
+                {
+                    groundStart = progress;
+                    node = -1;
+                    surface = kGroundSurface;
+                    switched = true;
+                    return false;
+                }
+                node = target;
+                surface = pieceLeaf;
+                return true;
+            });
+            if (switched)
+            {
+                continue;
+            }
+            if (!walked || node < 0)
             {
                 return false;
             }
-            for (int index = 0; index < linkCount; ++index)
-            {
-                const std::size_t offset = static_cast<std::size_t>(firstLink + static_cast<std::uint32_t>(index)) * kLayerLinkBytes;
-                const int packed = ReadU16(tile.layerLinks, offset + 1);
-                if (tile.layerLinks[offset] != leaf.node || (packed & 7) != side + 1 || packed >> 3 < kLayerNodeBase)
-                {
-                    continue;
-                }
-                const int next = LeafOfNode(*target, targetCell, packed >> 3);
-                if (next >= 0 && PieceHolds(*target, leaves_[next], sample))
-                {
-                    current = next;
-                    return true;
-                }
-            }
+            break;
+        }
+        if (surface != endSurface && surface != otherEndSurface)
+        {
             return false;
-        });
-        return walkable && current == endPiece;
+        }
+        // Each run on the ground is checked as any segment on it.
+        MoveLengths total{};
+        for (const auto& [from, to] : runs)
+        {
+            layerShare -= to - from;
+            if (!IsGroundSegmentWalkable(startX + from * deltaX, startY + from * deltaY, startX + to * deltaX, startY + to * deltaY, total))
+            {
+                return false;
+            }
+        }
+        total[0] += std::max(0.0, layerShare) * length;
+        for (int kind = 0; kind < kMoveClassCount; ++kind)
+        {
+            lengths[kind] += total[kind];
+        }
+        return true;
     }
 
-    // Whether a path can go straight between two of its points, adding its length in each movement class to lengths.
+    // Whether a path can go straight between two of its points, as the runtime's IsRouteSegmentWalkable tests it, adding its length in
+    // each movement class to lengths. A link crossing lies on both its surfaces, so the path may pass it on either.
     bool IsPathSegmentWalkable(const PathPoint& from, const PathPoint& to, MoveLengths& lengths) const
     {
-        if (from.outPiece < 0 && to.inPiece < 0)
+        const int otherStart = from.joins ? from.inPiece : kNoSurface;
+        const int otherEnd = to.joins ? to.outPiece : kNoSurface;
+        if ((from.outPiece == kGroundSurface || otherStart == kGroundSurface) && (to.inPiece == kGroundSurface || otherEnd == kGroundSurface))
         {
-            return IsGroundSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, lengths);
+            MoveLengths ground{};
+            if (IsGroundSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, ground))
+            {
+                for (int kind = 0; kind < kMoveClassCount; ++kind)
+                {
+                    lengths[kind] += ground[kind];
+                }
+                return true;
+            }
         }
-        if (from.outPiece < 0 || to.inPiece < 0
-            || !IsLayerSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, from.outPiece, to.inPiece))
-        {
-            return false;
-        }
-        lengths[0] += std::hypot(to.worldX - from.worldX, to.worldY - from.worldY);
-        return true;
+        return IsMixedSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, from.outPiece, to.inPiece, otherEnd, lengths)
+            || (otherStart != kNoSurface
+                && IsMixedSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, otherStart, to.inPiece, otherEnd, lengths));
     }
 
     // Where a route crosses a portal: its midpoint, or on a side of a masked cell, the nearest place to it that both cells' masks hold.
@@ -7384,7 +7664,7 @@ private:
                     }
                     else
                     {
-                        points.push_back({crossings[node].first, crossings[node].second, piece, leavingPiece});
+                        points.push_back({crossings[node].first, crossings[node].second, piece, leavingPiece, node != reached && piece != leavingPiece});
                     }
                     leavingPiece = piece;
                     MoveLengths hop{};
@@ -8052,7 +8332,7 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
     std::size_t layerCells = 0;
     std::size_t groundRecords = 0;
     std::size_t layerMaskRecords = 0;
-    std::array<std::size_t, 8> bytes{};
+    std::array<std::size_t, 9> bytes{};
     for (const CompiledTile& tile : tiles)
     {
         const TileSurfaces& surfaces = tile.surfaces;
@@ -8079,6 +8359,7 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         bytes[5] += tile.layerPieces.size();
         bytes[6] += tile.layerMasks.size();
         bytes[7] += tile.layerLinks.size();
+        bytes[8] += tile.linkGaps.size();
     }
     if (pieces == 0 && masked == 0)
     {
@@ -8091,8 +8372,8 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         << " floor connections within tiles dropped, their crossing outside the ground triangle), " << layerCells << " layer cells, " << extended << " extended groups\n";
     std::cout << "Steep triangles under floors of placed objects: " << covered << " coded walkable, " << coveredSteep
         << " kept steep under a steep or uneven floor, " << partlyCovered << " kept steep as only partly covered\n";
-    const std::array<const char*, 8> names = {
-        "cellMap", "fineTriangles", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks"};
+    const std::array<const char*, 9> names = {
+        "cellMap", "fineTriangles", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "linkGaps"};
     std::cout << "Surface format bytes:";
     for (std::size_t field = 0; field < names.size(); ++field)
     {
