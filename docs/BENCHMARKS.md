@@ -162,3 +162,35 @@ Two changes against small left and right kinks. A segment may step between the g
 - **Searches allocate 1 to 7% less.**
 - **Footprint and disk grow by up to 2%,** the price of `linkGaps`: 499 bytes per tile on Azeroth and 1,299 on Kalimdor.
 - **In game,** stormwind-blackrock takes 593 ms (median of 12, slowest 612), stratholme-thandol 861 ms (slowest 895) and plaguelands-stranglethorn 2,709 ms (slowest 2,825), against 424, 671 and 2,903 ms in the [reference](#in-game-reference-2026-12-18), which predates the clearance.
+
+## Search Speed Baseline (2026-12-20)
+
+The starting point of the work on search speed, with the library and data of the [straighter corners](#straighter-corners-2026-12-20); nothing changed. Desktop Lua 5.1; each time is the median of the medians of eight rounds of `measure.lua`, with the range in parentheses:
+
+| Axis | Baseline |
+| --- | --- |
+| stormwind-blackrock, 59 points | 335 ms (313 to 374), 18.20 MiB |
+| stratholme-thandol, 164 points | 476 ms (446 to 520), 26.35 MiB |
+| plaguelands-stranglethorn, 398 points | 1,547 ms (1,447 to 1,705), 77.33 MiB |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 62.2 / 79.0 / 2.9 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 32.2 / 40.5 / 1.3 MiB |
+| Disk, all data | 74.0 MiB |
+
+Where the instructions go, by [`profile.lua`](PATH_SEARCH_OPTIMIZATION.md#measuring), as a share of each query's Lua instructions:
+
+| Phase | stormwind-blackrock (76.7 M) | stratholme-thandol (112.2 M) | plaguelands-stranglethorn (347.4 M) |
+| --- | --- | --- | --- |
+| Pulling tight | 32% | 28% | 27% |
+| Exhaustive smoothing | 18% | 23% | 20% |
+| Cluster search | 16% | 9% | 18% |
+| Hop portal searches | 14% | 15% | 14% |
+| Assembly | 8% | 11% | 10% |
+| Greedy smoothing | 5% | 7% | 8% |
+| Endpoint floods | 4% | 3% | 1% |
+| Verification and the rest | 3% | 3% | 3% |
+
+- **Segment tests are 57 to 62% of all instructions,** run by pulling tight, both smoothing passes, assembly and verification.
+- **Most memory goes to the searches and assembly:** on plaguelands-stranglethorn, the hop portal searches allocate 28.5 MiB, the cluster search 20.4 MiB and assembly 14.6 MiB.
+- **Routes shrink a lot after the search:** on stormwind-blackrock, 1,282 search nodes become 1,541 assembled points, then 88, 63 and 59 after the two smoothing passes and pulling tight.
+- **Route quality,** by `quality.lua` over the 12,770 queries in `tools/benchmarks/queries/`: one query has no route, and there are 9,013 small kinks other than at slides.
+- Not measured in game; the figures there are those of the [straighter corners](#straighter-corners-2026-12-20).
