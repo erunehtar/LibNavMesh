@@ -76,7 +76,7 @@ constexpr std::uint8_t kMixedCellClass = 255; // The class of a cell whose trian
 constexpr std::uint8_t kTriangleSteep = 4; // Steep ground, which a player only slides down; the compiler's own code, written as absent.
 
 // Placed-object collision and player movement. The player's collision radius and height are read per version from the export's DB2 tables
-// (ReadPlayerSize); the values below are not in client data. Sources are recorded in docs/player-movement.md.
+// (ReadPlayerSize); the values below are not in client data. Sources are recorded in docs/PLAYER_MOVEMENT.md.
 constexpr double kSwimDepth = 1.52; // Yards of water at which a player starts to swim; shallower water is walked through like dry ground.
 constexpr double kStepHeight = 1.15; // Yards a player walks up without jumping: between the highest rise walked in game (1.134) and the lowest blocked (1.169).
 constexpr int kRasterPerCell = 16; // Raster samples per cell side: kGridStep / 8, about 0.26 yd.
@@ -90,7 +90,7 @@ constexpr unsigned long kPlayerRaceFlagMask = 0x600000;
 constexpr double kCoveringFloorTolerance = 0.01; // Yards a floor must lie above the terrain to cover it, beyond height rounding.
 constexpr double kWalkableSlopeDegrees = 50.0; // A player walks up slopes under this; terrain at or over it is coded steep.
 
-// Walkable surfaces (docs/world-features.md#step-1-walkable-surfaces): a column heightfield on the collision raster.
+// Walkable surfaces (docs/WORLD_FEATURES.md#step-1-walkable-surfaces): a column heightfield on the collision raster.
 constexpr int kSurfaceFloorBuckets = 5; // Columns are counted by walkable floors: none, one, two, three, and more.
 constexpr std::uint8_t kSpanWalkableTop = 1; // The top surface is terrain or slopes under kWalkableSlopeDegrees.
 constexpr std::uint8_t kSpanBlockedTop = 2; // Collision within the player's radius reaches the band above the top.
@@ -174,7 +174,7 @@ constexpr int kLinkPortalSide = 3; // Side under which a leaf lists its link por
 constexpr int kSlideOutSide = 4; // Side under which a leaf lists the slides that start on it.
 constexpr int kSlideInSide = 5; // Side under which a leaf lists the slides that land on it.
 
-// Slides: ways down steep ground, each traced from a gentle edge to the first gentle ground below (see docs/navmesh-compiler.md#slides).
+// Slides: ways down steep ground, each traced from a gentle edge to the first gentle ground below (see docs/NAVMESH_COMPILER.md#slides).
 constexpr int kFallTierCount = 4;
 constexpr std::array<double, kFallTierCount> kFallTiers = {13.0, 30.0, 65.0, 82.0}; // Fall heights the graph is built for; a slide belongs to the first above its drop.
 constexpr int kSlideBytes = 6;
@@ -1844,7 +1844,7 @@ void WriteRasterBitmap(const fs::path& path, double originX, double originZ, con
 }
 
 //----------------------------------------------------------------------------------------------------------------------
-// Walkable surfaces (docs/world-features.md#step-1-walkable-surfaces).
+// Walkable surfaces (docs/WORLD_FEATURES.md#step-1-walkable-surfaces).
 //
 // Terrain and every placed collision mesh are rasterized together into the columns of the raster. Each column holds
 // the solid spans its meshes occupy, merged where they overlap; the terrain adds a span of zero thickness at the sample's
@@ -2078,7 +2078,7 @@ bool TriangleGradient(const std::vector<std::uint8_t>& heightBytes, double heigh
     int cellX, int cellZ, int size, int type, double& gradientX, double& gradientZ);
 
 // Build a tile's column heightfield, keep its walkable floors, connect them and write any debug output, and
-// derive the tile's ground masks, layer pieces, links and seams (see docs/navmesh-compiler.md#surface-fields). Ground
+// derive the tile's ground masks, layer pieces, links and seams (see docs/NAVMESH_COMPILER.md#surface-fields). Ground
 // that no step-height path joins to open ground is culled, unless it reaches the tile's border; cull names the border
 // components, by number, that the joined map found unreached, for a second compile of the tile. Water deep
 // enough to swim replaces the terrain as its column's base floor, at the height of a swimmer's feet: the surface minus the
@@ -2480,7 +2480,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     // The floor of a neighboring column a floor connects to, or -1: the one within step height. At most one can be, given the
     // headroom. Terrain-level floors farther apart are not joined: across a near-vertical face of the raster, a player can at
     // most drop, and joining them would connect pockets sealed inside models to the open ground (see
-    // docs/world-features.md#sealed-ground).
+    // docs/WORLD_FEATURES.md#sealed-ground).
     const auto matchFloor = [&](const std::vector<SurfaceFloor>& floors, float height)
     {
         for (std::size_t index = 0; index < floors.size(); ++index)
@@ -4203,7 +4203,7 @@ struct TileLiquids
 };
 
 // Read the liquid types. A type is a hazard when its name contains Magma or Lava or it applies a spell; no other column
-// separates lava from the harmless fel and tar liquids (see docs/world-features.md#inputs-found).
+// separates lava from the harmless fel and tar liquids (see docs/WORLD_FEATURES.md#inputs-found).
 LiquidRules LoadLiquidRules(const fs::path& versionRoot)
 {
     const CsvTable table = ReadCsv(versionRoot / "LiquidType-enUS.csv");
@@ -4892,7 +4892,7 @@ void JoinSurfaceTiles(std::vector<CompiledTile>& tiles)
 }
 
 // Finish a tile once tiles are joined: code its triangles, keeping cells with surface data fine,
-// and pack the surface fields (see docs/navmesh-compiler.md#surface-fields). Neighbors are by side, or null.
+// and pack the surface fields (see docs/NAVMESH_COMPILER.md#surface-fields). Neighbors are by side, or null.
 void FinishSurfaceTile(CompiledTile& tile, const std::array<const SurfaceEncoding*, 4>& neighbors)
 {
     SurfaceEncoding& encoding = tile.surfaceData;
@@ -5162,7 +5162,7 @@ std::vector<std::vector<std::int32_t>> FindUnreachedBorderGround(const std::vect
 }
 
 /// Traces the slides of a map. A player on steep ground follows the steepest line down, without control, until the ground is
-/// under kWalkableSlopeDegrees again, and the whole way down counts as one fall (see docs/player-movement.md#sliding).
+/// under kWalkableSlopeDegrees again, and the whole way down counts as one fall (see docs/PLAYER_MOVEMENT.md#sliding).
 class SlideTracer
 {
 public:

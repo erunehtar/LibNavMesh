@@ -1,6 +1,6 @@
 # World Features
 
-How the compiled data models the parts of the world beyond bare terrain: placed objects and their floors, water, and what is still planned, with the decisions behind each. The byte layouts are in [navmesh-compiler.md](navmesh-compiler.md#current-tile-schema), the search in [path-search.md](path-search.md), the terms in the [glossary](glossary.md). Measurements of earlier stages are in the Git history of this file.
+How the compiled data models the parts of the world beyond bare terrain: placed objects and their floors, water, and what is still planned, with the decisions behind each. The byte layouts are in [NAVMESH_COMPILER.md](NAVMESH_COMPILER.md#current-tile-schema), the search in [PATH_SEARCH.md](PATH_SEARCH.md), the terms in the [glossary](GLOSSARY.md). Measurements of earlier stages are in the Git history of this file.
 
 ## Order
 
@@ -10,7 +10,7 @@ How the compiled data models the parts of the world beyond bare terrain: placed 
 
 [Jumps and drops](#jumps-and-drops) are not numbered: they build on steps 1 and 2 and can come before or after step 3.
 
-Correctness comes first and search speed is tuned afterward (user, 2026-12-14). Every change is measured before and after on the four axes of [AGENTS.md](../AGENTS.md#performance-measurements), with the disk and memory cost recorded in the [field budget](navmesh-compiler.md#field-budget). Agents do not bump the schema, LibStub or TOC versions; nothing has been released, so the format changes in place at schema version 1 and the user decides when that ends.
+Correctness comes first and search speed is tuned afterward (user, 2026-12-14). Every change is measured before and after on the four axes of [AGENTS.md](../AGENTS.md#performance-measurements), with the disk and memory cost recorded in the [field budget](NAVMESH_COMPILER.md#field-budget). Agents do not bump the schema, LibStub or TOC versions; nothing has been released, so the format changes in place at schema version 1 and the user decides when that ends.
 
 ## Step 1: Walkable Surfaces
 
@@ -18,7 +18,7 @@ The compiler builds a column heightfield per tile: terrain and every placed obje
 
 Rules:
 
-- **A floor is walkable** when its surface slopes under 50°, it has the player's height of headroom up to the next surface, and no collision within the player's radius reaches into the band from step height to player height above it. The radius test is exact per sample rather than an erosion of the raster, which would move walls by up to a sample. A player can stand at a ledge, so drops block nothing. The values are in [player-movement.md](player-movement.md).
+- **A floor is walkable** when its surface slopes under 50°, it has the player's height of headroom up to the next surface, and no collision within the player's radius reaches into the band from step height to player height above it. The radius test is exact per sample rather than an erosion of the raster, which would move walls by up to a sample. A player can stand at a ledge, so drops block nothing. The values are in [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md).
 - **Routes keep clear where there is room.** Floors within twice the player's radius of collision, or at a ledge of a placed object, are dropped unless the floors around them need them to connect (see [Clearance](#clearance)).
 - **Terrain is a surface, not a solid,** so a cave or a buried interior under it keeps its headroom. Overlapping collision merges, so a rock embedded in the ground replaces the ground with its own top. Terrain counts as collision only for floors away from terrain level, such as a deck against a hillside.
 - **Merged tops keep the flags of every surface within step height of the highest,** as in Recast, so a steep edge does not hide the deck or tread it borders.
@@ -34,7 +34,7 @@ The shortest route touches every corner it turns, and at exactly the player's ra
 
 - **Peeling.** The floors without full clearance are removed from the outside in, each only if its neighbors stay connected without it. A narrow passage is thus left as a line of samples, and gets the floors beside it back. A floor more than 4 samples from any with full clearance stays, so narrow dead ends do too.
 - **Ledges.** A floor of a placed object beside a drop is peeled in the same way, by one sample.
-- **Steep terrain is left alone.** Nobody walks on it, and a [slide](path-search.md#slides) needs only the player's radius. The floors along its edge stay, because slides start and land there.
+- **Steep terrain is left alone.** Nobody walks on it, and a [slide](PATH_SEARCH.md#slides) needs only the player's radius. The floors along its edge stay, because slides start and land there.
 - **Tile borders are left alone,** so that tiles still join the same, and a route may pass closer to an object there.
 - **Connections are checked in the encoding too.** It holds one piece of ground per triangle and nothing through the corner of a cell, so a line of samples can connect on the raster but not in the data. The compiler encodes each tile without and with the clearance, and where two triangles or pieces that connected no longer do within a few steps, the cells between them keep all their floors. That is about 37 cells per tile on Azeroth.
 
@@ -50,7 +50,7 @@ A roofed pocket that a player could only drop into is dropped too, since no walk
 
 ### Slides
 
-Ground of 50 degrees or more cannot be walked in any direction. A player who steps onto it [slides](player-movement.md#sliding) down the steepest line, without control, and the whole way is one fall. The search once walked down and across such ground as if it were gentle, so routes led over deadly cliffs. Now steep ground is absent from the data, and the useful ways down it are stored as one-way slides with the height of the fall. Decided by the user (2026-12-18): the data keeps every fall a player can survive, and each query chooses its limit.
+Ground of 50 degrees or more cannot be walked in any direction. A player who steps onto it [slides](PLAYER_MOVEMENT.md#sliding) down the steepest line, without control, and the whole way is one fall. The search once walked down and across such ground as if it were gentle, so routes led over deadly cliffs. Now steep ground is absent from the data, and the useful ways down it are stored as one-way slides with the height of the fall. Decided by the user (2026-12-18): the data keeps every fall a player can survive, and each query chooses its limit.
 
 - **Tracing.** From every edge where gentle ground meets a steep triangle that falls away from it, the compiler follows the steepest line down the terrain, in steps of 0.05 yd, to the first gentle ground. It does so from five points along the edge, since a player does not leave it at an exact spot, and keeps the slide only if all five land within 5 yd of the middle one. The largest of the five drops counts.
 - **Refused** are slides that drop 82 yd or more, which nobody survives, that meet an obstacle or a hole in the terrain, or that get stuck in a steep pit.
@@ -126,7 +126,7 @@ Routes that swim take 0.5 to 1.0% longer than the best one in the mean, and 13% 
 
 ### Straightened Lengths
 
-A path between portal midpoints zigzags, by 4% over open water and 7% over broken ground, so the search once preferred the slower of two routes. The compiler therefore straightens the path of every entrance pair as the runtime's `SmoothPath` does, with the same tests, and stores the length of the result; the search's estimate exceeds the finished route by about 1%. The compiler's segment test must stay as strict as the runtime's `IsSegmentWalkable`, including the checks on both sides of a cell line and of a diagonal: without them it stored lines that the runtime refuses, and routes curled.
+A path between portal midpoints zigzags, by 4% over open water and 7% over broken ground, so the search once preferred the slower of two routes. The compiler therefore straightens the path of every entrance pair with the same two passes and tests as the runtime's smoothing, and stores the length of the result. It does not [pull corners tight](PATH_SEARCH.md#smoothing-and-verification) as the runtime does afterward, so the stored length can exceed the finished route slightly. The compiler's segment test must stay as strict as the runtime's `IsSegmentWalkable`, including the checks on both sides of a cell line and of a diagonal: without them it stored lines that the runtime refuses, and routes curled.
 
 Edges are dropped when a route through another entrance is at most 1 yd plus 1% longer. Over 257 random routes that leaves a mean excess time of 0.26%; 2 yd plus 3% left 0.52% for a third less data, and 0.5 yd plus 0.5% left 0.22% for a quarter more.
 
@@ -140,18 +140,18 @@ Lava is compiled as blocking (decided 2026-12-13). Making it a choice per query 
 
 Players can jump over low, thin obstacles such as fences, jump up ledges and oversized stairs that are too high to walk up, and drop down from any height, taking fall damage past some height. Drops down steep terrain are done, as [slides](#slides). A route that uses these is shorter, and without them some places are unreachable on the data even though players reach them easily.
 
-The rules are in [player-movement.md](player-movement.md#rules), with the measured and reference values for jump height, reach and fall damage. What the implementation can build on:
+The rules are in [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#rules), with the measured and reference values for jump height, reach and fall damage. What the implementation can build on:
 
 - **The search already handles one-way falls:** a drop off a ledge can be stored as a slide is, with its height, and falls under the same limit; a jumpable obstacle could be a cell class that a segment may cross only if its length through such cells fits in a jump.
 - **The heightfield holds the heights these rules need:** obstacle tops above the floors on either side, and the difference between neighboring floors. Tiles store no heights, so the compiler has to derive the links.
 - **Jumps and drops should cost more time** than walking the same distance, so that routes do not use them for trivial gains.
 - **Route consumers may want jump and drop waypoints marked,** so that a guide can tell the player to jump.
 
-Jumps that rely on movement exploits, such as climbing steep slopes by repeated jumping, are out of scope. Values still to measure are listed in [player-movement.md](player-movement.md#still-to-measure).
+Jumps that rely on movement exploits, such as climbing steep slopes by repeated jumping, are out of scope. Values still to measure are listed in [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#still-to-measure).
 
 ## Step 3: Off-Mesh Links
 
-Flight paths need the `TaxiNodes`, `TaxiPath` and `TaxiPathNode` DB2 tables, which the [export](README.md#re-exporting-the-source-data) includes but the compiler does not read yet.
+Flight paths need the `TaxiNodes`, `TaxiPath` and `TaxiPathNode` DB2 tables, which the [export](EXPORTED_ASSETS.md#re-exporting-the-source-data) includes but the compiler does not read yet.
 
 Each flight master becomes a link between the leaves at its position, with an edge per `TaxiPath` route. Flight time is not stored in the data and speed varies along a flight; a model fitted from logged flights, for example a fixed takeoff and landing overhead plus the flown length from `TaxiPathNode` over a cruise speed, or a cost per path segment if speed follows segment length, may avoid measuring every route. Which flight paths a character knows is only visible in game while the flight map is open, so the runtime needs the caller or a recorder to supply the usable nodes. Faction comes from the node data.
 

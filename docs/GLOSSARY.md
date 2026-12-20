@@ -1,6 +1,6 @@
 # Navigation Glossary
 
-Terms used by the navmesh compiler, the generated tile data and the path search. Exported asset terms (ADT, WMO, doodad, …) are in the [docs README](README.md#asset-terms). Sizes are for one tile unless stated otherwise.
+Terms used by the navmesh compiler, the generated tile data and the path search. Exported asset terms (ADT, WMO, doodad, …) are in the [exported assets](EXPORTED_ASSETS.md#asset-terms). Sizes are for one tile unless stated otherwise.
 
 ## Terrain and Tiles
 
@@ -23,8 +23,8 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 ## Adaptive Layout
 
-- **Fine cell**: a cell kept at full resolution, so each of its four triangles has its own code. Fine cells are where steep, borderline or incomplete terrain is.
-- **Merged leaf** or **merged cell**: an aligned square of 2, 4, … 128 cells per side collapsed into one big cell with the same four-triangle layout. The compiler merges only where every triangle inside is present and not steep, so a merged leaf is always walkable.
+- **Fine cell**: a cell kept at full resolution, so each of its four triangles has its own code. Fine cells are where terrain is steep, borderline or incomplete, where water and ground mix, and where a cell has a ground mask, layer pieces, links or a carved triangle.
+- **Merged leaf** or **merged cell**: an aligned square of 2, 4, … 128 cells per side collapsed into one big cell with the same four-triangle layout. The compiler merges only where every triangle inside is present and not steep, or wholly of one water class, so a merged leaf is always walkable ground, swum water or deep water.
 - **Level**: the size of a merged cell, 1 to 7, for 2 to 128 cells per side.
 - **Leaf**: one triangle of the adaptive layout, either a fine triangle or one of the four triangles of a merged cell. Leaves are the areas the search moves through; each has three sides.
 - **Leaf key**: a number naming one leaf on a map, `tile index * 65,536 + canonical triangle ID` of the leaf's origin (lowest) cell.
@@ -45,7 +45,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 ## Search Graph
 
-- **Portal**: the shared edge between two adjacent leaves, used as a waypoint at its midpoint, or a layer link. When the leaves differ in size, the portal is the smaller leaf's whole side. The search moves from portal to portal, crossing one leaf at a time in a straight line.
+- **Portal**: the shared edge between two adjacent leaves, or a layer link. The search uses a portal's midpoint; the route crosses it where route assembly chooses. When the leaves differ in size, the portal is the smaller leaf's whole side. The search moves from portal to portal, crossing one leaf at a time in a straight line.
 - **Portal key**: a number naming a portal, `owner leaf key * 4 + side`, where the owner is the leaf whose whole side the portal is and the side is 1 to 3. Link portals have keys of their own from 2^30, and slides from 2^31.
 - **Portal graph**: all portals of a map, connected through the leaves they border. It is not stored; the search discovers it from the cell map as it goes.
 - **Slide**: a one-way move down steep ground, from its **mouth**, on the gentle ground above, to its **landing**, on the first gentle ground below. It stores its **drop**, the height of the fall, and a query takes it only when the drop is less than its fall limit. Because a slide has no way back, reachability is directional: A may reach B while B cannot reach A.
@@ -68,7 +68,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Abstract search**: A\* over the cluster graph from the origin's entrances to the destination's entrances.
 - **Refinement**: turning each abstract hop into real portals, by a portal search limited to that hop's cluster.
 - **Straight-line hop**: an abstract hop whose straight segment already passes the segment walk, so it needs no refinement.
-- **Flat search**: A\* over the whole portal graph, used when a map has no cluster graph or a hop cannot be refined. Neither happens on the bundled data; it also serves to check the cluster search.
+- **Flat search**: A\* over the whole portal graph, used when a map has no cluster graph or a hop cannot be refined. It also serves to check the cluster search.
 - **Segment walk**: the exact test of whether a straight segment is walkable: it follows the segment leaf by leaf and triangle by triangle and checks that each one can be walked.
 - **Smoothing**: removing waypoints by replacing runs of them with longer straight segments that pass the segment walk.
 - **Pulling tight**: moving the corners that smoothing leaves to where the route is shortest, and splitting or dropping them where that helps.

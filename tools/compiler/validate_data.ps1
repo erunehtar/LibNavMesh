@@ -26,10 +26,22 @@ if (-not $DataRoot) {
 if (-not (Test-Path -LiteralPath $DataRoot -PathType Container)) {
     throw "Data directory does not exist: $DataRoot"
 }
-if (-not (Test-Path -LiteralPath $lua -PathType Leaf)) {
-    throw "Lua 5.1 is not built: $lua; see docs\navmesh-compiler.md#testing-compiled-tiles."
-}
 $DataRoot = (Resolve-Path -LiteralPath $DataRoot).ProviderPath
+
+# Build the Lua 5.1 interpreter, or bring it up to date.
+$luaSource = Join-Path $repository 'tools\lua51'
+$luaBuild = Join-Path $luaSource 'build'
+& cmake -S $luaSource -B $luaBuild
+if ($LASTEXITCODE -ne 0) {
+    throw "Lua 5.1 CMake configuration failed with exit code $LASTEXITCODE."
+}
+& cmake --build $luaBuild --config Release
+if ($LASTEXITCODE -ne 0) {
+    throw "Lua 5.1 build failed with exit code $LASTEXITCODE."
+}
+if (-not (Test-Path -LiteralPath $lua -PathType Leaf)) {
+    throw "Lua 5.1 build did not produce $lua."
+}
 
 $builds = @(
     foreach ($productFolder in Get-ChildItem -LiteralPath $DataRoot -Directory | Sort-Object Name) {

@@ -1,10 +1,10 @@
 # Navmesh Compiler
 
-`tools/compiler/navmesh_compile.cpp` turns exported terrain, placed objects and water into Lua data files that register with LibNavMesh. Each tile file stores an adaptive cell layout, a walkability code for every triangle the layout keeps at full resolution, the exact shape of walls and extra floors where objects stand, and the tile's part of the map's cluster graph. Heights are used only inside the compiler, which also traces where a player slides down steep ground. What the data models, and why, is in [world-features.md](world-features.md); terms such as leaf, cell map, portal and entrance are in the [glossary](glossary.md).
+`tools/compiler/navmesh_compile.cpp` turns exported terrain, placed objects and water into Lua data files that register with LibNavMesh. Each tile file stores an adaptive cell layout, a walkability code for every triangle the layout keeps at full resolution, the exact shape of walls and extra floors where objects stand, and the tile's part of the map's cluster graph. Heights are used only inside the compiler, which also traces where a player slides down steep ground. What the data models, and why, is in [WORLD_FEATURES.md](WORLD_FEATURES.md); terms such as leaf, cell map, portal and entrance are in the [glossary](GLOSSARY.md).
 
 ## Build and Run
 
-In VS Code, run **Tasks: Run Task**, then **Compile exported terrain tiles**, and enter the product and version to compile. The task needs PowerShell 7 (`pwsh`), CMake, the Visual Studio 2022 C++ build tools and the [Lua 5.1 interpreter](#testing-compiled-tiles). It runs `tools/compiler/compile_all_tiles.ps1`, which builds the compiler and compiles every `maps/<map>/adt_*.obj` of `export/<product>/<version>/` into `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`.
+In VS Code, run **Tasks: Run Task**, then **Compile exported terrain tiles**, and enter the product and version to compile. The task needs PowerShell 7 (`pwsh`), CMake and the Visual Studio 2022 C++ build tools. It runs `tools/compiler/compile_all_tiles.ps1`, which builds the compiler and compiles every `maps/<map>/adt_*.obj` of `export/<product>/<version>/` into `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`.
 
 Only the selected build is compiled, and `data/tiles.xml` then includes only that build, because overlapping tiles of different builds cannot be registered together. Other builds in `export/` and `data/` are left untouched. The script also takes `-DataRoot <dir>`, to compile into another folder and compare it with `data/`. Map IDs come from `tools/compiler/map_ids.ps1`: 0 for `azeroth`, 1 for `kalimdor`, and the number itself for a folder named by one, as wow.export does when the client gives a map no directory name. Any other folder name fails; add its verified ID there. Exports with neither vertices nor faces are reported and skipped; malformed or unsupported geometry stops the task. Lua files that no current export represents are neither deleted nor included in the manifests.
 
@@ -35,11 +35,11 @@ Keep the debug folder outside `data/`.
 
 ### Compile Time
 
-`compile_all_tiles.ps1` regenerates the three maps in 5 min 51 s on a 12-core, 24-thread desktop that also ran other work (2026-12-18); Kalimdor takes 3 min of it. Kalimdor needs the most memory, about 6.4 GB. The compiler prints each stage's time and, under `Thread time`, how long all threads together spent in each part of the tile compile. What to keep in mind when changing it:
+Kalimdor takes the longest and needs the most memory. The compiler prints each stage's time and, under `Thread time`, how long all threads together spent in each part of the tile compile. What to keep in mind when changing it:
 
 - **No C++ streams in threads.** Constructing a stream takes a lock shared by the whole process; one per OBJ line made 24 threads take over 20 s for tiles that 24 processes compiled in 0.7 s. Keep streams, and anything else that uses the C++ locale, out of code that runs per line or per value in the workers.
 - **Dropping sealed ground compiles about half the tiles a second time.** Keeping their rasters in memory would save most of that, at the cost of several gigabytes.
-- **The [clearance](world-features.md#clearance) encodes each tile several times,** once without it and again until every connection holds.
+- **The [clearance](WORLD_FEATURES.md#clearance) encodes each tile several times,** once without it and again until every connection holds.
 
 ## Current Tile Schema
 
@@ -134,7 +134,7 @@ A group has a record when it is fine and has a present triangle or [surface fiel
 | Code | Meaning |
 | --- | --- |
 | 0 | Absent: no terrain, a missing height, steep ground of 50 degrees or more, or no sample a player can stand on |
-| 1 | Walkable in every direction: not steep, or steep terrain under a gentle floor (see [Buried Cliffs](world-features.md#buried-cliffs)) |
+| 1 | Walkable in every direction: not steep, or steep terrain under a gentle floor (see [Buried Cliffs](WORLD_FEATURES.md#buried-cliffs)) |
 | 2 | Water the player swims in |
 | 3 | Deep water, where the player fatigues |
 
@@ -237,7 +237,7 @@ Each gap is stored twice, once from either side, also across a tile border. A gr
 
 #### slides
 
-Each slide is a one-way move down steep ground: from its mouth, a sample at the edge of the gentle ground above, to its landing, a sample on the first gentle ground below (see [Slides](world-features.md#slides)). The field starts with 32 bytes, sixteen uint16, one per cluster in order: the index of the cluster's first slide, from 0. A cluster's slides end where the next cluster's start, and the last cluster's at the end of the field. A slide belongs to the cluster its mouth lies in. Its 6 bytes are two uint24:
+Each slide is a one-way move down steep ground: from its mouth, a sample at the edge of the gentle ground above, to its landing, a sample on the first gentle ground below (see [Slides](WORLD_FEATURES.md#slides)). The field starts with 32 bytes, sixteen uint16, one per cluster in order: the index of the cluster's first slide, from 0. A cluster's slides end where the next cluster's start, and the last cluster's at the end of the field. A slide belongs to the cluster its mouth lies in. Its 6 bytes are two uint24:
 
 | Bits | Bytes 0–2 | Bytes 3–5 |
 | --- | --- | --- |
@@ -271,11 +271,11 @@ The tile is divided into 4 by 4 clusters of 32 by 32 cells, numbered `floor(cell
 
 A slide has bit 31 set. Its bits 0–13 are its index in its cluster, bits 14–17 the cluster, and bits 18–29 its tile as above. A slide that starts in one cluster and lands in another is an entrance of both: the first has edges to it, the second edges from it.
 
-Two leaves share a portal, and one owns it: the smaller triangle, or the one with the lower key when both have the same size; for a link, the layer piece, or the lower-keyed of two pieces. An entrance lies on the border of two clusters and is listed in both, so its owner can be in a neighboring tile. See [Walkable Surfaces](path-search.md#walkable-surfaces).
+Two leaves share a portal, and one owns it: the smaller triangle, or the one with the lower key when both have the same size; for a link, the layer piece, or the lower-keyed of two pieces. An entrance lies on the border of two clusters and is listed in both, so its owner can be in a neighboring tile. See [Walkable Surfaces](PATH_SEARCH.md#walkable-surfaces).
 
 **Fall tiers.** The graph is built for four fall limits: 13, 30, 65 and 82 yd. An edge belongs to the lowest tier whose limit is above every fall on its path. An entrance's edges are sorted by tier. When bit 15 of the cluster's first uint16 is set, four uint16 counts come before them, the number of edges up to and including each tier; otherwise all its edges are of the first tier and one uint16 counts them. The search reads the edges up to its own tier and stops.
 
-**Hub masks.** Bit `h` stands for the map's `h`-th largest hub at that tier, from 0. The search compares the masks of two entrances to tell whether a route between them exists; an entrance whose own two masks share a bit belongs to that hub (see [Reachability Hubs](path-search.md#reachability-hubs)).
+**Hub masks.** Bit `h` stands for the map's `h`-th largest hub at that tier, from 0. The search compares the masks of two entrances to tell whether a route between them exists; an entrance whose own two masks share a bit belongs to that hub (see [Reachability Hubs](PATH_SEARCH.md#reachability-hubs)).
 
 **Edges.** An edge is a one-way path from the entrance to another one of the cluster. Its first 3 bytes are a uint24:
 
@@ -296,7 +296,7 @@ The cluster's edge mode says what the length measures and what follows it:
 
 All lengths are in eighths of a yard. The search multiplies each by the player's pace for that kind of movement. Several edges may lead to the same target where the cheapest path depends on the player's speeds.
 
-A cluster may have at most 512 entrances and an edge's first length may be at most 32,767 eighths (4,095.875 yd); the compiler stops with an error naming the tile and cluster if either limit is exceeded. The largest cluster has 240 entrances on Azeroth, 446 on Kalimdor and 152 on map 2991, so Kalimdor is within 15% of the limit. A map is searched hierarchically only when every registered tile of it carries a cluster graph.
+A cluster may have at most 512 entrances and an edge's first length may be at most 32,767 eighths (4,095.875 yd); the compiler stops with an error naming the tile and cluster if either limit is exceeded. A map is searched hierarchically only when every registered tile of it carries a cluster graph.
 
 ### Field Budget
 
@@ -321,7 +321,7 @@ Generated data is loaded in full when the addon loads, so every byte of a tile c
 | Memory once loaded | 62.2 MiB | 79.0 MiB | 2.9 MiB |
 | Disk | 32.2 MiB | 40.5 MiB | 1.3 MiB |
 
-A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](path-search-optimization.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate.
+A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](PATH_SEARCH_OPTIMIZATION.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate.
 
 ## Placed Objects
 
@@ -329,25 +329,25 @@ A new field, or a field that grows, must state its measured bytes per tile here,
 
 **Transforms.** Rows use wow.export's Blender convention: the model OBJ's `(x, y, z)` is the native Z-up `(x, -z, y)`; it is scaled by `ScaleFactor`, rotated by the Euler angles (`RotationZ`, `RotationX`, `RotationY + 90`) in degrees, applied about X, then Y, then Z, and moved to (`17066.667 − PositionX`, `−(17066.667 − PositionZ)`, `PositionY`). The result `(x, y, z)` is the terrain frame's `(x, z, −y)`, that is exported X, height and Z. A WMO doodad row is placed by its quaternion (`RotationW`, `RotationX`, `RotationY`, `RotationZ`), scale and position in the WMO's native frame, then by the WMO's own transform.
 
-**Player size.** The collision radius and height are read from the DB2 CSVs at the export's version root, two folders above the map directory, as described in [player-movement.md](player-movement.md#collision-cylinder); the compiler prints the races it selected and the values with the race and sex they come from. The client data does not hold the step height, the 50° slope limit and the swim depth, so they are constants at the top of the compiler, with the raster step.
+**Player size.** The collision radius and height are read from the DB2 CSVs at the export's version root, two folders above the map directory, as described in [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#collision-cylinder); the compiler prints the races it selected and the values with the race and sex they come from. The client data does not hold the step height, the 50° slope limit and the swim depth, so they are constants at the top of the compiler, with the raster step.
 
-**Surfaces.** Each tile is sampled on a 2,048 by 2,048 raster, 16 samples per cell side (0.26 yd), which becomes the column heightfield of [Walkable Surfaces](world-features.md#step-1-walkable-surfaces).
+**Surfaces.** Each tile is sampled on a 2,048 by 2,048 raster, 16 samples per cell side (0.26 yd), which becomes the column heightfield of [Walkable Surfaces](WORLD_FEATURES.md#step-1-walkable-surfaces).
 
-**Reports.** The compiler prints the placement counts, the floors per column, the sealed pockets a player could drop into, the water classes and areas, the steep triangles under floors, the floors dropped and kept for clearance, the bytes of each field, and the endpoint snap report: for every carved triangle, the horizontal distance from its centroid to the nearest present triangle, with the farthest sites in world coordinates. The [snap radius](path-search.md#query) is judged against that distance. Its median is 2 to 4 yd and its 99th percentile 58 to 98 yd, beyond the default radius of 40 yd, because wide areas of sealed ground lie far from any ground a player can reach.
+**Reports.** The compiler prints the placement counts, the floors per column, the sealed pockets a player could drop into, the water classes and areas, the steep triangles under floors, the floors dropped and kept for clearance, the bytes of each field, and the endpoint snap report: for every carved triangle, the horizontal distance from its centroid to the nearest present triangle, with the farthest sites in world coordinates. The [snap radius](PATH_SEARCH.md#query) is judged against that distance. Its median is 2 to 4 yd and its 99th percentile 58 to 98 yd, beyond the default radius of 40 yd, because wide areas of sealed ground lie far from any ground a player can reach.
 
 ## Testing Compiled Tiles
 
-Desktop tests and benchmarks use Lua 5.1, the language version of the game client; later versions have different number types and VM performance. Build a stock Lua 5.1.5 interpreter with `cmake -S tools\lua51 -B tools\lua51\build` and `cmake --build tools\lua51\build --config Release`, which downloads the official source, verifies its hash, and writes `tools\lua51\bin\lua51.exe`; the build and binary directories are ignored by Git.
+Desktop tests and benchmarks use Lua 5.1, the language version of the game client; later versions have different number types and VM performance. The [Validate compiled data](#validate-compiled-data) task builds it; to build it by hand, run `cmake -S tools\lua51 -B tools\lua51\build` and `cmake --build tools\lua51\build --config Release`. Either way CMake downloads the official Lua 5.1.5 source, verifies its hash, and writes `tools\lua51\bin\lua51.exe`; the build and binary directories are ignored by Git.
 
-- **`lua tests\run.lua`** runs every suite, all at once and each in its own process: `pathfinding.lua` tests walking constraints, slides, holes, seams, endpoint location, options and registration, `adaptive_mesh.lua` tests traversal across resolution and tile boundaries, and `debug_commands.lua` tests the debug `path` commands. Suites and benchmarks share their WoW API stubs, library loading, data loading and tile builders through `tests\support.lua`; its tile builder takes heights and codes them with the compiler's rules, so tests describe terrain by its shape.
-- **`lua tests\validate_map.lua <map-data-dir>`** checks every tile of a map: the adaptive partition, the order and codes of the fine records, the surface fields, the slides and the cluster graph. `validate_tile.lua <tile.lua>` checks one.
-- **`lua tools\benchmarks\sweep.lua`** runs many random queries; see [Measuring](path-search-optimization.md#measuring).
+- **`tools\lua51\bin\lua51.exe tests\run.lua`** runs every suite, all at once and each in its own process: `pathfinding.lua` tests walking constraints, slides, holes, seams, endpoint location, options and registration, `adaptive_mesh.lua` tests traversal across resolution and tile boundaries, and `debug_commands.lua` tests the debug `path` commands. Suites and benchmarks share their WoW API stubs, library loading, data loading and tile builders through `tests\support.lua`; its tile builder takes heights and codes them with the compiler's rules, so tests describe terrain by its shape.
+- **`tools\lua51\bin\lua51.exe tests\validate_map.lua <map-data-dir>`** checks every tile of a map: the adaptive partition, the order and codes of the fine records, the surface fields, the slides and the cluster graph. `validate_tile.lua <tile.lua>` checks one.
+- **`tools\lua51\bin\lua51.exe tools\benchmarks\sweep.lua`** runs many random queries; see [Measuring](PATH_SEARCH_OPTIMIZATION.md#measuring).
 
 The last two run one process per logical processor through `support.runWorkers`; set the `NUMBER_OF_PROCESSORS` environment variable lower to leave cores free. Each worker takes items from its own list, then from the end of the others', claiming each by creating a file exclusively. Workers return their results through `support.finishWorker` when they end: one that printed as it went would fill its pipe and wait for the workers read before it.
 
 ### Validate Compiled Data
 
-In VS Code, run **Tasks: Run Task**, then **Validate compiled data**, and enter the product and version to check, without compiling. It runs `tools\compiler\validate_data.ps1`, which checks every map folder of `data/<product>/<version>/`, whether or not `data/tiles.xml` loads that build. Pass `-DataRoot <dir>` to check another folder with the same layout. The checks are:
+In VS Code, run **Tasks: Run Task**, then **Validate compiled data**, and enter the product and version to check, without compiling. It runs `tools\compiler\validate_data.ps1`, which builds the [Lua 5.1 interpreter](#testing-compiled-tiles) or brings it up to date, then checks every map folder of `data/<product>/<version>/`, whether or not `data/tiles.xml` loads that build. Pass `-DataRoot <dir>` to check another folder with the same layout. The checks are:
 
 | Check | Runs | Fails when |
 | --- | --- | --- |

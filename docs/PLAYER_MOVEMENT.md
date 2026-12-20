@@ -1,6 +1,6 @@
 # Player Movement
 
-The player's size, speeds, climbing limits, jumps and falls, as far as they matter to the navigation data. All distances are in yards. Each value says where it comes from: client data, an in-game measurement, or a reference that is still unverified. The plan for using these values in the compiler and the search is in [world-features.md](world-features.md); the coordinate axes are in [coordinates.md](coordinates.md).
+The player's size, speeds, climbing limits, jumps and falls, as far as they matter to the navigation data. All distances are in yards. Each value says where it comes from: client data, an in-game measurement, or a reference that is still unverified. The plan for using these values in the compiler and the search is in [WORLD_FEATURES.md](WORLD_FEATURES.md); the coordinate axes are in [COORDINATES.md](COORDINATES.md).
 
 ## Status
 
@@ -21,7 +21,7 @@ The player's size, speeds, climbing limits, jumps and falls, as far as they matt
 
 ## Collision Cylinder
 
-The client collides the player as an upright cylinder. Its width and height come from DB2 tables [exported with the maps](README.md#re-exporting-the-source-data) to the version root, `export/<product>/<version>/`, and the compiler reads them there for every build it compiles rather than using built-in values:
+The client collides the player as an upright cylinder. Its width and height come from DB2 tables [exported with the maps](EXPORTED_ASSETS.md#re-exporting-the-source-data) to the version root, `export/<product>/<version>/`, and the compiler reads them there for every build it compiles rather than using built-in values:
 
 1. The playable races are the `ChrRaces` rows whose `Flags` hold both bits of `0x600000`. The bits' meaning is inferred: they select exactly races 1 to 8, 95 and 96 and no other row. The compiler prints the races it selected and fails if none match; if a later build breaks the match, the rule is revisited rather than replaced by a fixed list.
 2. `ChrRaceXChrModel` links each race to its `ChrModel` rows, one per sex (rows 1 to 16, 218 and 219 here).
@@ -43,17 +43,17 @@ Compiled routes must suit every race, so the compiler uses the largest values:
 
 - **Radius** 0.3472 yd, half the gnome male width.
 - **Height** 2.4274 yd, the troll female height.
-- **Narrowest passable gap** 0.6944 yd, twice the radius. Where there is room, routes keep [twice the radius](world-features.md#clearance) from obstacles.
+- **Narrowest passable gap** 0.6944 yd, twice the radius. Where there is room, routes keep [twice the radius](WORLD_FEATURES.md#clearance) from obstacles.
 
 The radius was checked in game on 2026-12-13 with a level 1 human female, whose listed radius is 0.3056 yd: walked head-on into the north wall of the Lion's Pride Inn in Goldshire at 11 points between worldY 9.4 and −6.1, she stopped 0.29 to 0.38 yd from the exported wall collision, 0.31 yd at the median, with the reported positions rounded to 0.1 yd. The client therefore collides with the exported collision mesh at the listed radius, and a gap is passable when it is wider than twice the player's radius. The same test with a level 1 gnome male, the widest player at a listed radius of 0.3472 yd, against a straight wall on the lower floor of Anvilmar in Coldridge Valley (worldY 368.5, worldX −6051.1 to −6061.1): at the 7 of 9 points where the floor under him is exported he stopped 0.35 yd from the wall collision; at the other two the floor mesh has an opening and his height is unknown. The compiled 0.6944 yd gap width is therefore the client's.
 
-The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary](glossary.md#terrain-and-tiles)), so a gap the player fits through can be narrower than one triangle. The compiler therefore decides where a player can stand on a raster of about a quarter of a yard (grid step / 8, 0.26 yd); see [Walkable Surfaces](world-features.md#step-1-walkable-surfaces).
+The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary](GLOSSARY.md#terrain-and-tiles)), so a gap the player fits through can be narrower than one triangle. The compiler therefore decides where a player can stand on a raster of about a quarter of a yard (grid step / 8, 0.26 yd); see [Walkable Surfaces](WORLD_FEATURES.md#step-1-walkable-surfaces).
 
 ## Walking
 
 ### Slope Limit
 
-A player walks on slopes under 50 degrees in any direction. A slope of 50 degrees or more blocks the way up, and going down or across it makes the player [slide](#sliding). Such ground is absent from the data, and the ways down it are stored as [slides](world-features.md#slides). Climbing steep slopes by repeated jumping is an exploit and is out of scope.
+A player walks on slopes under 50 degrees in any direction. A slope of 50 degrees or more blocks the way up, and going down or across it makes the player [slide](#sliding). Such ground is absent from the data, and the ways down it are stored as [slides](WORLD_FEATURES.md#slides). Climbing steep slopes by repeated jumping is an exploit and is out of scope.
 
 Measured on 2026-12-18 in Elwynn Forest, with slopes computed from the exported terrain:
 
@@ -71,7 +71,7 @@ Placed objects can be walked on at such slopes too: a player walked over the roc
 
 ### Sliding
 
-Measured in the same session. The compiler traces [slides](world-features.md#slides) by these rules:
+Measured in the same session. The compiler traces [slides](WORLD_FEATURES.md#slides) by these rules:
 
 - **A slide follows the steepest line down.** Holding forward across the slope did not steer it: the player stopped within 0.5 yd of the end of that line.
 - **It stops on the first ground under 50 degrees.** Three slides ended on slopes of 49.2° to 49.6°, at the foot of the steep ground.
@@ -117,17 +117,17 @@ Neither error is safe. A value too high lets routes climb ledges that block in g
 
 ### Headroom
 
-A floor is walkable only if the player's cylinder fits above it: collision within the player's radius that reaches into `(floor + stepHeight, floor + playerHeight]` blocks it, and collision up to step height can be stepped on. The terrain under a deck lower than the player's height is therefore not walkable, while the deck itself is (see [Walkable Surfaces](world-features.md#step-1-walkable-surfaces)).
+A floor is walkable only if the player's cylinder fits above it: collision within the player's radius that reaches into `(floor + stepHeight, floor + playerHeight]` blocks it, and collision up to step height can be stepped on. The terrain under a deck lower than the player's height is therefore not walkable, while the deck itself is (see [Walkable Surfaces](WORLD_FEATURES.md#step-1-walkable-surfaces)).
 
 ### Speeds
 
 Base run speed was measured in game on 2026-12-13 at 7.0 yd/s (6.99 to 7.02 over 2 s intervals), matching `GetUnitSpeed("player")`. Mount and talent bonuses multiply it: a 40% increase gives 9.8 yd/s, 60% gives 11.2 yd/s.
 
-The search uses the client's current speeds, or those a query passes; the data holds none (see [Travel Time](path-search.md#travel-time)). Constants in the library, 7 and 4.7222218513489 yd/s, are only the fallback when the client gives no speed, as in the desktop tools. Speeds are not known to be the same in every game version, so measure them again for a new one.
+The search uses the client's current speeds, or those a query passes; the data holds none (see [Travel Time](PATH_SEARCH.md#travel-time)). Constants in the library, 7 and 4.7222218513489 yd/s, are only the fallback when the client gives no speed, as in the desktop tools. Speeds are not known to be the same in every game version, so measure them again for a new one.
 
 ### Swimming
 
-The base swim speed is 4.7222218513489 yd/s by `GetUnitSpeed`, 4.737 yd/s by position over one 2 s window at the surface, and 4.70 yd/s on average over six windows underwater (4.67 to 4.75), so one speed serves both (measured 2026-12-15 in Duskwood). Deep water, where fatigue applies, is swimmable at a time penalty (decided 2026-12-14, see [Decisions](world-features.md#step-2-decisions)). Lava is compiled as blocking for now. Water too shallow to swim in does not slow the player, so it counts as ground (user, 2026-12-15).
+The base swim speed is 4.7222218513489 yd/s by `GetUnitSpeed`, 4.737 yd/s by position over one 2 s window at the surface, and 4.70 yd/s on average over six windows underwater (4.67 to 4.75), so one speed serves both (measured 2026-12-15 in Duskwood). Deep water, where fatigue applies, is swimmable at a time penalty (decided 2026-12-14, see [Decisions](WORLD_FEATURES.md#step-2-decisions)). Lava is compiled as blocking for now. Water too shallow to swim in does not slow the player, so it counts as ground (user, 2026-12-15).
 
 Swimming starts at a depth of 1.52 yd for most characters: 75% of the character's 2.03 yd collision height. Three crossings in each direction at a walk (2.5 yd/s) with a human male, near worldX −9617, worldY 1256 on 2026-12-15, give exported water depths of 1.53, 1.52 and 1.53 yd where swimming started and 1.49, 1.48 and 1.50 yd where it ended. Each reading is taken just after the change, so the true depth lies between the two groups, 1.49 to 1.53 yd. An earlier crossing at a run read 1.56 yd (worldX −10485.4, worldY 699.5), later into the water as expected at that speed. The user had reported 75 to 80% of the height.
 
@@ -147,11 +147,11 @@ To measure:
 
 1. **Swim speed.** Swim straight at the surface for a few windows, then straight underwater at a constant depth; the planar rate at the surface and the 3D rate underwater are the speeds.
 2. **Swim depth.** Walk slowly from a gently sloping shore into a still lake, such as Crystal Lake in Elwynn Forest, and out again, several times; report each `swimming starts` and `swimming ends` line.
-3. **Fatigue.** Done for the edge, which matches the `deep` bits (see [Inputs Found](world-features.md#inputs-found)): swimming back out of deep water prints a second `EXHAUSTION starts`, when the bar begins to refill, and `EXHAUSTION stops` when it is full. The bar lasts about 60 s, then the player loses about 20% of maximum health every 2 s (timed by the user, 2026-12-15), so death follows about 10 s later. At the base swim speed that is about 283 yd of deep water unharmed and about 330 yd at most. The bar refills faster than it drains: about 2.5 s after roughly 10 s of fatigue.
+3. **Fatigue.** Done for the edge, which matches the `deep` bits (see [Inputs Found](WORLD_FEATURES.md#inputs-found)): swimming back out of deep water prints a second `EXHAUSTION starts`, when the bar begins to refill, and `EXHAUSTION stops` when it is full. The bar lasts about 60 s, then the player loses about 20% of maximum health every 2 s (timed by the user, 2026-12-15), so death follows about 10 s later. At the base swim speed that is about 283 yd of deep water unharmed and about 330 yd at most. The bar refills faster than it drains: about 2.5 s after roughly 10 s of fatigue.
 
 ## Jumping
 
-Jumps are not modeled yet; the rules and their data are planned in [world-features.md](world-features.md#jumps-and-drops).
+Jumps are not modeled yet; the rules and their data are planned in [WORLD_FEATURES.md](WORLD_FEATURES.md#jumps-and-drops).
 
 ### Measurements
 

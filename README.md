@@ -32,7 +32,7 @@ LibNavMesh.FindPathAsync(origin, destination, function(path, errorCode, message)
 end)
 ```
 
-A position is `{ mapID, worldX, worldY }`. `mapID` is the world map's ID (0 for the Eastern Kingdoms, 1 for Kalimdor), not a UI map ID. `worldX` is the vertical axis on the map and `worldY` the horizontal one; neither is elevation. [docs/coordinates.md](docs/coordinates.md) shows how to get them from the player's position or a map position.
+A position is `{ mapID, worldX, worldY }`. `mapID` is the world map's ID (0 for the Eastern Kingdoms, 1 for Kalimdor), not a UI map ID. `worldX` is the vertical axis on the map and `worldY` the horizontal one; neither is elevation. [docs/COORDINATES.md](docs/COORDINATES.md) shows how to get them from the player's position or a map position.
 
 | Function | Returns |
 | --- | --- |

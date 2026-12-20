@@ -1,0 +1,89 @@
+# Path Search Optimization
+
+Goals, how to measure, and what has been tried, including what was rejected, so the same idea is not retried blindly. The measurements themselves are in [BENCHMARKS.md](BENCHMARKS.md). Terms such as leaf, cell map, portal, entrance, edge and hub are defined in the [glossary](GLOSSARY.md).
+
+## Goals and Constraints
+
+- Minimize path-query latency; sub-100 ms for medium routes is the aspirational target. Speed is tuned after the world features are correct (see [WORLD_FEATURES.md](WORLD_FEATURES.md#order)).
+- The raw search result may differ slightly from the optimal route, provided the smoothed route is not noticeably worse in travel time. Compare finished routes, not only raw search cost.
+- Do as much work offline in the compiler as possible. Any change that substantially increases data size on disk or in memory needs a discussion before it is adopted.
+- The search must not decode data into larger tables; see the [field budget](NAVMESH_COMPILER.md#field-budget).
+
+## Measuring
+
+Benchmarks run with the Lua 5.1 interpreter described in [NAVMESH_COMPILER.md](NAVMESH_COMPILER.md#testing-compiled-tiles). Desktop timings are not in-game timings, but the ratio is steady enough to compare changes: 1.85 to 1.89 for a warm synchronous query (see the [in-game reference](BENCHMARKS.md#in-game-reference-2026-12-18)).
+
+Every change is measured on four axes, before and after (see [AGENTS.md](../AGENTS.md#performance-measurements)). `measure.lua` takes the first three for one map, and the size of its data:
+
+```powershell
+tools\lua51\bin\lua51.exe tools\benchmarks\measure.lua data\<product>\<version>\azeroth
+```
+
+- **Search speed**: synchronous query time on every benchmark route, as the median of 11 warm runs; the first query, which decodes and keeps the cluster blocks it touches, is not counted. Alternate the old and new versions over several rounds: run-to-run noise is a few percent.
+- **Search memory**: the `collectgarbage("count")` difference over one query with the collector stopped, as the median of the same runs.
+- **Initial footprint**: `collectgarbage("count")` after loading the library and every tile of the map, less the count before; in game, `GetAddOnMemoryUsage` before any search.
+- **Disk**: the total size of `data/`, for example `(Get-ChildItem data -Recurse -File | Measure-Object Length -Sum).Sum / 1MB`; `measure.lua` also prints the size of the map it loads.
+
+**One route.** `route.lua <map-data-dir> [originX originY goalX goalY] [--flat] [--obstacles <debug-dir>]` runs the library's search, reports the route's length, points, expansions and time, and checks it every quarter yard against the fine triangles, other than on its slides, independently of the search. `--flat` drops the cluster graphs and searches the whole portal graph, which gives the best portal route to compare with, slowly. `--obstacles` also looks each sample up in the bitmaps of a [compiler debug folder](NAVMESH_COMPILER.md#compiler-forms) and reports samples where the terrain is blocked; on a bridge or another floor above the terrain that is expected.
+
+**Many routes.** The benchmark routes are too few to catch rare faults. `sweep.lua <map-data-dir> <map-id> [count] [seed] [radius] [maxFallHeight]` runs seeded random queries on one map (2,000 by default, each destination at most 600 yd away, with the default fall limit), counts each outcome and lists every route the search found but verification refused. It exits nonzero if any exist, so the target is 0 on every map. The search time it prints is summed over busy cores, so use `measure.lua` to compare speed.
+
+**The same routes.** `compare_libraries.lua <library.lua> <map-data-dir> <none|sample> [originX originY goalX goalY]` checks that a change leaves routes unchanged. It prints every waypoint with 17 significant digits to stdout, and timing and memory to stderr. Run it on both versions of the library and compare the outputs:
+
+```powershell
+tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua "C:\path\to\baseline.lua" data\<product>\<version>\azeroth none > before.txt
+tools\lua51\bin\lua51.exe tools\benchmarks\compare_libraries.lua LibNavMesh.lua data\<product>\<version>\azeroth none > after.txt
+Compare-Object (Get-Content before.txt) (Get-Content after.txt) -SyncWindow 0
+```
+
+`sample` instead of `none` samples Lua instructions per function; it slows the search and does not count time inside native calls.
+
+**In game**, with debugging enabled locally, the reference measurement is this macro:
+
+```text
+/libnavmesh path new
+/libnavmesh path mode sync
+/libnavmesh path add 1429 33.4 52.0
+/libnavmesh path add 1428 29.8 47.2
+/libnavmesh path close
+```
+
+`sync` reports the search time of one unsliced call, and can freeze the client or hit its script time limit; `async`, the default, spreads the search across frames. Reload before each comparison so no warm caches carry over, and compare ranges over several runs. `/libnavmesh path dump [id]` prints the waypoints with full precision; enable `/chatlog` first to save them.
+
+### Benchmark Routes
+
+| Name | Origin (worldX, worldY) | Destination (worldX, worldY) | Class | Notes |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock | -9143.166, 376.158 | -7952.633, -1139.558 | medium | Stormwind front entrance (Elwynn Forest) to the ramp at the south entrance of Blackrock Mountain (Burning Steppes); tiles `adt_31_49` to `adt_34_46`. The default route of the tools. |
+| stratholme-thandol | 3278.867, -3379.094 | -2238.133, -2454.267 | long | North of Eastern Plaguelands to Thandol Span (Wetlands); tiles `adt_38_25` to `adt_36_36`. |
+| plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | very long | North of Eastern Plaguelands to the south of Stranglethorn Vale, through Dun Algaz; tiles `adt_38_25` to `adt_31_58`. |
+
+## Tried and Rejected
+
+| Idea | Result |
+| --- | --- |
+| Weighted A\* over the leaves, heuristic × 1.2 to 5 | Up to four times faster, but still above 120,000 expansions, since it floods the dead end anyway |
+| Weighted heuristic in the cluster search, × 1.1 to 1.5 | Total time barely moves until routes get noticeably longer, up to 6.4%, as the hops it picks cost more to refine |
+| Reusing the endpoint floods for the first and last hops | Would save under 1% |
+| Heights in the tiles | 63% of the former format; the search needs only each triangle's class |
+| Measuring routes in parallel | Raised the medians by 4 to 12% |
+
+## Idea Backlog
+
+Same routes:
+
+- Allocate less per query; leaf arrays and the `portalX`, `portalY` and `portalB` entries were most of what was left.
+
+Same quality if done carefully:
+
+- A landmark (ALT) heuristic for the cluster search. Landmark distances are admissible lower bounds, so taking the larger of them and the straight-line bound keeps the search optimal with fewer expansions. It is also what [off-mesh links](WORLD_FEATURES.md#step-3-off-mesh-links) need.
+- Precompute the routes of hops whose straight line is blocked, at a disk cost.
+- Move the points where a route enters and leaves water (see [Straightened Lengths](WORLD_FEATURES.md#straightened-lengths)).
+
+Trading quality for speed:
+
+- A second hierarchy level for very long routes; coarser abstraction gives worse coarse paths.
+
+Size:
+
+- Merge more terrain into larger convex regions; fewer fine records shrink `fineTriangles` and speed up portal searches.

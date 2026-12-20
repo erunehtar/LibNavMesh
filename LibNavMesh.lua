@@ -109,7 +109,7 @@ local TILE_GRID_STEP = TILE_SIZE / TILE_GRID_LAST -- Yards between neighboring g
 local TILE_CELLS_PER_AXIS = 128 -- Fine cells per side of a tile; each cell spans two grid steps.
 local TILE_LAST_CELL = TILE_CELLS_PER_AXIS - 1 -- Highest cell coordinate of a tile.
 
--- Compiled tile data layout (see docs/navmesh-compiler.md)
+-- Compiled tile data layout (see docs/NAVMESH_COMPILER.md)
 --- How generated tile files encode their packed byte fields; one table, as Lua allows a file only 200 local variables.
 local TILE_ENCODING = {
     NAME = "zlib-base64", -- Must match the compiler's kByteEncoding.
@@ -132,7 +132,7 @@ local TRIANGLE_CODE_STEPS = { [0] = 1, 4, 16, 64 } -- Value of one unit of each 
 local TRIANGLE_ABSENT = 0 -- Fine triangle code: no terrain, a missing height, or steep ground, which a player only slides down.
 local TRIANGLE_WALKABLE = 1 -- Fine triangle code: present and not steep. Codes 2 and 3 are water (see SURFACE).
 
--- Walkable surfaces: water classes, ground masks and layers (see docs/navmesh-compiler.md#surface-fields). One table, since the main chunk is
+-- Walkable surfaces: water classes, ground masks and layers (see docs/NAVMESH_COMPILER.md#surface-fields). One table, since the main chunk is
 -- near Lua 5.1's limit of 200 locals; functions on the search's hot path copy the fields they read into locals.
 local SURFACE = {
     DEEP_WATER = 3, -- Triangle code of deep water, where the player fatigues; 2 is other water the player swims in.
@@ -188,7 +188,7 @@ for sampleZ = 0, SURFACE.LAST_SAMPLE do
     end
 end
 
--- Slides: one-way moves down steep ground, from a mouth to a landing (see docs/navmesh-compiler.md#slides).
+-- Slides: one-way moves down steep ground, from a mouth to a landing (see docs/NAVMESH_COMPILER.md#slides).
 local SLIDE = {
     HEADER_BYTES = 32, -- Bytes of the slides field's header: a uint16 index of the first slide of each cluster.
     BYTES = 6, -- Bytes of a slide.
@@ -219,7 +219,7 @@ for value = SURFACE.CELL_MAP_CLASS_STEP, CELL_MAP_FINE_BASE - 1 do
     ADAPTIVE_LEVEL_SIZES[value], ADAPTIVE_LEVEL_ALIGNED[value] = ADAPTIVE_LEVEL_SIZES[level], ADAPTIVE_LEVEL_ALIGNED[level]
 end
 
--- Travel speeds and costs (see docs/player-movement.md)
+-- Travel speeds and costs (see docs/PLAYER_MOVEMENT.md)
 local TRAVEL = {
     GROUND_SPEED = 7, -- Yards per second on the ground when the client gives no usable speed.
     SWIM_SPEED = 4.7222218513489, -- Yards per second swimming when the client gives no usable speed.
@@ -350,7 +350,7 @@ LibNavMesh.DEBUG = false
 --- @field sourceProduct string Source client product.
 --- @field sourceBuild string Source client build.
 
---- Compiled terrain tile emitted by navmesh_compile; see docs/navmesh-compiler.md for the byte layouts.
+--- Compiled terrain tile emitted by navmesh_compile; see docs/NAVMESH_COMPILER.md for the byte layouts.
 --- @class LibNavMesh.CompiledTile
 --- @field schemaVersion integer Generated data schema version.
 --- @field sourceProduct string Source client product.
@@ -5467,7 +5467,7 @@ if LibNavMesh.DEBUG then
         end
     end
 
-    -- Movement measurement (see docs/player-movement.md#swimming)
+    -- Movement measurement (see docs/PLAYER_MOVEMENT.md#swimming)
     local MEASURE_WINDOW_MS = 2000 -- Milliseconds of one kind of movement per printed speed sample.
     local MEASURE_MIN_DISTANCE = 0.5 -- Yards a window must cover for its speed to be printed.
 
