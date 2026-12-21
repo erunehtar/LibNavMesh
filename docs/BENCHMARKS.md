@@ -224,3 +224,40 @@ Lua instructions per query, by [`profile.lua`](PATH_SEARCH_OPTIMIZATION.md#measu
 - **Footprint and disk are unchanged.**
 - **Routes are byte-identical** to the baseline on the three benchmark routes and over the 12,770 queries of `quality.lua`.
 - **In game, searches are 17 to 19% faster.** That is 1.74 to 1.76 times the desktop times, against 1.75 to 1.81 before, as the change also removes Lua and C calls, which cost more in game.
+
+## Stored Hop Paths (2026-12-20)
+
+Stage 2 of the work on search speed: the compiler stores the straightened path of every edge of the cluster graphs in [`clusterPaths`](NAVMESH_COMPILER.md#cluster-paths), and a query follows the stored path of each hop instead of searching the cluster's portal graph again. The compiler places crossings and tests segments exactly as the runtime does, and walks a step between two crossings over its leaf's samples as route assembly does, so a stored path passes the runtime's checks; a hop whose path is missing, or fails them, falls back to the portal search. Desktop Lua 5.1; each time is the median of the medians of eight alternating rounds of `measure.lua`, with the range in parentheses:
+
+| Axis | Faster segment tests | Stored hop paths | Faster segment tests in game | Stored hop paths in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 59 and 68 points | 270 ms (268 to 275), 17.38 MiB | 188 ms (187 to 190), 7.36 MiB | 494 ms (slowest 511) | 346 ms (slowest 371) |
+| stratholme-thandol, 164 and 165 points | 377 ms (375 to 381), 26.42 MiB | 238 ms (238 to 241), 8.85 MiB | 698 ms (slowest 720) | 447 ms (slowest 474) |
+| plaguelands-stranglethorn, 398 and 391 points | 1,236 ms (1,229 to 1,262), 77.04 MiB | 842 ms (838 to 856), 33.53 MiB | 2,255 ms (slowest 2,338) | 1,552 ms (slowest 1,626) |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 62.2 / 79.0 / 2.9 MiB | 110.7 / 135.2 / 4.6 MiB | | 250 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 32.2 / 40.5 / 1.3 MiB | 45.3 / 55.9 / 1.7 MiB | | |
+| Disk, all data | 74.0 MiB | 102.9 MiB | | |
+
+In game, each time is the median of 12 synchronous calls with the [macro](#in-game-reference-2026-12-18); the earlier figures are those of the [faster segment tests](#faster-segment-tests-2026-12-20). The footprint is `GetAddOnMemoryUsage` right after a reload.
+
+Lua instructions per query, by [`profile.lua`](PATH_SEARCH_OPTIMIZATION.md#measuring):
+
+| Phase | stormwind-blackrock | stratholme-thandol | plaguelands-stranglethorn |
+| --- | --- | --- | --- |
+| Whole query | 61.4 → 45.7 M | 87.8 → 61.0 M | 276.9 → 202.0 M |
+| Hop portal searches | 10.9 → 0 M | 16.5 → 0 M | 47.7 → 1.0 M |
+| Stored hop paths | 0 → 0.06 M | 0 → 0.08 M | 0 → 0.22 M |
+| Stored path tests | 0 → 0.47 M | 0 → 0.85 M | 0 → 2.43 M |
+| Assembly | 5.6 → 0.5 M | 11.8 → 0.2 M | 31.9 → 0.7 M |
+| Greedy smoothing | 2.6 → 1.1 M | 4.6 → 1.5 M | 14.7 → 5.9 M |
+| Exhaustive smoothing | 8.9 → 10.1 M | 17.7 → 19.1 M | 47.4 → 50.6 M |
+| Pulling tight | 16.4 → 16.6 M | 21.8 → 23.9 M | 62.7 → 68.9 M |
+| Verification | 0.5 → 0.5 M | 0.8 → 0.9 M | 2.5 → 2.5 M |
+
+- **Searches are 30 to 37% faster** on the desktop and 30 to 36% faster in game, from 26 to 31% fewer instructions. The hop portal searches, 17 to 19% of the instructions before, are gone except where a stored path is missing or fails, and the assembled route falls from 1,541 to 242 points on stormwind-blackrock. That is 1.84 to 1.88 times the desktop times in game, against 1.74 to 1.76 before, as the work left is mostly segment tests.
+- **Allocation falls by 57 to 67%,** since the hop searches no longer create search leaves and nodes.
+- **Following a stored path costs 1.0 to 1.4% of the instructions,** almost all of it testing the path's segments before it is taken, 148 to 690 tests per route, since stored positions are rounded and the entrances' surfaces are only chosen at runtime. `profile.lua` now reports these tests as their own phase; before, it counted them as verification.
+- **Exhaustive smoothing and pulling tight take 6 to 9% more instructions together,** while greedy smoothing takes 58 to 66% fewer: the assembled route has far fewer points, farther apart, so each segment test walks further. Verification is unchanged, one test per route segment.
+- **The initial footprint grows by 48.5 MiB on Azeroth (78%) and 56.2 MiB on Kalimdor (71%), and the data on disk by 28.9 MiB (39%).** This is the price of the change: `clusterPaths` takes 69,143 decoded bytes per tile on Azeroth, three times `clusterGraph`, and every tile is loaded in full. In game, the addon takes 250 MiB with all three maps loaded.
+- **Routes are as good or better.** On the 12,770 queries of `quality.lua`, no route is lost or gained; the total travel time is 0.998 to 0.999 of before on every set, the median ratio 1.000 and the worst single route 1.147. Judged in game, the routes are the best so far.
+- **Stored paths are used almost everywhere.** The compiler leaves 0.7% of the edges without a path, and 0.3 to 0.8% of the stored paths followed fall back at runtime, on random queries; all of them involve layer pieces, from rounding stored positions to 1/64 of a sample.

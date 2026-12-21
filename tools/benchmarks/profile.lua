@@ -26,8 +26,8 @@ local ROUTES = {
 }
 local OTHER = "rest" -- Phase of work outside every wrapped function.
 local PHASES = { -- Report order.
-    "endpoint location", "endpoint floods", "cluster search", "straight hop tests", "hop portal searches", "whole-map portal search",
-    "assembly", "greedy smoothing", "exhaustive smoothing", "pull tight", "verification", OTHER,
+    "endpoint location", "endpoint floods", "cluster search", "stored hop paths", "stored path tests", "straight hop tests", "hop portal searches",
+    "whole-map portal search", "assembly", "greedy smoothing", "exhaustive smoothing", "pull tight", "verification", OTHER,
 }
 
 local dataDirectory = assert(arg[1], USAGE)
@@ -49,6 +49,7 @@ local functionCalls = {} -- Calls of each wrapped segment test, by function.
 local sizes = {} -- Route points after each step of the last route built.
 local phase = nil -- Phase running, nil outside every phase.
 local segmentDepth = 0 -- Segment tests running, nested.
+local hopDepth = 0 -- Hop expansions running, nested.
 local context = nil -- Context of the query, seen first by LocateEndpoint.
 local profiling = false
 local lastMemory, lastExpanded = 0, 0
@@ -62,7 +63,7 @@ local function Reset()
     for _, name in ipairs(PHASES) do
         instructions[name], segmentInstructions[name], allocated[name], calls[name], expansions[name], segmentCalls[name] = 0, 0, 0, 0, 0, 0
     end
-    functionCalls, sizes, phase, segmentDepth, context = {}, {}, nil, 0, nil
+    functionCalls, sizes, phase, segmentDepth, hopDepth, context = {}, {}, nil, 0, 0, nil
 end
 
 local function CountHook()
@@ -97,6 +98,12 @@ local function Leave(...)
     return ...
 end
 
+--- Leave a hop expansion and pass its results through, without allocating.
+local function LeaveHop(...)
+    hopDepth = hopDepth - 1
+    return ...
+end
+
 --- Wrap a function as a phase, unless a phase is already running.
 --- @param name string|fun(...): string Phase, or a function of the arguments that returns it.
 --- @param fn function
@@ -121,7 +128,7 @@ end
 --- Wrap a segment test, so its instructions count as segment tests of the phase running.
 --- @param label string
 --- @param fn function
---- @param outside? string Phase charged when the test runs outside every phase.
+--- @param outside? string|fun(...): string Phase charged when the test runs outside every phase.
 --- @return function wrapped
 local function WrapSegmentTest(label, fn, outside)
     local function Run(...)
@@ -163,7 +170,7 @@ WrapUpvalue(core, "SearchPortalGraph", function(fn)
     end, fn)
 end)
 WrapUpvalue(core, "SearchClusterGraph", function(fn) return WrapPhase("cluster search", fn) end)
-local isSegmentWalkable = WrapUpvalue(core, "IsSegmentWalkable", function(fn) return WrapSegmentTest("IsSegmentWalkable", fn, "straight hop tests") end)
+local isSegmentWalkable = WrapUpvalue(Surface.ExpandHop, "IsSegmentWalkable", function(fn) return WrapSegmentTest("IsSegmentWalkable", fn, "straight hop tests") end)
 WrapUpvalue(isSegmentWalkable, "IsSegmentInteriorWalkable", function(fn) return WrapSegmentTest("IsSegmentInteriorWalkable", fn) end)
 local smoothPath = support.upvalue(core, "SmoothPath")
 WrapUpvalue(smoothPath, "SmoothPass", function(fn)
@@ -173,6 +180,7 @@ WrapUpvalue(smoothPath, "SmoothPass", function(fn)
         sizes[exhaustive and "exhaustive" or "greedy"] = #results[1]
     end)
 end)
+Surface.GetHopPath = WrapPhase("stored hop paths", Surface.GetHopPath)
 local buildRoute = Surface.BuildRoute
 Surface.BuildRoute = WrapPhase("assembly", buildRoute, function(results, _, nodes)
     sizes.nodes, sizes.assembled = #nodes, #results[1]
@@ -180,7 +188,15 @@ end)
 Surface.PullTight = WrapPhase("pull tight", Surface.PullTight, function(results)
     sizes.tight = #results[1]
 end)
-Surface.IsRouteSegmentWalkable = WrapSegmentTest("IsRouteSegmentWalkable", Surface.IsRouteSegmentWalkable, "verification")
+-- A hop expansion tests a stored path's segments outside every phase; any other route segment test outside them is verification.
+local expandHop = Surface.ExpandHop
+Surface.ExpandHop = function(...)
+    hopDepth = hopDepth + 1
+    return LeaveHop(expandHop(...))
+end
+Surface.IsRouteSegmentWalkable = WrapSegmentTest("IsRouteSegmentWalkable", Surface.IsRouteSegmentWalkable, function()
+    return hopDepth > 0 and "stored path tests" or "verification"
+end)
 Surface.IsMixedSegmentWalkable = WrapSegmentTest("IsMixedSegmentWalkable", Surface.IsMixedSegmentWalkable)
 local listCorners = Surface.ListCorners
 Surface.ListCorners = function(...)

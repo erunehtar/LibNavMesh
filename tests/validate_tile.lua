@@ -1,4 +1,4 @@
--- Check the structure of one generated tile: the cell map partition, the fine triangle records and the cluster graph.
+-- Check the structure of one generated tile: the cell map partition, the fine triangle records, the cluster graph and its paths.
 -- usage: lua tests\validate_tile.lua <generated-tile.lua>
 -- validate_map.lua runs this file on every tile of a map.
 local tile
@@ -7,7 +7,7 @@ LibStub = function()
         RegisterTile = function(value)
             tile = value
             assert(tile.encoding == "zlib-base64", "tile has the encoding " .. tostring(tile.encoding))
-            for _, field in ipairs({ "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces",
+            for _, field in ipairs({ "cellMap", "fineTriangles", "clusterGraph", "clusterPaths", "groupExtras", "groundMasks", "layerCells", "layerPieces",
                 "layerMasks", "layerLinks", "linkGaps", "slides" }) do
                 if tile[field] then
                     local compressed = assert(C_EncodingUtil.DecodeBase64(tile[field]), field .. " is not Base64")
@@ -260,6 +260,7 @@ end
 
 -- A map compile adds the cluster graph: 16 cluster offsets, then per cluster its entrance portal keys, hub masks, and edge lists.
 local entrances, edges = 0, 0
+local edgeCounts = {} -- Edges of each entrance, by cluster, then entrance index from 0.
 if tile.clusterGraph then
     local data = tile.clusterGraph
     local function u32(offset)
@@ -329,6 +330,7 @@ if tile.clusterGraph then
             end
         end
         local anyTiered = false
+        edgeCounts[cluster] = { n = count }
         for source = 0, count - 1 do
             -- Where some edge needs a fall limit above the first, each entrance counts its edges up to each limit.
             local tierCounts = {}
@@ -358,6 +360,7 @@ if tile.clusterGraph then
                 offset = offset + (mode == 4 and 7 or mode == 3 and 5 or 3)
             end
             edges = edges + edgeCount
+            edgeCounts[cluster][source] = edgeCount
         end
         assert(anyTiered == tiered, "a cluster without further fall tiers has counts for them")
         entrances = entrances + count
@@ -365,7 +368,64 @@ if tile.clusterGraph then
     end
     assert(expectedOffset == #data, "cluster graph has trailing bytes")
 end
+
+-- Cluster paths: 16 cluster offsets, then per cluster the offset of each entrance's first path, and a path per edge in the graph's order:
+-- a header with the count of inner points (bit 14 when none is stored, bit 15 when two surfaces follow), then its points, each an X and
+-- a Z in 64ths of a sample from the cluster's corner (bit 15 of X for a slide's mouth, of Z when two surfaces follow).
+local pathPoints, missingPaths = 0, 0
+if tile.clusterPaths then
+    assert(tile.clusterGraph, "cluster paths without a cluster graph")
+    local data = tile.clusterPaths
+    local function u32(offset)
+        local a, b, c, d = string.byte(data, offset + 1, offset + 4)
+        return a + b * 256 + c * 65536 + d * 16777216
+    end
+    -- A stored surface is 0 for the ground, else 1 + the piece's cell in the cluster * 64 + its piece number.
+    local function checkSurface(cluster, word)
+        if word > 0 then
+            local piece, cell = (word - 1) % 64, math.floor((word - 1) / 64)
+            local pieces = cellPieces[(math.floor(cluster / 4) * 32 + math.floor(cell / 32)) * 128 + cluster % 4 * 32 + cell % 32]
+            assert(pieces and piece < pieces[2], "a path names a missing layer piece")
+        end
+    end
+    local offset = 64
+    for cluster = 0, 15 do
+        assert(u32(cluster * 4) == offset, "cluster path blocks must be contiguous and in order")
+        local counts = edgeCounts[cluster]
+        local entranceTable = offset
+        offset = offset + counts.n * 4
+        for source = 0, counts.n - 1 do
+            assert(u32(entranceTable + source * 4) == offset, "entrance paths must be contiguous and in order")
+            for _ = 1, counts[source] do
+                local header = u16(data, offset)
+                offset = offset + 2
+                if header == 16384 then
+                    missingPaths = missingPaths + 1
+                else
+                    assert(header % 32768 < 16384, "a path header has stray flags")
+                    if header >= 32768 then
+                        header = header - 32768
+                        checkSurface(cluster, u16(data, offset))
+                        checkSurface(cluster, u16(data, offset + 2))
+                        offset = offset + 4
+                    end
+                    for _ = 1, header do
+                        local z = u16(data, offset + 2)
+                        offset = offset + 4
+                        if z >= 32768 then
+                            checkSurface(cluster, u16(data, offset))
+                            checkSurface(cluster, u16(data, offset + 2))
+                            offset = offset + 4
+                        end
+                    end
+                    pathPoints = pathPoints + header
+                end
+            end
+        end
+    end
+    assert(offset == #data, "cluster paths have trailing bytes")
+end
 print("compiler tile test passed: " .. merged .. " merged leaves, " .. records .. " fine records (" .. walkable .. " walkable, "
     .. absent .. " absent triangles), " .. empty .. " empty groups, " .. entrances .. " cluster entrances, "
     .. edges .. " cluster edges, " .. maskedCells .. " masked cells, " .. nextPiece .. " layer pieces, " .. nextLink .. " layer links, "
-    .. slideCount .. " slides")
+    .. slideCount .. " slides, " .. pathPoints .. " path points, " .. missingPaths .. " paths not stored")

@@ -66,7 +66,7 @@ local compiledTiles = upvalue(library.RegisterTile, "compiledTiles")
 local registerTile = library.RegisterTile
 if flat then
     library.RegisterTile = function(tile)
-        tile.clusterGraph = nil
+        tile.clusterGraph, tile.clusterPaths = nil, nil
         return registerTile(tile)
     end
 end

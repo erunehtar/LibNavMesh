@@ -115,7 +115,8 @@ local TILE_ENCODING = {
     NAME = "zlib-base64", -- Must match the compiler's kByteEncoding.
     ZLIB = 1, -- Enum.CompressionMethod.Zlib.
     FIELDS = {
-        "cellMap", "fineTriangles", "clusterGraph", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "linkGaps", "slides",
+        "cellMap", "fineTriangles", "clusterGraph", "clusterPaths", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "linkGaps",
+        "slides",
     },
     DecodeBase64 = C_EncodingUtil and C_EncodingUtil.DecodeBase64,
     DecompressString = C_EncodingUtil and C_EncodingUtil.DecompressString,
@@ -172,6 +173,11 @@ local SURFACE = {
     -- sample on a diagonal belongs to the lower of its two triangles, as navmesh_compile assigns them.
     SAMPLE_TRIANGLE = {},
     SAMPLE_TRIANGLE_STEP = {}, -- TRIANGLE_CODE_STEPS of each sample's triangle type, by sampleZ * 16 + sampleX.
+    -- Cluster paths: the compiler's straightened path of every edge (see docs/NAVMESH_COMPILER.md#cluster-paths).
+    PATH_UNITS_PER_SAMPLE = 64, -- A stored path position is in these fractions of a raster sample from its cluster's corner.
+    PATH_FLAG = 32768, -- Bit 15 of a path header (surfaces follow), of a point's X (a slide's mouth) or of its Z (surfaces follow).
+    PATH_MISSING = 16384, -- Bit 14 of a path header: the compiler stored no path for the edge.
+    PATH_PIECE_SLOTS = 64, -- A stored surface is 1 + its cell in the cluster * this + its piece number; 0 is the ground.
 }
 for sampleZ = 0, SURFACE.LAST_SAMPLE do
     for sampleX = 0, SURFACE.LAST_SAMPLE do
@@ -367,6 +373,7 @@ LibNavMesh.DEBUG = false
 --- @field cellMap string One little-endian uint16 per 2-by-2 cell group: a merged leaf's level and class, or the group's fine record.
 --- @field fineTriangles string Fine records of 16 triangle codes of 2 bits.
 --- @field clusterGraph string? Packed cluster entrances and intra-cluster lengths for hierarchical search.
+--- @field clusterPaths string? The straightened path of every edge of the cluster graph, in its order.
 --- @field groupExtras string? Per extended record: four uint16 ground mask numbers, then four uint16 layer cell numbers.
 --- @field groundMasks string? Ground masks of 33 bytes: walkable samples at terrain level, then the open sides of the triangles.
 --- @field layerCells string? Layer cells of 10 bytes: cell, first piece, piece count, first link and link count.
@@ -552,6 +559,7 @@ function LibNavMesh.RegisterTile(tile)
         or type(tile.fineTriangles) ~= "string"
         or #tile.fineTriangles % FINE_RECORD_BYTES ~= 0
         or (tile.clusterGraph ~= nil and (type(tile.clusterGraph) ~= "string" or #tile.clusterGraph < CLUSTER_GRAPH_HEADER_BYTES))
+        or (tile.clusterPaths ~= nil and (type(tile.clusterPaths) ~= "string" or #tile.clusterPaths < CLUSTER_GRAPH_HEADER_BYTES or not tile.clusterGraph))
         or (tile.slides ~= nil and (type(tile.slides) ~= "string" or #tile.slides < SLIDE.HEADER_BYTES
             or (#tile.slides - SLIDE.HEADER_BYTES) % SLIDE.BYTES ~= 0))
     -- The surface fields come together or not at all; their records have fixed sizes.
@@ -592,6 +600,7 @@ function LibNavMesh.RegisterTile(tile)
             and existing.cellMap == tile.cellMap
             and existing.fineTriangles == tile.fineTriangles
             and existing.clusterGraph == tile.clusterGraph
+            and existing.clusterPaths == tile.clusterPaths
             and existing.groupExtras == tile.groupExtras
             and existing.groundMasks == tile.groundMasks
             and existing.layerCells == tile.layerCells
@@ -3425,6 +3434,151 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     return hops, parentCluster, distance
 end
 
+--- The compiler's straightened path between two entrances of a cluster.
+--- @class LibNavMesh.HopPath
+--- @field startOut integer Surface the path leaves its first entrance on: 0 for the ground, else the layer piece's leaf key.
+--- @field endIn integer Surface it reaches its last entrance on; for a slide, the surface of the slide's mouth.
+--- @field points LibNavMesh.RoutePoint[] Its points between the two entrances.
+
+--- Decode a surface of a stored path.
+--- @param word integer Stored surface: 0 for the ground, else 1 + the piece's cell in the cluster * SURFACE.PATH_PIECE_SLOTS + its piece number.
+--- @param tileIndex integer Tile of the cluster.
+--- @param cellX integer First cell X of the cluster.
+--- @param cellZ integer First cell Z of the cluster.
+--- @return integer surface 0 for the ground, else the layer piece's leaf key.
+function Surface.DecodePathSurface(word, tileIndex, cellX, cellZ)
+    if word == 0 then
+        return 0
+    end
+    local piece = (word - 1) % SURFACE.PATH_PIECE_SLOTS
+    local cell = (word - 1 - piece) / SURFACE.PATH_PIECE_SLOTS
+    local offsetX = cell % CLUSTER_CELLS
+    return Surface.GetNodeLeafKey(tileIndex, cellX + offsetX, cellZ + (cell - offsetX) / CLUSTER_CELLS, SURFACE.NODE_BASE + piece)
+end
+
+--- Return the path the compiler stored for a hop of a cluster route between two entrances: that of the edge the cluster search took.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param cluster integer Cluster the hop is walked in.
+--- @param from integer Entrance the hop starts at.
+--- @param to integer Entrance it ends at.
+--- @param fromCost number Cost of the route up to the first entrance, as the cluster search found it.
+--- @param toCost number Cost of the route up to the second.
+--- @return LibNavMesh.HopPath? path The path, or nil when the tile stores none for the edge.
+function Surface.GetHopPath(context, cluster, from, to, fromCost, toCost)
+    local tiles = context.tiles
+    local localCluster = cluster % CLUSTERS_PER_TILE
+    local tileIndex = (cluster - localCluster) / CLUSTERS_PER_TILE
+    local tile = tiles[tileIndex]
+    local paths = tile and tile.clusterPaths
+    local block = paths and GetClusterBlock(tiles, cluster)
+    local index, targetIndex = block and block.indexOf[from], block and block.indexOf[to]
+    if not index or not targetIndex then
+        return nil
+    end
+
+    -- Find the edge by its target and cost, which the cluster search added with this same expression.
+    local data, paces = block.data, context.paces
+    local groundScale, swimScale, deepScale = paces[1] * CLUSTER_COST_SCALE, paces[2] * CLUSTER_COST_SCALE, paces[3] * CLUSTER_COST_SCALE
+    local mode = block.mode
+    local edgeBytes, edgeScale = CLUSTER_EDGE_BYTES[mode], mode == 1 and swimScale or mode == 2 and deepScale or groundScale
+    local offset = block.rows[index]
+    local countOffset = block.countBytes > 2 and offset + context.fallTier * 2 or offset
+    local count = ReadUInt16(data, countOffset)
+    offset = offset + block.countBytes
+    local edge ---@type integer?
+    for number = 0, count - 1 do
+        local edgeOffset = offset + number * edgeBytes
+        local low, middle, high = byte(data, edgeOffset + 1, edgeOffset + 3)
+        local middleBit = middle % 2
+        if low + middleBit * 256 + 1 == targetIndex then
+            local cost = fromCost + ((middle - middleBit) / 2 + high * 128) * edgeScale
+            if edgeBytes > 3 then
+                local swimLow, swimHigh, deepLow, deepHigh = byte(data, edgeOffset + 4, edgeOffset + edgeBytes)
+                cost = cost + (swimLow + swimHigh * 256) * swimScale
+                if deepLow then
+                    cost = cost + (deepLow + deepHigh * 256) * deepScale
+                end
+            end
+            if cost == toCost then
+                edge = number
+                break
+            end
+        end
+    end
+    if not edge then
+        return nil
+    end
+
+    -- Skip the paths of the entrance's edges before it; each is a header, two surfaces when flagged, then its points.
+    local byte1, byte2, byte3, byte4 = byte(paths, localCluster * 4 + 1, localCluster * 4 + 4)
+    offset = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216 + (index - 1) * 4
+    byte1, byte2, byte3, byte4 = byte(paths, offset + 1, offset + 4)
+    offset = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
+    local flag, missing = SURFACE.PATH_FLAG, SURFACE.PATH_MISSING
+    for _ = 1, edge do
+        local header = ReadUInt16(paths, offset)
+        offset = offset + 2
+        if header < missing or header >= flag then
+            if header >= flag then
+                header, offset = header - flag, offset + 4
+            end
+            for _ = 1, header do
+                offset = offset + (ReadUInt16(paths, offset + 2) >= flag and 8 or 4)
+            end
+        end
+    end
+    local header = ReadUInt16(paths, offset)
+    offset = offset + 2
+    if header >= missing and header < flag then
+        return nil
+    end
+
+    local clusterX = localCluster % CLUSTERS_PER_AXIS
+    local cellX, cellZ = clusterX * CLUSTER_CELLS, (localCluster - clusterX) / CLUSTERS_PER_AXIS * CLUSTER_CELLS
+    local startOut, endIn = 0, 0
+    if header >= flag then
+        header = header - flag
+        startOut = Surface.DecodePathSurface(ReadUInt16(paths, offset), tileIndex, cellX, cellZ)
+        endIn = Surface.DecodePathSurface(ReadUInt16(paths, offset + 2), tileIndex, cellX, cellZ)
+        offset = offset + 4
+    end
+    local samples = SURFACE.SAMPLES_PER_CELL
+    local points = {} --- @type LibNavMesh.RoutePoint[]
+    local mouth ---@type LibNavMesh.RoutePoint?
+    for number = 1, header do
+        local x, z = ReadUInt16(paths, offset), ReadUInt16(paths, offset + 2)
+        offset = offset + 4
+        local isMouth = x >= flag
+        if isMouth then
+            x = x - flag
+        end
+        local inSurface, outSurface = 0, 0
+        if z >= flag then
+            z = z - flag
+            inSurface = Surface.DecodePathSurface(ReadUInt16(paths, offset), tileIndex, cellX, cellZ)
+            outSurface = Surface.DecodePathSurface(ReadUInt16(paths, offset + 2), tileIndex, cellX, cellZ)
+            offset = offset + 4
+        end
+        -- The same expression as a sample's center, so a position on the sample grid comes out the same.
+        local point = {
+            worldX = tile.originZ + (cellZ * samples + z / SURFACE.PATH_UNITS_PER_SAMPLE) * SURFACE.STEP,
+            worldY = tile.originX + (cellX * samples + x / SURFACE.PATH_UNITS_PER_SAMPLE) * SURFACE.STEP,
+            inSurface = inSurface,
+            outSurface = outSurface,
+        }
+        -- A link crossed inside the path lies on both its surfaces; a slide's two ends do not.
+        if inSurface ~= outSurface and not isMouth and not mouth then
+            point.otherInSurface, point.otherOutSurface = outSurface, inSurface
+        end
+        if mouth then
+            mouth.slideTo = point
+        end
+        mouth = isMouth and point or nil
+        points[number] = point
+    end
+    return { startOut = startOut, endIn = endIn, points = points }
+end
+
 --- Return the registered tile containing a world position, looked up by tile index without building a string key.
 --- @param tiles table<integer, LibNavMesh.CompiledTile> Map tiles by tile index (tileY * 64 + tileX).
 --- @param worldX number Position on the vertical-on-map axis.
@@ -4359,13 +4513,159 @@ function Surface.GetNodeLeaves(context, node)
     return (node - side) / PORTAL_SIDE_SLOTS, sampleA, leafB, sampleB
 end
 
+--- Return the other surface a route point at a search node lies on: at a link or a slide that joins a layer piece, the one of the
+--- node's two surfaces that is not the given one, as Surface.BuildRoute sets it.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param node integer Registered portal key.
+--- @param surface integer Surface the route reaches or leaves the point on.
+--- @return integer? other The other surface, or nil where the node lies on the ground alone.
+function Surface.GetNodeOtherSurface(context, node, surface)
+    local leafA, _, leafB = Surface.GetNodeLeaves(context, node)
+    local pieceBase = SURFACE.PIECE_LEAF_BASE
+    if not leafB or (leafA < pieceBase and leafB < pieceBase) then
+        return nil
+    end
+    local surfaceA = leafA >= pieceBase and leafA or 0
+    return surface == surfaceA and (leafB >= pieceBase and leafB or 0) or surfaceA
+end
+
+--- Turn the hops of a cluster route into search nodes. A hop between two entrances follows the path the compiler stored for it; one
+--- from the origin or to the destination follows the tree of that endpoint's flood. Either walks straight on the ground instead when
+--- that is allowed and no slower, and a hop without a path is searched inside its cluster.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param hops integer[] Nodes of the cluster route, from the origin to the destination.
+--- @param hopClusters integer[] Cluster in which each hop is walked, indexed by the hop's end.
+--- @param hopCosts table<integer, number> Cost from the origin to each hop, negated except the destination's.
+--- @param originParent table<integer, integer> Previous node of every node the origin's flood reached.
+--- @param destinationParent table<integer, integer> Next node toward the destination of every node its flood reached.
+--- @return integer[]? nodes Search nodes from the origin to the destination, or nil when a hop cannot be walked inside its cluster.
+--- @return table<integer, boolean> directHops Hops walked straight on the ground, by the index of their first node.
+--- @return table<integer, LibNavMesh.HopPath> hopPaths Stored paths of hops, by the index of their first node.
+function Surface.ExpandHops(context, hops, hopClusters, hopCosts, originParent, destinationParent)
+    local nodes, directHops, hopPaths = { FIND_PATH_ORIGIN }, {}, {} --- @type integer[], table<integer, boolean>, table<integer, LibNavMesh.HopPath>
+    for index = 2, #hops do
+        local from, to = hops[index - 1], hops[index]
+        local expansion = Surface.ExpandHop(context, from, to, hopClusters[to], hopCosts, originParent, destinationParent)
+        if not expansion then
+            return nil, directHops, hopPaths
+        end
+        if expansion == true then
+            directHops[#nodes] = true
+            nodes[#nodes + 1] = to
+        elseif expansion.points then
+            hopPaths[#nodes] = expansion --[[@as LibNavMesh.HopPath]]
+            nodes[#nodes + 1] = to
+        else
+            for segmentIndex = 1, #expansion do
+                nodes[#nodes + 1] = expansion[segmentIndex]
+            end
+        end
+    end
+    return nodes, directHops, hopPaths
+end
+
+--- Expand one hop of a cluster route, as Surface.ExpandHops describes.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param from integer First node of the hop.
+--- @param to integer Last node of the hop.
+--- @param cluster integer Cluster the hop is walked in.
+--- @param hopCosts table<integer, number> Cost from the origin to each hop, negated except the destination's.
+--- @param originParent table<integer, integer> Previous node of every node the origin's flood reached.
+--- @param destinationParent table<integer, integer> Next node toward the destination of every node its flood reached.
+--- @return (LibNavMesh.HopPath|integer[]|true)? expansion Its stored path, the nodes after its first, true for a straight hop, or nil
+--- when it cannot be walked inside its cluster.
+function Surface.ExpandHop(context, from, to, cluster, hopCosts, originParent, destinationParent)
+    local endpoints, paces = context.endpoints, context.paces
+    if not endpoints[from] then
+        EnsureSearchPortal(context, from)
+    end
+    if not endpoints[to] then
+        EnsureSearchPortal(context, to)
+    end
+    -- Stored positions are rounded, and the entrances' surfaces are chosen here, so the whole path is tested now, between the entrances'
+    -- points with the surfaces Surface.BuildRoute gives them, and assembly takes it as it is.
+    local path = not endpoints[from] and not endpoints[to] and Surface.GetHopPath(context, cluster, from, to, -hopCosts[from], -hopCosts[to])
+    if path then
+        local fromX, fromY = Surface.GetNodePoint(context, from)
+        local last = { worldX = fromX, worldY = fromY, inSurface = 0, outSurface = path.startOut } --- @type LibNavMesh.RoutePoint
+        last.otherOutSurface = Surface.GetNodeOtherSurface(context, from, path.startOut)
+        local finish ---@type LibNavMesh.RoutePoint
+        if to >= SLIDE.PORTAL_BASE then
+            finish = { worldX = context.slideX[to], worldY = context.slideY[to], inSurface = 0, outSurface = 0 }
+        else
+            local toX, toY = Surface.GetNodePoint(context, to)
+            finish = { worldX = toX, worldY = toY, inSurface = path.endIn, outSurface = 0 }
+            finish.otherInSurface = Surface.GetNodeOtherSurface(context, to, path.endIn)
+        end
+        local points = path.points
+        for index = 1, #points + 1 do
+            local point = points[index] or finish
+            if not Surface.IsRouteSegmentWalkable(context, last, point) then
+                path = nil
+                break
+            end
+            last = point
+        end
+        if path then
+            return path
+        end
+    end
+
+    local fromX, fromY, fromGround = Surface.GetNodePoint(context, from)
+    local toX, toY, toGround = Surface.GetNodePoint(context, to)
+    if fromGround and toGround and to < SLIDE.PORTAL_BASE then
+        local walkable, segmentCost = IsSegmentWalkable(context, fromX, fromY, toX, toY)
+        if walkable then
+            local deltaX, deltaY = toX - fromX, toY - fromY
+            if segmentCost <= sqrt(deltaX * deltaX + deltaY * deltaY) * context.fastestPace * (1 + TRAVEL.COST_TOLERANCE)
+                or segmentCost <= abs(hopCosts[to]) - abs(hopCosts[from]) + CLUSTER_COST_SCALE * paces[3] then
+                return true
+            end
+        end
+    end
+
+    local segment, node = {}, to
+    if from == FIND_PATH_ORIGIN and to ~= FIND_PATH_DESTINATION then
+        while node ~= from do
+            segment[#segment + 1] = node
+            node = originParent[node]
+        end
+    elseif to == FIND_PATH_DESTINATION and from ~= FIND_PATH_ORIGIN then
+        -- The destination's flood runs backward, so its tree already leads toward the destination.
+        local forward = {} --- @type integer[]
+        node = destinationParent[from]
+        while node do
+            forward[#forward + 1] = node
+            node = destinationParent[node]
+        end
+        return forward
+    else
+        local _, parent = SearchPortalGraph(context, cluster, false, from, to)
+        if not parent[to] then
+            return nil
+        end
+        while node ~= from do
+            segment[#segment + 1] = node
+            node = parent[node]
+        end
+    end
+    -- Reverse into walking order.
+    local count = #segment
+    for index = 1, floor(count / 2) do
+        segment[index], segment[count - index + 1] = segment[count - index + 1], segment[index]
+    end
+    return segment
+end
+
 --- Turn the search nodes of a route into route points, each with the surfaces on its two sides, and walk a hop that a straight
---- segment cannot over the samples of its leaf. A slide becomes two points, its mouth and its landing.
+--- segment cannot over the samples of its leaf. A slide becomes two points, its mouth and its landing. A hop with a stored path
+--- follows its points, which Surface.ExpandHop has tested.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param nodes integer[] Search nodes from the origin to the destination.
 --- @param directHops table<integer, boolean> Hops walked straight on the ground, by the index of their first node.
+--- @param hopPaths table<integer, LibNavMesh.HopPath> Stored paths of hops between two entrances, by the index of their first node.
 --- @return LibNavMesh.RoutePoint[] route Route points.
-function Surface.BuildRoute(context, nodes, directHops)
+function Surface.BuildRoute(context, nodes, directHops, hopPaths)
     local count = #nodes
     local points, leaves, samples = {}, {}, {}
     local mouths = {} --- @type table<integer, LibNavMesh.RoutePoint> Mouths of the slides, by node index; points holds their landings.
@@ -4389,7 +4689,8 @@ function Surface.BuildRoute(context, nodes, directHops)
     local previous
     for index = 1, count - 1 do
         local hopLeaf = false
-        if not directHops[index] then
+        local path = hopPaths[index]
+        if not directHops[index] and not path then
             local here, there = leaves[index], leaves[index + 1]
             for side = mouths[index] and 2 or 1, 2 do
                 local leaf = here[side]
@@ -4401,8 +4702,8 @@ function Surface.BuildRoute(context, nodes, directHops)
         hopLeaves[index] = hopLeaf
         previous = hopLeaf
         local surface = hopLeaf and hopLeaf >= SURFACE.PIECE_LEAF_BASE and hopLeaf or 0
-        points[index].outSurface = surface
-        points[index + 1].inSurface = surface
+        points[index].outSurface = path and path.startOut or surface
+        points[index + 1].inSurface = path and path.endIn or surface
     end
     points[1].inSurface = points[1].outSurface
     points[count].outSurface = points[count].inSurface
@@ -4419,8 +4720,13 @@ function Surface.BuildRoute(context, nodes, directHops)
     local route = { points[1] }
     for index = 1, count - 1 do
         local from, to = points[index], mouths[index + 1] or points[index + 1]
-        local hopLeaf = hopLeaves[index]
-        if hopLeaf and not Surface.IsRouteSegmentWalkable(context, from, to) then
+        local hopLeaf, path = hopLeaves[index], hopPaths[index]
+        if path then
+            local pathPoints = path.points
+            for pathIndex = 1, #pathPoints do
+                route[#route + 1] = pathPoints[pathIndex]
+            end
+        elseif hopLeaf and not Surface.IsRouteSegmentWalkable(context, from, to) then
             local walk = Surface.WalkLeaf(context, hopLeaf, from, to, samples[index][hopLeaf], samples[index + 1][hopLeaf])
             if walk then
                 for walkIndex = 1, #walk do
@@ -4946,13 +5252,14 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
 
     local nodes --- @type integer[]?
     local directHops = {} --- @type table<integer, boolean> Hops walked straight on the ground, by the index of their first node.
+    local hopPaths ---@type table<integer, LibNavMesh.HopPath>?
     if direct and originLeaf[2] <= context.fastestPace then
         nodes = { FIND_PATH_ORIGIN, FIND_PATH_DESTINATION }
     elseif hierarchicalMaps[origin.mapID] then
         local originCluster, destinationCluster = originLeaf[1], destinationLeaf[1]
-        local fromOrigin = SearchPortalGraph(context, originCluster, false, FIND_PATH_ORIGIN)
+        local fromOrigin, originParent = SearchPortalGraph(context, originCluster, false, FIND_PATH_ORIGIN)
         Surface.LoadIncomingSlides(context, destinationCluster)
-        local toDestination = SearchPortalGraph(context, destinationCluster, true, FIND_PATH_DESTINATION)
+        local toDestination, destinationParent = SearchPortalGraph(context, destinationCluster, true, FIND_PATH_DESTINATION)
         if direct then
             -- Straight across a leaf of a slower class, such as a lake, competes with the ways around it.
             local deltaX, deltaY = destination.worldX - origin.worldX, destination.worldY - origin.worldY
@@ -5010,49 +5317,7 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
             end
             return nil, "NO_PATH", "no permitted walking route connects the terrain triangles"
         end
-        -- Walk each hop in a straight line on the ground when that is allowed and no slower than the hop's compiled path, which may
-        -- avoid water the line crosses; otherwise with a portal search inside its cluster.
-        local endpoints = context.endpoints
-        nodes = { FIND_PATH_ORIGIN }
-        for index = 2, #hops do
-            local from, to = hops[index - 1], hops[index]
-            if not endpoints[from] then
-                EnsureSearchPortal(context, from)
-            end
-            if not endpoints[to] then
-                EnsureSearchPortal(context, to)
-            end
-            local fromX, fromY, fromGround = Surface.GetNodePoint(context, from)
-            local toX, toY, toGround = Surface.GetNodePoint(context, to)
-            local straight = false
-            if fromGround and toGround and to < SLIDE.PORTAL_BASE then
-                local walkable, segmentCost = IsSegmentWalkable(context, fromX, fromY, toX, toY)
-                if walkable then
-                    local deltaX, deltaY = toX - fromX, toY - fromY
-                    straight = segmentCost <= sqrt(deltaX * deltaX + deltaY * deltaY) * context.fastestPace * (1 + TRAVEL.COST_TOLERANCE)
-                        or segmentCost <= abs(hopCosts[to]) - abs(hopCosts[from]) + CLUSTER_COST_SCALE * paces[3]
-                end
-            end
-
-            if straight then
-                directHops[#nodes] = true
-                nodes[#nodes + 1] = to
-            else
-                local _, parent = SearchPortalGraph(context, hopClusters[to], false, from, to)
-                if not parent[to] then
-                    nodes = nil
-                    break
-                end
-                local segment, node = {}, to
-                while node ~= from do
-                    segment[#segment + 1] = node
-                    node = parent[node]
-                end
-                for segmentIndex = #segment, 1, -1 do
-                    nodes[#nodes + 1] = segment[segmentIndex]
-                end
-            end
-        end
+        nodes, directHops, hopPaths = Surface.ExpandHops(context, hops, hopClusters, hopCosts, originParent, destinationParent)
     end
     if not nodes then
         -- No cluster graph, or a hop could not be walked inside its cluster: search the whole map's portal graph.
@@ -5070,13 +5335,13 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
             node = parent[node]
         end
         nodes = {}
-        directHops = {}
+        directHops, hopPaths = {}, {}
         for index = #reversed, 1, -1 do
             nodes[#nodes + 1] = reversed[index]
         end
     end
 
-    local route = SmoothPath(Surface.BuildRoute(context, nodes, directHops), context)
+    local route = SmoothPath(Surface.BuildRoute(context, nodes, directHops, hopPaths or {}), context)
 
     -- Never return a route that leaves the walkable surfaces, other than down its slides.
     local path = {} --- @type LibNavMesh.Waypoints

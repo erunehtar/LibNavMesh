@@ -332,7 +332,7 @@ update()
 assert(not update and failureCode == "SEARCH_FAILED" and failureMessage:find("forced async failure", 1, true))
 
 -- A segment that ends exactly on a portal touches the triangle beyond it without entering it.
-local isSegmentWalkable = upvalue(core, "IsSegmentWalkable")
+local isSegmentWalkable = upvalue(upvalue(core, "Surface").ExpandHop, "IsSegmentWalkable")
 local compiledTiles = upvalue(core, "compiledTiles")
 local compiledTilesByIndex = upvalue(core, "compiledTilesByIndex")
 local function segmentContext(mapID)

@@ -66,6 +66,7 @@ The generated data has schema version 1. Each tile file calls `LibNavMesh.Regist
 | [`linkGaps`](#linkgaps) | 6 bytes per gap | Where two linked nodes are next to each other but a step too high apart |
 | [`slides`](#slides) | 6 bytes per slide | Where a player can slide down steep ground, and how far the fall is |
 | [`clusterGraph`](#cluster-graph-layout) | variable | The tile's part of the map-wide search graph |
+| [`clusterPaths`](#cluster-paths) | variable | The straightened path of every edge of the tile's cluster graph |
 
 The fields from `groupExtras` to `slides` are left out of a tile that has no records for them. In every layout below, numbers of more than one byte are little-endian, byte offsets count from 0, and bit 0 is the least significant bit.
 
@@ -298,13 +299,36 @@ All lengths are in eighths of a yard. The search multiplies each by the player's
 
 A cluster may have at most 512 entrances and an edge's first length may be at most 32,767 eighths (4,095.875 yd); the compiler stops with an error naming the tile and cluster if either limit is exceeded. A map is searched hierarchically only when every registered tile of it carries a cluster graph.
 
+### Cluster Paths
+
+`clusterPaths` stores, for every edge of `clusterGraph`, the path the compiler straightened to measure it (see [Straightened Lengths](WORLD_FEATURES.md#straightened-lengths)), so a query follows it instead of searching the cluster again. A path runs from the source entrance's crossing to the target's; only the points between them are stored, since the runtime places the entrances itself. Every segment of a stored path passes the runtime's segment test: the compiler places crossings as the runtime does, and a step between two crossings that a straight segment cannot cross is walked over the samples of its leaf, as route assembly walks it. A path with a step that no such walk crosses is not stored. A path that ends with a slide into another cluster stops before the slide's mouth, which the runtime adds.
+
+**Bytes 0–63** are sixteen uint32 byte offsets, one per cluster in order, from the start of the field to the cluster's block. A block holds, for the `n` entrances of the cluster in `clusterGraph`, `n` uint32 byte offsets from the start of the field to each entrance's first path, then the paths of its edges, in the order of its edges in `clusterGraph`. A path is:
+
+| Size | Type | Meaning |
+| --- | --- | --- |
+| 2 bytes | uint16 | Bits 0–13: number of inner points, `m`. Bit 14 alone: no path is stored, and the runtime searches the hop. Bit 15: the two surfaces below follow |
+| 4 bytes | two uint16 | Only with bit 15: the surface the path leaves its source entrance on, and the one it reaches its target on |
+| the rest | | `m` points |
+
+A point is two uint16, then two more when bit 15 of the second is set:
+
+| Size | Meaning |
+| --- | --- |
+| 2 bytes | Bits 0–14: X from the cluster's corner, in 64ths of a raster sample. Bit 15: the mouth of a slide, whose landing is the next point |
+| 2 bytes | Bits 0–14: Z from the cluster's corner, in 64ths of a raster sample. Bit 15: the two surfaces below follow |
+| 4 bytes | The surface the path reaches the point on, then the one it leaves it on |
+
+Without the surfaces, both are the ground. A stored surface is 0 for the ground, else 1 + the piece's cell in the cluster, `(cellZ % 32) * 32 + cellX % 32`, times 64, plus its piece number from 0; a piece number above 62 cannot be stored. Portal midpoints and sample centers fall exactly on the 1/64-sample grid; a crossing on a half-diagonal is rounded to it, within 0.002 yd. A point where the surface changes, other than a slide's two ends, is a link crossing, which lies on both. The compiler marks a path missing when a point lies outside the cluster or a piece cannot be stored.
+
 ### Field Budget
 
 Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles (2026-12-20):
 
 | Field | Bytes per tile | Read by |
 | --- | --- | --- |
-| `clusterGraph` | 23,097 | Endpoint floods, abstract search |
+| `clusterPaths` | 69,143 | Hop expansion: replaces the hop portal searches and most of route assembly |
+| `clusterGraph` | 23,112 | Endpoint floods, abstract search |
 | `groundMasks` | 17,818 | Endpoint location, portal searches, route assembly, segment walks |
 | `layerMasks` | 13,510 | Endpoint location, route assembly, segment walks |
 | `layerLinks` | 8,133 | Portal searches, segment walks |
@@ -318,8 +342,8 @@ Generated data is loaded in full when the addon loads, so every byte of a tile c
 
 | | Azeroth | Kalimdor | 2991 |
 | --- | --- | --- | --- |
-| Memory once loaded | 62.2 MiB | 79.0 MiB | 2.9 MiB |
-| Disk | 32.2 MiB | 40.5 MiB | 1.3 MiB |
+| Memory once loaded | 110.7 MiB | 135.2 MiB | 4.6 MiB |
+| Disk | 45.3 MiB | 55.9 MiB | 1.7 MiB |
 
 A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](PATH_SEARCH_OPTIMIZATION.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate.
 
