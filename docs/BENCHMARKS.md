@@ -194,3 +194,33 @@ Where the instructions go, by [`profile.lua`](PATH_SEARCH_OPTIMIZATION.md#measur
 - **Routes shrink a lot after the search:** on stormwind-blackrock, 1,282 search nodes become 1,541 assembled points, then 88, 63 and 59 after the two smoothing passes and pulling tight.
 - **Route quality,** by `quality.lua` over the 12,770 queries in `tools/benchmarks/queries/`: one query has no route, and there are 9,013 small kinks other than at slides.
 - Not measured in game; the figures there are those of the [straighter corners](#straighter-corners-2026-12-20).
+
+## Faster Segment Tests (2026-12-20)
+
+Stage 1 of the work on search speed: the segment tests do the same work with fewer instructions, and routes are byte-identical to the [baseline](#search-speed-baseline-2026-12-20). The ground walk reads each leaf's triangle codes from the tile instead of creating search leaves, tests a second triangle only next to a diagonal, keeps the tile's fields while it stays on the tile and walks the mask inline. The walk over the ground and layer pieces keeps the cell's state from sample to sample and locates a sample from scratch only when it leaves the cell. A query remembers the last walkable segment from each route point, which replaces the leg cache of pulling tight, and verification walks each segment once while measuring it. Desktop Lua 5.1; each time is the median of the medians of eight alternating rounds of `measure.lua`, with the range in parentheses:
+
+| Axis | Baseline | Faster segment tests | Baseline in game | Faster segment tests in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 59 points | 334 ms (315 to 354), 18.20 MiB | 284 ms (280 to 300), 17.38 MiB | 593 ms (slowest 612) | 494 ms (slowest 511) |
+| stratholme-thandol, 164 points | 475 ms (451 to 502), 26.35 MiB | 397 ms (392 to 421), 26.42 MiB | 861 ms (slowest 895) | 698 ms (slowest 720) |
+| plaguelands-stranglethorn, 398 points | 1,544 ms (1,504 to 1,689), 77.33 MiB | 1,297 ms (1,279 to 1,351), 77.04 MiB | 2,709 ms (slowest 2,825) | 2,255 ms (slowest 2,338) |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 62.2 / 79.0 / 2.9 MiB | 62.2 / 79.0 / 2.9 MiB | | |
+| Disk, all data | 74.0 MiB | 74.0 MiB | | |
+
+In game, each time is the median of 12 synchronous calls with the [macro](#in-game-reference-2026-12-18); the baseline's are those of the [straighter corners](#straighter-corners-2026-12-20).
+
+Lua instructions per query, by [`profile.lua`](PATH_SEARCH_OPTIMIZATION.md#measuring):
+
+| Phase | stormwind-blackrock | stratholme-thandol | plaguelands-stranglethorn |
+| --- | --- | --- | --- |
+| Whole query | 76.7 → 61.4 M | 112.2 → 87.8 M | 347.4 → 276.9 M |
+| Pulling tight | 24.2 → 16.4 M | 31.9 → 21.8 M | 92.9 → 62.7 M |
+| Exhaustive smoothing | 13.6 → 8.9 M | 26.2 → 17.7 M | 68.9 → 47.4 M |
+| Greedy smoothing | 4.0 → 2.6 M | 8.3 → 4.6 M | 27.1 → 14.7 M |
+| Verification | 1.5 → 0.5 M | 2.5 → 0.8 M | 7.5 → 2.5 M |
+
+- **Searches are 15 to 17% faster,** from 20 to 22% fewer instructions. Segment tests fall from 57 to 62% of the instructions to 46 to 51%.
+- **Allocation falls by 4.5% on stormwind-blackrock and 0.4% on plaguelands-stranglethorn, and grows by 0.3% on stratholme-thandol:** segment tests no longer create search leaves, but the remembered segments take two tables per query. Remembering every segment tested, rather than the last one from each point, saved 1% more instructions but allocated up to 0.5 MiB more, so it was not kept.
+- **Footprint and disk are unchanged.**
+- **Routes are byte-identical** to the baseline on the three benchmark routes and over the 12,770 queries of `quality.lua`.
+- **In game, searches are 17 to 19% faster.** That is 1.74 to 1.76 times the desktop times, against 1.75 to 1.81 before, as the change also removes Lua and C calls, which cost more in game.

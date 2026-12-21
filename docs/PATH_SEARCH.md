@@ -74,7 +74,9 @@ A flat A\* over the whole portal graph serves maps without a cluster graph and h
 - A segment that only ends on a diagonal or leaf boundary, within 0.000001 yd, touches the triangle beyond it without entering it, so that triangle is not checked. A segment lying on a cell line within 0.003 yd is also checked 0.005 yd to either side, so that triangles on both sides of the line must allow it.
 - Compiled tile origins are up to 0.0013 yd off the 533⅓ yd grid, so neighboring tile grids can leave a gap or overlap of up to 0.0026 yd at a seam; the boundary tolerance and offset cover it. A segment crossing a seam gap resumes where it enters the next tile's grid, in the tile it is heading into, and a segment that ends in the gap only touches the seam.
 
-**Verification.** Every segment of the finished route is checked again with the same test; if any fails, the query returns `NO_PATH` instead of a route that could break the rules.
+A query remembers the last walkable segment tested from each route point, with its cost, so smoothing and pulling tight do not walk the same segment twice in a row.
+
+**Verification.** Every segment of the finished route is checked again with the same test, which measures it as it walks; if any fails, the query returns `NO_PATH` instead of a route that could break the rules.
 
 ## Debug Commands
 

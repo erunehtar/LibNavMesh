@@ -171,6 +171,7 @@ local SURFACE = {
     -- The triangle type of each sample of a cell, by sampleZ * 16 + sampleX: the lowest type containing its center, so that a
     -- sample on a diagonal belongs to the lower of its two triangles, as navmesh_compile assigns them.
     SAMPLE_TRIANGLE = {},
+    SAMPLE_TRIANGLE_STEP = {}, -- TRIANGLE_CODE_STEPS of each sample's triangle type, by sampleZ * 16 + sampleX.
 }
 for sampleZ = 0, SURFACE.LAST_SAMPLE do
     for sampleX = 0, SURFACE.LAST_SAMPLE do
@@ -185,6 +186,7 @@ for sampleZ = 0, SURFACE.LAST_SAMPLE do
             triangleType = 2
         end
         SURFACE.SAMPLE_TRIANGLE[sampleZ * SURFACE.SAMPLES_PER_CELL + sampleX] = triangleType
+        SURFACE.SAMPLE_TRIANGLE_STEP[sampleZ * SURFACE.SAMPLES_PER_CELL + sampleX] = TRIANGLE_CODE_STEPS[triangleType]
     end
 end
 
@@ -289,6 +291,7 @@ local CLUSTER_MASK_BYTES = 16 -- Bytes of an entrance's hub masks: two uint16 pe
 -- Segment walkability and path smoothing
 local PATH_SMOOTH_PROBE_STEP = 0.0001 -- Yards past a leaf boundary used to identify the next leaf.
 local PATH_SMOOTH_TIE_TOLERANCE = 0.000001 -- Treat a segment this close to a triangle diagonal as lying on both triangles.
+local PATH_SMOOTH_DIAGONAL_BAND = 2 * PATH_SMOOTH_TIE_TOLERANCE -- Farther than this from a diagonal, a point is in one triangle only.
 local PATH_SMOOTH_CROSSING_TOLERANCE = 0.000001 -- Yards within which a segment ending on a diagonal or leaf boundary only touches it.
 local PATH_SMOOTH_EDGE_TOLERANCE = 0.01 -- Yards a segment may extend past loaded terrain and still count as walkable.
 local PATH_SMOOTH_SEAM_TOLERANCE = 0.01 -- Grid units a probe may overshoot a tile edge and still count as inside it.
@@ -1999,57 +2002,6 @@ function Surface.WalkLeaf(context, leafKey, from, to, startSample, endSample)
     end
 end
 
---- Test whether a straight run inside one fine cell stays on the walkable samples of its ground mask.
---- The run's position is given in samples from the cell's corner, at a parameter that grows by one along the whole segment.
---- @param data string Packed ground masks.
---- @param offset integer Zero-based byte offset of the cell's mask.
---- @param positionX number Sample X at parameter zero.
---- @param positionZ number Sample Z at parameter zero.
---- @param slopeX number Change of the sample X per unit of the parameter.
---- @param slopeZ number Change of the sample Z per unit of the parameter.
---- @param from number Parameter where the run starts.
---- @param to number Parameter where the run ends.
---- @return boolean walkable Whether every sample the run passes through is walkable.
-function Surface.IsMaskRunWalkable(data, offset, positionX, positionZ, slopeX, slopeZ, from, to)
-    local side, last = SURFACE.SAMPLES_PER_CELL, SURFACE.LAST_SAMPLE
-    local x, z = positionX + from * slopeX, positionZ + from * slopeZ
-    local sampleX, sampleZ = x - x % 1, z - z % 1
-    sampleX = sampleX < 0 and 0 or sampleX > last and last or sampleX
-    sampleZ = sampleZ < 0 and 0 or sampleZ > last and last or sampleZ
-    -- Parameters of the next sample lines crossed, and the parameter between two lines.
-    local nextX, stepX, spanX = huge, 0, 0
-    if slopeX > 0 then
-        nextX, stepX, spanX = from + (sampleX + 1 - x) / slopeX, 1, 1 / slopeX
-    elseif slopeX < 0 then
-        nextX, stepX, spanX = from + (sampleX - x) / slopeX, -1, -1 / slopeX
-    end
-    local nextZ, stepZ, spanZ = huge, 0, 0
-    if slopeZ > 0 then
-        nextZ, stepZ, spanZ = from + (sampleZ + 1 - z) / slopeZ, 1, 1 / slopeZ
-    elseif slopeZ < 0 then
-        nextZ, stepZ, spanZ = from + (sampleZ - z) / slopeZ, -1, -1 / slopeZ
-    end
-    local bits = SURFACE.MASK_BIT_VALUES
-    while true do
-        local value = byte(data, offset + sampleZ * 2 + (sampleX - sampleX % 8) / 8 + 1)
-        local bit = bits[sampleX % 8]
-        if value % (bit + bit) < bit then
-            return false
-        end
-        if nextX >= to and nextZ >= to then
-            return true
-        end
-        if nextX <= nextZ then
-            sampleX, nextX = sampleX + stepX, nextX + spanX
-        else
-            sampleZ, nextZ = sampleZ + stepZ, nextZ + spanZ
-        end
-        if sampleX < 0 or sampleX > last or sampleZ < 0 or sampleZ > last then
-            return true
-        end
-    end
-end
-
 ------------------------------------------------------------------------------------------------------------------------
 -- Path search
 ------------------------------------------------------------------------------------------------------------------------
@@ -2412,9 +2364,9 @@ end
 --- @field portalB table<integer, integer> Other leaf key * PORTAL_SIDE_SLOTS + its side, set only for registered portals, so test this, not portalX, for registration; the owner and its side are the portal key.
 --- @field majorPieces table<integer, table<integer, boolean>|false> Samples of each masked triangle's largest piece, or false when unmasked, by leaf key.
 --- @field blockedAt number? Fraction of the last ground segment tested that its test got to when it failed.
---- @field legEnds table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint>? End of the last leg walked from each waypoint while pulling the route tight.
---- @field legCosts table<LibNavMesh.RoutePoint, number>? Cost of that leg, in seconds.
 --- @field pullTests integer? Corner places tried while pulling the route tight.
+--- @field segmentEnds table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint>? End of the last walkable segment tested from each route point.
+--- @field segmentCosts table<LibNavMesh.RoutePoint, number>? Cost of that segment, in seconds.
 --- @field groundRuns number[]? Scratch of the mixed segment walk: start and end of each run on the ground, as fractions of the segment.
 --- @field crossings table<integer, table> Where a route crosses each portal and the samples on its two sides, by portal key.
 --- @field portalList integer[] Portal keys of every enumerated leaf, each leaf's portals contiguous.
@@ -3497,8 +3449,9 @@ end
 --- @return boolean walkable Whether the whole segment is allowed.
 --- @return number? cost Cost of walking it, in seconds, when it is allowed.
 local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
-    local tiles, leaves = context.tiles, context.leaves
+    local tiles, paces = context.tiles, context.paces
     local groupExtraBytes, groundMaskBytes, samplesPerGridStep = SURFACE.GROUP_EXTRA_BYTES, SURFACE.GROUND_MASK_BYTES, SURFACE.SAMPLES_PER_GRID_STEP
+    local classStep, lastSample, bitValues = SURFACE.CELL_MAP_CLASS_STEP, SURFACE.LAST_SAMPLE, SURFACE.MASK_BIT_VALUES
     local deltaX, deltaY = endX - startX, endY - startY
     local length = sqrt(deltaX * deltaX + deltaY * deltaY)
     if length < PATH_SMOOTH_PROBE_STEP then
@@ -3510,7 +3463,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
     local probeStep = PATH_SMOOTH_PROBE_STEP / length
     local crossingTolerance = PATH_SMOOTH_CROSSING_TOLERANCE / length
     local tile --- @type LibNavMesh.CompiledTile?
-    local tileBase, cellMap -- Leaf key base and cell map of the current tile.
+    local cellMap, fineTriangles, groupExtras, extrasLength, groundMasks -- Fields of the current tile.
     local progress = 0
     -- Hot loop: math functions are replaced by comparisons and VM arithmetic, since each C call costs several table reads.
     -- A segment ending on a leaf boundary must not be checked against the leaf beyond it, which rounding can leave a vanishing piece of.
@@ -3593,8 +3546,8 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                 context.blockedAt = progress
                 return false
             end
-            tileBase = (tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX) * TILE_TRIANGLE_SLOTS
-            cellMap = tile.cellMap
+            cellMap, fineTriangles, groupExtras, groundMasks = tile.cellMap, tile.fineTriangles, tile.groupExtras, tile.groundMasks
+            extrasLength = groupExtras and #groupExtras or 0
         end
 
         -- The leaf containing the probe, as GetAdaptiveCell finds it; gridX and gridZ are below TILE_GRID_LAST here.
@@ -3603,10 +3556,22 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
         local offset = (leafZ - leafZ % 2) * TILE_GROUPS_PER_AXIS + leafX - leafX % 2
         local low, high = byte(cellMap, offset + 1, offset + 2)
         local level = low + high * 256
-        if level ~= CELL_MAP_EMPTY and level < CELL_MAP_FINE_BASE then
+        local record = level - CELL_MAP_FINE_BASE
+        -- Codes of the leaf's four triangles, read as GetLeafCode does: a merged leaf has one code throughout.
+        local code0, code1, code2, code3
+        if record >= 0 then
+            local codes = byte(fineTriangles, record * FINE_RECORD_BYTES + leafZ % 2 * 2 + leafX % 2 + 1)
+            local low2, low4, low6 = codes % 4, codes % 16, codes % 64
+            code0, code1, code2, code3 = low2, (low4 - low2) / 4, (low6 - low4) / 16, (codes - low6) / 64
+        elseif level == CELL_MAP_EMPTY then
+            context.blockedAt = progress
+            return false
+        else
             size = ADAPTIVE_LEVEL_SIZES[level]
             local aligned = ADAPTIVE_LEVEL_ALIGNED[level]
             leafX, leafZ = aligned[leafX], aligned[leafZ]
+            code0 = TRIANGLE_WALKABLE + (level - level % classStep) / classStep
+            code1, code2, code3 = code0, code0, code0
         end
         local gridDeltaX, gridDeltaZ = deltaY / TILE_GRID_STEP, deltaX / TILE_GRID_STEP
         -- Segment fraction from the probe to where the segment leaves the leaf, or to its end; the piece is at least one probe step long,
@@ -3668,59 +3633,95 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             end
         end
 
-        local leafBase = tileBase + leafZ * TILE_CELLS_PER_AXIS + leafX
         local pieceStart = progress
         for index = 1, count do
             local pieceStop = index == count and pieceEnd or index == 1 and crossingA or crossingB
             local middle = (pieceStart + pieceStop) / 2 - probe
             local fraction = pieceStop - pieceStart
-            local pace, paceKey = 0, 0
             pieceStart = pieceStop
             local x, z = offsetX + middle * slopeX, offsetZ + middle * slopeZ
-            -- Triangle types 0 to 3 lie toward +x, +z, -x and -z of the leaf center; a piece on a diagonal is checked against both triangles.
+            -- Triangle types 0 to 3 lie toward +x, +z, -x and -z of the leaf center; a piece on a diagonal is checked against both
+            -- triangles and walked at the pace of the last one, so only a piece near a diagonal tests more than one.
             local absX, absZ = x < 0 and -x or x, z < 0 and -z or z
-            for triangleType = 0, 3 do
-                local inside
-                if triangleType == 0 then
-                    inside = x >= absZ - PATH_SMOOTH_TIE_TOLERANCE
-                elseif triangleType == 1 then
-                    inside = z >= absX - PATH_SMOOTH_TIE_TOLERANCE
-                elseif triangleType == 2 then
-                    inside = -x >= absZ - PATH_SMOOTH_TIE_TOLERANCE
-                else
-                    inside = -z >= absX - PATH_SMOOTH_TIE_TOLERANCE
+            local code, pace
+            local difference = absX - absZ
+            if difference > PATH_SMOOTH_DIAGONAL_BAND then
+                code = x > 0 and code0 or code2
+                pace = paces[code]
+            elseif difference < -PATH_SMOOTH_DIAGONAL_BAND then
+                code = z > 0 and code1 or code3
+                pace = paces[code]
+            else
+                local tieX, tieZ = absX - PATH_SMOOTH_TIE_TOLERANCE, absZ - PATH_SMOOTH_TIE_TOLERANCE
+                pace = 0
+                if x >= tieZ then
+                    code, pace = code0, paces[code0]
                 end
-                if inside then
-                    local leafKey = leafBase + triangleType * TILE_TRIANGLES_PER_TYPE
-                    local leaf = leaves[leafKey]
-                    if leaf == nil then
-                        leaf = GetSearchLeaf(context, leafKey)
-                    end
-                    if not leaf then
-                        context.blockedAt = progress
-                        return false
-                    end
-                    pace, paceKey = leaf[2], leafKey
+                if pace and z >= tieX then
+                    code, pace = code1, paces[code1]
                 end
+                if pace and -x >= tieZ then
+                    code, pace = code2, paces[code2]
+                end
+                if pace and -z >= tieX then
+                    code, pace = code3, paces[code3]
+                end
+            end
+            if not pace then
+                context.blockedAt = progress
+                return false
             end
             cost = cost + fraction * pace
             if travel then
-                Surface.AddTravel(travel, GetLeafCode(tile, paceKey % TILE_TRIANGLE_SLOTS) --[[@as integer]], fraction * length)
+                Surface.AddTravel(travel, code, fraction * length)
             end
         end
 
-        -- In a masked cell, every raster sample the piece passes through must be walkable.
-        local groupExtras = tile.groupExtras
-        local record = level - CELL_MAP_FINE_BASE
-        if groupExtras and record >= 0 and record * groupExtraBytes < #groupExtras then
+        -- In a masked cell, every raster sample the piece passes through must be walkable; this inlines a walk of the cell's samples.
+        if record >= 0 and record * groupExtraBytes < extrasLength then
             local extraOffset = record * groupExtraBytes + (leafZ % 2 * 2 + leafX % 2) * 2
             local maskLow, maskHigh = byte(groupExtras, extraOffset + 1, extraOffset + 2)
-            local first, last = progress + crossingTolerance - probe, pieceEnd - crossingTolerance - probe
-            if maskLow + maskHigh > 0 and last > first and not Surface.IsMaskRunWalkable(tile.groundMasks,
-                (maskLow + maskHigh * 256 - 1) * groundMaskBytes, (gridX - leafGridX) * samplesPerGridStep,
-                (gridZ - leafGridZ) * samplesPerGridStep, gridDeltaX * samplesPerGridStep, gridDeltaZ * samplesPerGridStep, first, last) then
-                context.blockedAt = progress
-                return false
+            local from, to = progress + crossingTolerance - probe, pieceEnd - crossingTolerance - probe
+            if maskLow + maskHigh > 0 and to > from then
+                local maskOffset = (maskLow + maskHigh * 256 - 1) * groundMaskBytes
+                local positionX, positionZ = (gridX - leafGridX) * samplesPerGridStep, (gridZ - leafGridZ) * samplesPerGridStep
+                local runSlopeX, runSlopeZ = gridDeltaX * samplesPerGridStep, gridDeltaZ * samplesPerGridStep
+                local x, z = positionX + from * runSlopeX, positionZ + from * runSlopeZ
+                local sampleX, sampleZ = x - x % 1, z - z % 1
+                sampleX = sampleX < 0 and 0 or sampleX > lastSample and lastSample or sampleX
+                sampleZ = sampleZ < 0 and 0 or sampleZ > lastSample and lastSample or sampleZ
+                -- Parameters of the next sample lines crossed, and the parameter between two lines.
+                local nextX, stepX, spanX = huge, 0, 0
+                if runSlopeX > 0 then
+                    nextX, stepX, spanX = from + (sampleX + 1 - x) / runSlopeX, 1, 1 / runSlopeX
+                elseif runSlopeX < 0 then
+                    nextX, stepX, spanX = from + (sampleX - x) / runSlopeX, -1, -1 / runSlopeX
+                end
+                local nextZ, stepZ, spanZ = huge, 0, 0
+                if runSlopeZ > 0 then
+                    nextZ, stepZ, spanZ = from + (sampleZ + 1 - z) / runSlopeZ, 1, 1 / runSlopeZ
+                elseif runSlopeZ < 0 then
+                    nextZ, stepZ, spanZ = from + (sampleZ - z) / runSlopeZ, -1, -1 / runSlopeZ
+                end
+                while true do
+                    local value = byte(groundMasks, maskOffset + sampleZ * 2 + (sampleX - sampleX % 8) / 8 + 1)
+                    local bit = bitValues[sampleX % 8]
+                    if value % (bit + bit) < bit then
+                        context.blockedAt = progress
+                        return false
+                    end
+                    if nextX >= to and nextZ >= to then
+                        break
+                    end
+                    if nextX <= nextZ then
+                        sampleX, nextX = sampleX + stepX, nextX + spanX
+                    else
+                        sampleZ, nextZ = sampleZ + stepZ, nextZ + spanZ
+                    end
+                    if sampleX < 0 or sampleX > lastSample or sampleZ < 0 or sampleZ > lastSample then
+                        break
+                    end
+                end
             end
         end
         progress = pieceEnd
@@ -3992,6 +3993,15 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
         context.groundRuns = runs
     end
 
+    -- State of the cell walked through, read when the walk enters it rather than at every sample.
+    local cellSide, lastSample, sampleSteps, bitValues = SURFACE.SAMPLES_PER_CELL, SURFACE.LAST_SAMPLE, SURFACE.SAMPLE_TRIANGLE_STEP, SURFACE.MASK_BIT_VALUES
+    local extraBytes, groundMaskBytes = SURFACE.GROUP_EXTRA_BYTES, SURFACE.GROUND_MASK_BYTES
+    local sideX, sideZ = stepX > 0 and 1 or 3, stepZ > 0 and 2 or 4
+    local localX, localZ -- The sample's coordinates within its cell.
+    local codes = nil --- @type integer? Ground triangle codes of the cell as a fine record byte, 255 merged or 0 empty; nil until read.
+    local groundMask, groundMasks = false, nil -- Byte offset of the cell's ground mask, or false without one, and the tile's masks.
+    local pieceMask, layerMasks = false, nil -- Byte offset of the walked piece's mask, or false when it holds its whole cell, and the tile's masks.
+
     local groundStart = not node and 0 or nil --- @type number?
     if node then
         local pieceCellX, pieceCellZ, pieceTile = cellX, cellZ, tileIndex
@@ -4004,6 +4014,9 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
         if not pieceIndex then
             return false
         end
+        localX = sample % cellSide
+        localZ = (sample - localX) / cellSide
+        pieceMask, layerMasks = Surface.GetPiece(tile, pieceIndex) or false, tile.layerMasks
     end
     while true do
         if groundStart then
@@ -4034,51 +4047,101 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
             if not tile or not Surface.GroundHas(tile, cellX, cellZ, sample) then
                 return false
             end
+            localX = sample % cellSide
+            localZ = (sample - localX) / cellSide
+            codes = nil
         end
 
+        -- Step sample by sample; only a step out of the cell locates the next sample from scratch.
         local steps, switched = 0, false
         while nextX < last or nextZ < last do
-            local progress, side
+            local progress, side, leavesCell
             local fromTile, fromCellX, fromCellZ, fromSample = tile, cellX, cellZ, sample
             if nextX <= nextZ then
-                progress, sampleX, nextX = nextX, sampleX + stepX, nextX + spanX
-                side = stepX > 0 and 1 or 3
+                progress, sampleX, nextX, localX = nextX, sampleX + stepX, nextX + spanX, localX + stepX
+                side, leavesCell = sideX, localX < 0 or localX > lastSample
             else
-                progress, sampleZ, nextZ = nextZ, sampleZ + stepZ, nextZ + spanZ
-                side = stepZ > 0 and 2 or 4
+                progress, sampleZ, nextZ, localZ = nextZ, sampleZ + stepZ, nextZ + spanZ, localZ + stepZ
+                side, leavesCell = sideZ, localZ < 0 or localZ > lastSample
             end
-            tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
-            if not tile then
-                return false
+            if leavesCell then
+                tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
+                if not tile then
+                    return false
+                end
+                localX = sample % cellSide
+                localZ = (sample - localX) / cellSide
+                codes = nil
+            else
+                sample = localZ * cellSide + localX
             end
-            local leavesCell = cellX ~= fromCellX or cellZ ~= fromCellZ or tile ~= fromTile
             if groundStart then
                 steps = steps + 1
-                if not Surface.GroundHas(tile, cellX, cellZ, sample) then
+                -- Whether the ground holds the sample, as Surface.GroundHas tells, from the cell's state.
+                if not codes then
+                    local oddX, oddZ = cellX % 2, cellZ % 2
+                    local offset = (cellZ - oddZ) * TILE_GROUPS_PER_AXIS + cellX - oddX
+                    local low, high = byte(tile.cellMap, offset + 1, offset + 2)
+                    local value = low + high * 256
+                    groundMask = false
+                    if value >= CELL_MAP_FINE_BASE then
+                        local record = value - CELL_MAP_FINE_BASE
+                        codes = byte(tile.fineTriangles, record * FINE_RECORD_BYTES + oddZ * 2 + oddX + 1)
+                        local groupExtras = tile.groupExtras
+                        if groupExtras and record * extraBytes < #groupExtras then
+                            offset = record * extraBytes + (oddZ * 2 + oddX) * 2
+                            local maskLow, maskHigh = byte(groupExtras, offset + 1, offset + 2)
+                            if maskLow + maskHigh > 0 then
+                                groundMask, groundMasks = (maskLow + maskHigh * 256 - 1) * groundMaskBytes, tile.groundMasks
+                            end
+                        end
+                    else
+                        codes = value == CELL_MAP_EMPTY and 0 or 255
+                    end
+                end
+                local step = sampleSteps[sample]
+                local holds = codes % (step * 4) >= step
+                if holds and groundMask then
+                    local bit = bitValues[localX % 8]
+                    local value = byte(groundMasks, groundMask + localZ * 2 + (localX - localX % 8) / 8 + 1)
+                    holds = value % (bit + bit) >= bit
+                end
+                if not holds then
                     node = Surface.FindContact(fromTile, fromCellX, fromCellZ, SURFACE.SAMPLE_TRIANGLE[fromSample], fromSample, side, leavesCell,
                         tile, cellX, cellZ, sample)
                     pieceIndex = node and Surface.FindPiece(tile, cellX, cellZ, node, sample)
                     if not pieceIndex then
                         return false
                     end
+                    pieceMask, layerMasks = Surface.GetPiece(tile, pieceIndex) or false, tile.layerMasks
                     runs[runCount + 1], runs[runCount + 2], runCount = groundStart, progress, runCount + 2
                     groundStart = nil
                 elseif steps > SURFACE.GROUND_LOOK_AHEAD then
                     return false
                 end
-            elseif leavesCell or not Surface.PieceHas(tile, pieceIndex, sample) then
-                local target = Surface.FindContact(fromTile, fromCellX, fromCellZ, node, fromSample, side, leavesCell, tile, cellX, cellZ, sample)
-                if not target then
-                    return false
-                elseif target < SURFACE.NODE_BASE then
-                    node = nil
-                    groundStart, switched = progress, true
-                    break
+            else
+                -- Whether the piece walked on still holds the sample, as Surface.PieceHas tells.
+                local holds = not leavesCell
+                if holds and pieceMask then
+                    local bit = bitValues[localX % 8]
+                    local value = byte(layerMasks, pieceMask + localZ * 2 + (localX - localX % 8) / 8 + 1)
+                    holds = value % (bit + bit) >= bit
                 end
-                node = target
-                pieceIndex = Surface.FindPiece(tile, cellX, cellZ, node, sample)
-                if not pieceIndex then
-                    return false
+                if not holds then
+                    local target = Surface.FindContact(fromTile, fromCellX, fromCellZ, node, fromSample, side, leavesCell, tile, cellX, cellZ, sample)
+                    if not target then
+                        return false
+                    elseif target < SURFACE.NODE_BASE then
+                        node = nil
+                        groundStart, switched = progress, true
+                        break
+                    end
+                    node = target
+                    pieceIndex = Surface.FindPiece(tile, cellX, cellZ, node, sample)
+                    if not pieceIndex then
+                        return false
+                    end
+                    pieceMask, layerMasks = Surface.GetPiece(tile, pieceIndex) or false, tile.layerMasks
                 end
             end
         end
@@ -4208,37 +4271,47 @@ function Surface.IsRouteSegmentWalkable(context, from, to)
         end
         return true, length * context.paces[TRIANGLE_WALKABLE]
     end
+    -- A segment walkable once is walkable again at the same cost; a measuring walk must walk it all the same.
+    local travel = context.travel
+    if not travel then
+        local segmentEnds = context.segmentEnds
+        if not segmentEnds then
+            segmentEnds = {}
+            context.segmentEnds, context.segmentCosts = segmentEnds, {}
+        end
+        if segmentEnds[from] == to then
+            return true, context.segmentCosts[from]
+        end
+    end
     local fromX, fromY, toX, toY = from.worldX, from.worldY, to.worldX, to.worldY
     local startSurface, endSurface = from.outSurface, to.inSurface
     local otherStart, otherEnd = from.otherOutSurface, to.otherInSurface
-    -- A test that fails may have measured part of the segment, so measure only once it is known to pass.
-    local travel = context.travel
+    -- A test that fails may have measured part of the segment, so the lengths measured before it are put back.
+    local walked, swum, deep, longestDeep
     if travel then
-        context.travel = nil
+        walked, swum, deep, longestDeep = travel.walked, travel.swum, travel.deep, travel.longestDeep
     end
     local walkable, cost = false, nil
-    local onGround = (startSurface == 0 or otherStart == 0) and (endSurface == 0 or otherEnd == 0)
     local blockedAt ---@type number?
-    if onGround then
+    if (startSurface == 0 or otherStart == 0) and (endSurface == 0 or otherEnd == 0) then
         walkable, cost = IsSegmentWalkable(context, fromX, fromY, toX, toY)
-        onGround = walkable
         blockedAt = not walkable and context.blockedAt or nil
     end
     -- A link point lies on both its surfaces, and the route may touch it without crossing, so the one it was reached on does not bind.
     if not walkable then
+        if travel then
+            travel.walked, travel.swum, travel.deep, travel.longestDeep = walked, swum, deep, longestDeep
+        end
         walkable, cost = Surface.IsMixedSegmentWalkable(context, fromX, fromY, toX, toY, startSurface, endSurface, otherEnd, startSurface == 0 and blockedAt or nil)
         if not walkable and otherStart then
-            startSurface = otherStart
-            walkable, cost = Surface.IsMixedSegmentWalkable(context, fromX, fromY, toX, toY, startSurface, endSurface, otherEnd, startSurface == 0 and blockedAt or nil)
+            if travel then
+                travel.walked, travel.swum, travel.deep, travel.longestDeep = walked, swum, deep, longestDeep
+            end
+            walkable, cost = Surface.IsMixedSegmentWalkable(context, fromX, fromY, toX, toY, otherStart, endSurface, otherEnd, otherStart == 0 and blockedAt or nil)
         end
     end
-    if travel then
-        context.travel = travel
-        if onGround then
-            IsSegmentWalkable(context, fromX, fromY, toX, toY)
-        elseif walkable then
-            Surface.IsMixedSegmentWalkable(context, fromX, fromY, toX, toY, startSurface, endSurface, otherEnd)
-        end
+    if walkable and not travel then
+        context.segmentEnds[from], context.segmentCosts[from] = to, cost
     end
     return walkable, cost
 end
@@ -4460,23 +4533,6 @@ function Surface.YieldWhilePulling(context, from, goal)
     end
 end
 
---- Walk a leg of a route that is being pulled tight, or recall the last walk from its first waypoint when that was the same leg.
---- @param context LibNavMesh.SearchContext Query state.
---- @param from LibNavMesh.RoutePoint First waypoint.
---- @param to LibNavMesh.RoutePoint Second waypoint.
---- @return boolean walkable Whether the leg is allowed.
---- @return number? cost Cost of walking it, in seconds, when it is allowed.
-function Surface.WalkLeg(context, from, to)
-    if context.legEnds[from] == to then
-        return true, context.legCosts[from]
-    end
-    local walkable, cost = Surface.IsRouteSegmentWalkable(context, from, to)
-    if walkable then
-        context.legEnds[from], context.legCosts[from] = to, cost
-    end
-    return walkable, cost
-end
-
 --- Whether two waypoints are as good as in the same place.
 --- @param a LibNavMesh.RoutePoint? A waypoint, if any.
 --- @param b LibNavMesh.RoutePoint Another.
@@ -4535,9 +4591,9 @@ function Surface.TryCorner(context, from, to, worldX, worldY, limit)
     local corner, best = nil, limit
     local corners = Surface.ListCorners(context, worldX, worldY)
     for index = 1, #corners do
-        local walkable, cost = Surface.WalkLeg(context, from, corners[index])
+        local walkable, cost = Surface.IsRouteSegmentWalkable(context, from, corners[index])
         if walkable and cost < best then
-            local onward, onwardCost = Surface.WalkLeg(context, corners[index], to)
+            local onward, onwardCost = Surface.IsRouteSegmentWalkable(context, corners[index], to)
             if onward and cost + onwardCost < best then
                 corner, best = corners[index], cost + onwardCost
             end
@@ -4644,9 +4700,9 @@ function Surface.SplitCorner(context, from, corner, to, cost, goal)
     if not first then
         return nil
     end
-    local walkableIn, costIn = Surface.WalkLeg(context, from, first)
-    local walkableOut, costOut = Surface.WalkLeg(context, second, to)
-    local _, costCut = Surface.WalkLeg(context, first, second)
+    local walkableIn, costIn = Surface.IsRouteSegmentWalkable(context, from, first)
+    local walkableOut, costOut = Surface.IsRouteSegmentWalkable(context, second, to)
+    local _, costCut = Surface.IsRouteSegmentWalkable(context, first, second)
     if walkableIn and walkableOut and costIn + costCut + costOut < cost - PATH_PULL.SPLIT_GAIN then
         return first, second
     end
@@ -4662,7 +4718,6 @@ end
 --- @return LibNavMesh.RoutePoint[] route The same table.
 function Surface.PullTight(route, context)
     local settledFrom, settledTo = {}, {} --- @type table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint> Neighbors a corner was last settled between.
-    context.legEnds, context.legCosts = {}, {}
     for pass = 1, PATH_PULL.MAX_PASSES do
         local changed = false
         local index = 2
@@ -4671,8 +4726,8 @@ function Surface.PullTight(route, context)
             local advance = true
             if not corner.slideTo and from.slideTo ~= corner
                 and not (Surface.IsNear(settledFrom[corner], from) and Surface.IsNear(settledTo[corner], to)) then
-                local _, costIn = Surface.WalkLeg(context, from, corner)
-                local _, costOut = Surface.WalkLeg(context, corner, to)
+                local _, costIn = Surface.IsRouteSegmentWalkable(context, from, corner)
+                local _, costOut = Surface.IsRouteSegmentWalkable(context, corner, to)
                 if costIn and costOut then
                     local before = costIn + costOut
                     local direct, directCost = Surface.IsRouteSegmentWalkable(context, from, to)
