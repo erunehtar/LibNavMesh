@@ -303,3 +303,23 @@ In game, each time is the median of 12 synchronous calls with the [macro](#in-ga
 - **The footprint grows by 1.1 MiB on Azeroth and 1.8 MiB on Kalimdor, and the data on disk by 0.8 MiB.** Ties are common, not rare: a step between two diagonal sample centers always runs through a corner. Many such segments had passed only because the compiler's rounding happened to check the held side, so stored path points grow by 1.4% on Azeroth and 1.8% on Kalimdor, and edges priced higher survive pruning more often, 0.9% more on Azeroth and 1.5% on Kalimdor.
 - **No fallback remains on the benchmark routes:** all 79, 78 and 242 hops between entrances follow their stored paths.
 - **Routes are unchanged in quality.** On the 12,770 queries of `quality.lua`, no route is lost or gained, and the total travel time is 0.9998 to 1.0000 of before on every set. Small kinks other than at slides fall on four sets, from 5,745 to 5,668 on the Kalimdor taxi set and from 2,211 to 2,024 on the Azeroth taxi set, and rise from 291 to 305 on 2991. The worst route is 1.096 of its time before, a 22 s random one on Azeroth through the same entrances: its stored path changed, and smoothing, which only joins route points, now keeps 7 points where it kept 3, although the old 3-point route is still walkable; the others are at most 1.026. Judged in game, the routes are right.
+
+## Shorter Look-Ahead (2026-12-21)
+
+Stage 3 of the work on search speed, first step: the second [smoothing](PATH_SEARCH.md#smoothing-and-verification) pass looks 16 waypoints ahead instead of 32. Nearly all its work is failed tries: every waypoint it keeps first tests each farther one in the look-ahead, so its cost grows with the look-ahead, not with what it finds. Over the 12,770 queries of `quality.lua`, 99% of its skips reach 8 waypoints or fewer and none more than 18. The data is unchanged. Desktop Lua 5.1; each time is the median of the medians of eight alternating rounds of `measure.lua`, with the range in parentheses:
+
+| Axis | Exact ties | Look-ahead 16 | Exact ties in game | Look-ahead 16 in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 65 and 65 points | 188 ms (187 to 191), 7.40 MiB | 172 ms (171 to 173), 7.40 MiB | 346 ms (slowest 362) | 318 ms (slowest 334) |
+| stratholme-thandol, 165 and 165 points | 236 ms (234 to 237), 8.84 MiB | 207 ms (206 to 209), 8.84 MiB | 440 ms (slowest 466) | 388 ms (slowest 413) |
+| plaguelands-stranglethorn, 391 and 391 points | 829 ms (825 to 842), 32.94 MiB | 746 ms (742 to 757), 32.94 MiB | 1,540 ms (slowest 1,579) | 1,387 ms (slowest 1,439) |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 112.6 / 137.9 / 4.7 MiB | 112.6 / 137.9 / 4.7 MiB | 255 MiB, all three | 255 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 45.7 / 56.6 / 1.7 MiB | 45.7 / 56.6 / 1.7 MiB | | |
+| Disk, all data | 104.1 MiB | 104.1 MiB | | |
+
+In game, each time is the median of 12 synchronous calls with the [macro](#in-game-reference-2026-12-18), and the footprint is the addon's memory after a fresh load.
+
+- **Searches are 8 to 12% faster,** on the desktop and in game alike: 8.5, 12.1 and 10.0% on the desktop, and 8, 12 and 10% in game. By `profile.lua`, a query takes 10, 15 and 13% fewer instructions, and the second pass runs about half as many segment tests: 981 instead of 1,839, 2,688 instead of 5,183 and 6,237 instead of 12,469.
+- **Allocation, footprint and disk are unchanged.**
+- **One route changed.** Over the 12,770 queries, no route is lost or gained, small kinks are unchanged, and only one route's time moved: a random one on Azeroth, from 86.11 to 86.24 s, with 5 more waypoints. Judged in game, it is right.
+- **The second pass is still needed.** Without it, 97 random routes on Azeroth were over 1% slower and the worst 60%. Moving each [entrance](GLOSSARY.md) crossing to the best point of its entrance, which can lie up to 60 yd from the representative portal the search goes through, fixes some of the routes the pass repairs but does not make the pass unnecessary (see [Tried and Rejected](PATH_SEARCH_OPTIMIZATION.md#tried-and-rejected)).
