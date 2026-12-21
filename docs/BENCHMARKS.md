@@ -261,3 +261,24 @@ Lua instructions per query, by [`profile.lua`](PATH_SEARCH_OPTIMIZATION.md#measu
 - **The initial footprint grows by 48.5 MiB on Azeroth (78%) and 56.2 MiB on Kalimdor (71%), and the data on disk by 28.9 MiB (39%).** This is the price of the change: `clusterPaths` takes 69,143 decoded bytes per tile on Azeroth, three times `clusterGraph`, and every tile is loaded in full. In game, the addon takes 250 MiB with all three maps loaded.
 - **Routes are as good or better.** On the 12,770 queries of `quality.lua`, no route is lost or gained; the total travel time is 0.998 to 0.999 of before on every set, the median ratio 1.000 and the worst single route 1.147. Judged in game, the routes are the best so far.
 - **Stored paths are used almost everywhere.** The compiler leaves 0.7% of the edges without a path, and 0.3 to 0.8% of the stored paths followed fall back at runtime, on random queries; all of them involve layer pieces, from rounding stored positions to 1/64 of a sample.
+
+## Slide Anchors in Stored Paths (2026-12-20)
+
+A correctness fix to the [stored hop paths](#stored-hop-paths-2026-12-20). The compiler's straightening could drop a slide's mouth when a straight line to its landing was walkable, so a path into a slide no longer took it: the edge was priced as that walk, and the runtime, which ends a hop into a slide at its mouth, joined the last stored point to the mouth with a segment that was never tested. Straightening now keeps every slide's mouth and landing and never cuts across them (see [Straightened Lengths](WORLD_FEATURES.md#straightened-lengths)). The library is unchanged; only the data was recompiled. Desktop Lua 5.1; each time is the median of the medians of eight alternating rounds of `measure.lua`, with the range in parentheses:
+
+| Axis | Stored hop paths | Slide anchors | Stored hop paths in game | Slide anchors in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 68 and 65 points | 187 ms (185 to 189), 7.36 MiB | 187 ms (186 to 189), 7.40 MiB | 346 ms (slowest 371) | 350 ms (slowest 369) |
+| stratholme-thandol, 165 and 165 points | 238 ms (237 to 242), 8.85 MiB | 238 ms (237 to 241), 8.85 MiB | 447 ms (slowest 474) | 453 ms (slowest 477) |
+| plaguelands-stranglethorn, 391 and 389 points | 849 ms (841 to 852), 33.53 MiB | 841 ms (834 to 853), 33.33 MiB | 1,552 ms (slowest 1,626) | 1,575 ms (slowest 1,614) |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 110.7 / 135.2 / 4.6 MiB | 111.5 / 136.1 / 4.6 MiB | | |
+| Disk, Azeroth / Kalimdor / 2991 | 45.3 / 56.0 / 1.7 MiB | 45.4 / 56.1 / 1.7 MiB | | |
+| Disk, all data | 103.0 MiB | 103.3 MiB | | |
+
+In game, each time is the median of 12 synchronous calls with the [macro](#in-game-reference-2026-12-18), on another day than the stored hop paths' figures.
+
+- **Search speed is unchanged on the desktop,** within 1% on every route, and the instructions per query are the same within 0.8% by `profile.lua`. On plaguelands-stranglethorn, one of the two hops that fell back to the portal search now follows its stored path. In game the three routes took 1 to 1.5% longer, in the same direction on all three but within the spread between game sessions.
+- **Allocation is unchanged,** within 0.6% either way.
+- **The footprint grows by 0.8 MiB on Azeroth and 0.9 MiB on Kalimdor, and the data on disk by 0.3 MiB.** Paths keep the two points of every slide they take, so the stored path points grow by 1.7%, and edges near slides are priced higher, so 0.6% more edges survive pruning.
+- **Routes are as good or better.** On the 12,770 queries of `quality.lua`, no route is lost or gained, and the total travel time is 0.9999 to 1.0001 of before on every set. The best route is 0.601 of its time before, a random one on 2991, and on Kalimdor one drops from 48.6 to 35.3 s by walking straight where the old route took four slides it had priced too cheaply; the worst is 1.040, an 18 s route that now reaches a slide's mouth. Small kinks other than at slides rise from 5,507 to 5,745 on the Kalimdor taxi set, all at one place in Felwood where 238 routes now take a real slide across a strip of terrain just over 50°; the kink is the turn onto the slide. Judged in game, the routes are right.
+- **Not every fallback was from rounding,** as the stored hop paths' entry assumed. Of the two on the benchmark routes, the one on plain ground was this defect; the other is a layer-piece segment that grazes an edge within the 1/64-sample rounding of stored positions, and remains.

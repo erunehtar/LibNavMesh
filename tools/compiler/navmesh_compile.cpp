@@ -8094,6 +8094,7 @@ private:
             return lengths[0] * weight[0] + lengths[1] * weight[1] + lengths[2] * weight[2];
         };
         std::vector<double> before;
+        std::vector<std::size_t> nextAnchor; // The next mouth or landing after each point, or the last point.
         std::vector<PathPoint> kept;
         std::vector<MoveLengths> keptHops;
         for (const bool exhaustive : {false, true})
@@ -8115,15 +8116,22 @@ private:
                 found = lengths;
                 return true;
             };
+            // A slide's mouth and landing stay, and no segment crosses them: the runtime ends a hop into a slide at its mouth.
+            nextAnchor.assign(count, count - 1);
+            for (std::size_t index = count - 1; index-- > 0;)
+            {
+                nextAnchor[index] = points[index + 1].mouth || points[index + 1].landing ? index + 1 : nextAnchor[index + 1];
+            }
             kept.assign(1, points[0]);
             keptHops.clear();
             for (std::size_t index = 0; index + 1 < count;)
             {
                 std::size_t reachable = index + 1;
                 found = hops[index];
+                const std::size_t last = points[index].mouth ? index + 1 : nextAnchor[index];
                 if (exhaustive)
                 {
-                    for (std::size_t candidate = count - 1; candidate > index + 1; --candidate)
+                    for (std::size_t candidate = last; candidate > index + 1; --candidate)
                     {
                         if (reaches(index, candidate))
                         {
@@ -8136,9 +8144,9 @@ private:
                 {
                     std::size_t jump = 2;
                     std::size_t blocked = 0;
-                    while (reachable + 1 < count && blocked == 0)
+                    while (reachable < last && blocked == 0)
                     {
-                        const std::size_t candidate = std::min(count - 1, index + jump);
+                        const std::size_t candidate = std::min(last, index + jump);
                         if (reaches(index, candidate))
                         {
                             reachable = candidate;
