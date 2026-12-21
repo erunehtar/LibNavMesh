@@ -181,6 +181,7 @@ constexpr unsigned int kGraphMaxCost = (1u << (24 - kGraphTargetBits)) - 1; // 3
 
 // Cluster paths: the straightened path of every edge, in the order of the cluster graph (see docs/NAVMESH_COMPILER.md#cluster-paths).
 constexpr int kPathUnitsPerSample = 64; // Stored path positions are in these fractions of a raster sample from the cluster's corner.
+constexpr double kTieGridTolerance = 0.000001; // Path units within which a path point lies on that grid: its computed position's rounding.
 constexpr unsigned int kPathPositionLimit = 1u << 15; // Positions are below this; bit 15 of each holds a flag.
 constexpr unsigned int kPathMouthFlag = 1u << 15; // On a point's X: the start of a slide, whose landing is the next point.
 constexpr unsigned int kPathSurfacesFlag = 1u << 15; // On a point's Z, or on a path's header: two surfaces follow.
@@ -7078,17 +7079,96 @@ private:
             || (tile.layerMasks[static_cast<std::size_t>(mask - 1) * kSampleMaskBytes + static_cast<std::size_t>(sample >> 3)] >> (sample & 7) & 1) != 0;
     }
 
+    /// The ends of a path segment whose sample walks must pass whichever way an exact tie breaks. Where a segment between points of a
+    /// tile's raster runs exactly through a sample corner or along a sample line, rounding alone picks the side sample a walk checks,
+    /// and the runtime's rounding may differ from the compiler's; anywhere else such a segment clears a corner by far more than rounding.
+    struct SampleTies
+    {
+        double startX;
+        double startY;
+        double endX;
+        double endY;
+        int side = 0; // 0 steps X first at a corner and takes the higher sample on a line; 1 steps Z first and takes the lower.
+        bool met = false; // Whether a walk met a tie.
+    };
+
+    /// A segment in 1/kPathUnitsPerSample samples from a tile's corner, where both its ends lie on that grid.
+    struct TieLine
+    {
+        bool exact = false;
+        std::int64_t x0 = 0;
+        std::int64_t z0 = 0;
+        std::int64_t dx = 0;
+        std::int64_t dz = 0;
+        SampleTies* ties = nullptr;
+
+        // Whether the segment runs exactly through the corner before sample (cornerX, cornerZ) of the tile's raster.
+        bool AtCorner(std::int64_t cornerX, std::int64_t cornerZ) const
+        {
+            return exact && dx != 0 && dz != 0 && (cornerX * kPathUnitsPerSample - x0) * dz == (cornerZ * kPathUnitsPerSample - z0) * dx;
+        }
+
+        // The sample line the segment runs along on one axis, or false when it runs along none.
+        static bool AlongLine(std::int64_t start, std::int64_t delta, std::int64_t& line)
+        {
+            if (delta != 0 || start % kPathUnitsPerSample != 0)
+            {
+                return false;
+            }
+            line = start / kPathUnitsPerSample;
+            return true;
+        }
+    };
+
+    // The tie line of a segment on a tile's raster; not exact when there are no ties or an end lies off the grid.
+    static TieLine TieLineOn(const CompiledTile& tile, SampleTies* ties)
+    {
+        TieLine line;
+        if (ties == nullptr)
+        {
+            return line;
+        }
+        const auto units = [](double fromOrigin, std::int64_t& value)
+        {
+            const double scaled = fromOrigin / kRasterStep * kPathUnitsPerSample;
+            const double nearest = std::round(scaled);
+            value = static_cast<std::int64_t>(nearest);
+            return std::abs(scaled - nearest) <= kTieGridTolerance;
+        };
+        std::int64_t x1 = 0;
+        std::int64_t z1 = 0;
+        line.exact = units(ties->startY - tile.originX, line.x0) && units(ties->startX - tile.originZ, line.z0) && units(ties->endY - tile.originX, x1)
+            && units(ties->endX - tile.originZ, z1);
+        line.dx = x1 - line.x0;
+        line.dz = z1 - line.z0;
+        line.ties = ties;
+        return line;
+    }
+
     // Visit the raster samples a segment passes, in order, with positions in samples and the fractions from and to; stop and
     // return false when the visitor does. The visitor gets the sample, the side it was entered through, or -1 for the first, and the
-    // fraction at which it was entered.
+    // fraction at which it was entered. An exact tie line, in the same samples, breaks ties as its side says.
     template <typename Visitor>
-    static bool WalkSamples(double x, double z, double slopeX, double slopeZ, double from, double to, Visitor visit)
+    static bool WalkSamples(double x, double z, double slopeX, double slopeZ, double from, double to, const TieLine& tie, Visitor visit)
     {
         constexpr double kNever = std::numeric_limits<double>::infinity();
         x += from * slopeX;
         z += from * slopeZ;
         int sampleX = static_cast<int>(std::floor(x));
         int sampleZ = static_cast<int>(std::floor(z));
+        std::int64_t line = 0;
+        if (tie.exact && TieLine::AlongLine(tie.x0, tie.dx, line))
+        {
+            sampleX = static_cast<int>(tie.ties->side == 0 ? line : line - 1);
+            slopeX = 0.0;
+            tie.ties->met = true;
+        }
+        if (tie.exact && TieLine::AlongLine(tie.z0, tie.dz, line))
+        {
+            sampleZ = static_cast<int>(tie.ties->side == 0 ? line : line - 1);
+            slopeZ = 0.0;
+            tie.ties->met = true;
+        }
         double nextX = slopeX > 0 ? from + (sampleX + 1 - x) / slopeX : slopeX < 0 ? from + (sampleX - x) / slopeX : kNever;
         double nextZ = slopeZ > 0 ? from + (sampleZ + 1 - z) / slopeZ : slopeZ < 0 ? from + (sampleZ - z) / slopeZ : kNever;
         int side = -1;
@@ -7098,7 +7178,13 @@ private:
             {
                 return true;
             }
-            if (nextX <= nextZ)
+            bool alongX = nextX <= nextZ;
+            if (tie.exact && tie.AtCorner(sampleX + (slopeX > 0 ? 1 : 0), sampleZ + (slopeZ > 0 ? 1 : 0)))
+            {
+                alongX = tie.ties->side == 0;
+                tie.ties->met = true;
+            }
+            if (alongX)
             {
                 sampleX += slopeX > 0 ? 1 : -1;
                 from = nextX;
@@ -7125,8 +7211,12 @@ private:
     // Whether a straight segment on the ground is walkable, as the runtime's IsSegmentInteriorWalkable tests it, adding its length
     // in each movement class to lengths. blockedAt gets the fraction at which the leaf that blocks it begins. The arithmetic follows
     // the runtime's step by step, so the two agree on segments that graze a sample line, a diagonal or a leaf boundary.
-    bool IsGroundLineWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths, double* blockedAt = nullptr) const
+    // Collinear ties break exact ties in its masked cells' sample walks.
+    bool IsGroundLineWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths, double* blockedAt = nullptr,
+        SampleTies* ties = nullptr) const
     {
+        const CompiledTile* tieTile = nullptr;
+        TieLine tie;
         const double deltaX = endX - startX;
         const double deltaY = endY - startY;
         const double length = std::sqrt(deltaX * deltaX + deltaY * deltaY);
@@ -7379,17 +7469,41 @@ private:
                 const double z = (gridZ - leafGridZ) * kSamplesPerGridStep + from * runSlopeZ;
                 int sampleX = std::clamp(static_cast<int>(std::floor(x)), 0, kLastSample);
                 int sampleZ = std::clamp(static_cast<int>(std::floor(z)), 0, kLastSample);
+                if (ties != nullptr && tieTile != view->tile)
+                {
+                    tieTile = view->tile;
+                    tie = TieLineOn(*tieTile, ties);
+                }
+
+                // A line inside the cell breaks its tie as the tie's side says; one on the cell's edge is the leaf walk's.
+                const std::int64_t cellSampleX = static_cast<std::int64_t>(leafX) * kRasterPerCell;
+                const std::int64_t cellSampleZ = static_cast<std::int64_t>(leafZ) * kRasterPerCell;
+                bool lineX = false;
+                bool lineZ = false;
+                std::int64_t line = 0;
+                if (tie.exact && TieLine::AlongLine(tie.x0, tie.dx, line) && line > cellSampleX && line <= cellSampleX + kLastSample)
+                {
+                    sampleX = static_cast<int>(line - cellSampleX) - ties->side;
+                    lineX = true;
+                    ties->met = true;
+                }
+                if (tie.exact && TieLine::AlongLine(tie.z0, tie.dz, line) && line > cellSampleZ && line <= cellSampleZ + kLastSample)
+                {
+                    sampleZ = static_cast<int>(line - cellSampleZ) - ties->side;
+                    lineZ = true;
+                    ties->met = true;
+                }
                 // Parameters of the next sample lines crossed, and the parameter between two lines.
                 double nextX = kNever;
                 double spanX = 0.0;
                 int stepX = 0;
-                if (runSlopeX > 0.0)
+                if (runSlopeX > 0.0 && !lineX)
                 {
                     nextX = from + (sampleX + 1 - x) / runSlopeX;
                     stepX = 1;
                     spanX = 1 / runSlopeX;
                 }
-                else if (runSlopeX < 0.0)
+                else if (runSlopeX < 0.0 && !lineX)
                 {
                     nextX = from + (sampleX - x) / runSlopeX;
                     stepX = -1;
@@ -7398,13 +7512,13 @@ private:
                 double nextZ = kNever;
                 double spanZ = 0.0;
                 int stepZ = 0;
-                if (runSlopeZ > 0.0)
+                if (runSlopeZ > 0.0 && !lineZ)
                 {
                     nextZ = from + (sampleZ + 1 - z) / runSlopeZ;
                     stepZ = 1;
                     spanZ = 1 / runSlopeZ;
                 }
-                else if (runSlopeZ < 0.0)
+                else if (runSlopeZ < 0.0 && !lineZ)
                 {
                     nextZ = from + (sampleZ - z) / runSlopeZ;
                     stepZ = -1;
@@ -7420,7 +7534,16 @@ private:
                     {
                         break;
                     }
-                    if (nextX <= nextZ)
+                    bool alongX = nextX <= nextZ;
+                    const int cornerX = sampleX + (stepX > 0 ? 1 : 0);
+                    const int cornerZ = sampleZ + (stepZ > 0 ? 1 : 0);
+                    if (tie.exact && stepX != 0 && stepZ != 0 && cornerX > 0 && cornerX <= kLastSample && cornerZ > 0 && cornerZ <= kLastSample
+                        && tie.AtCorner(cellSampleX + cornerX, cellSampleZ + cornerZ))
+                    {
+                        alongX = ties->side == 0;
+                        ties->met = true;
+                    }
+                    if (alongX)
                     {
                         sampleX += stepX;
                         nextX += spanX;
@@ -7444,9 +7567,9 @@ private:
     // Whether a straight segment on the ground is walkable, as the runtime's IsSegmentWalkable tests it: a segment along a cell
     // line borders the leaves on both sides of it, so it is also checked slightly to each side. An edge priced by a line the
     // runtime refuses sends routes on whatever detour the runtime then finds.
-    bool IsGroundSegmentWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths) const
+    bool IsGroundSegmentWalkable(double startX, double startY, double endX, double endY, MoveLengths& lengths, SampleTies* ties = nullptr) const
     {
-        if (!IsGroundLineWalkable(startX, startY, endX, endY, lengths))
+        if (!IsGroundLineWalkable(startX, startY, endX, endY, lengths, nullptr, ties))
         {
             return false;
         }
@@ -7576,7 +7699,7 @@ private:
     // Whether a straight segment can be walked over the ground and layer pieces, as the runtime's IsMixedSegmentWalkable tests it,
     // adding its length in each movement class to lengths. Surfaces are a layer piece's leaf, or kGroundSurface.
     bool IsMixedSegmentWalkable(double startX, double startY, double endX, double endY, int startSurface, int endSurface, int otherEndSurface,
-        MoveLengths& lengths) const
+        MoveLengths& lengths, SampleTies* ties = nullptr) const
     {
         const double deltaX = endX - startX;
         const double deltaY = endY - startY;
@@ -7591,6 +7714,7 @@ private:
             return false;
         }
         const CompiledTile& base = *startView->tile;
+        const TieLine tie = TieLineOn(base, ties);
         const double skip = std::min(0.5, kBoundaryTolerance / length); // A link crossing on a seam can lie a hair inside the neighboring raster.
         int surface = startSurface;
         int node = surface == kGroundSurface ? -1 : leaves_[surface].node;
@@ -7605,7 +7729,7 @@ private:
                 // Follow the ground to where it ends, then sample by sample from a little before, to see whether a piece goes on there.
                 MoveLengths unused{};
                 double blockedAt = 0.0;
-                if (IsGroundLineWalkable(startX + groundStart * deltaX, startY + groundStart * deltaY, endX, endY, unused, &blockedAt))
+                if (IsGroundLineWalkable(startX + groundStart * deltaX, startY + groundStart * deltaY, endX, endY, unused, &blockedAt, ties))
                 {
                     runs.push_back({groundStart, 1.0});
                     break;
@@ -7617,7 +7741,7 @@ private:
             int steps = 0;
             bool switched = false;
             const bool walked = WalkSamples((startY - base.originX) / kRasterStep, (startX - base.originZ) / kRasterStep, deltaY / kRasterStep,
-                deltaX / kRasterStep, from, 1.0 - skip, [&](int sampleX, int sampleZ, int side, double progress)
+                deltaX / kRasterStep, from, 1.0 - skip, tie, [&](int sampleX, int sampleZ, int side, double progress)
             {
                 const SampleSpot spot = SpotOf(base, sampleX, sampleZ);
                 if (spot.view == nullptr)
@@ -7680,7 +7804,7 @@ private:
         for (const auto& [from, to] : runs)
         {
             layerShare -= to - from;
-            if (!IsGroundSegmentWalkable(startX + from * deltaX, startY + from * deltaY, startX + to * deltaX, startY + to * deltaY, total))
+            if (!IsGroundSegmentWalkable(startX + from * deltaX, startY + from * deltaY, startX + to * deltaX, startY + to * deltaY, total, ties))
             {
                 return false;
             }
@@ -7694,15 +7818,41 @@ private:
     }
 
     // Whether a path can go straight between two of its points, as the runtime's IsRouteSegmentWalkable tests it, adding its length in
-    // each movement class to lengths. A link crossing lies on both its surfaces, so the path may pass it on either.
+    // each movement class to lengths. A link crossing lies on both its surfaces, so the path may pass it on either. A segment that
+    // meets an exact tie in a sample walk must pass whichever way the tie breaks, since the runtime's rounding may break it either way.
     bool IsPathSegmentWalkable(const PathPoint& from, const PathPoint& to, MoveLengths& lengths) const
+    {
+        SampleTies ties{from.worldX, from.worldY, to.worldX, to.worldY};
+        MoveLengths walked{};
+        if (!IsPathSegmentWalkableAt(from, to, walked, ties))
+        {
+            return false;
+        }
+        if (ties.met)
+        {
+            MoveLengths unused{};
+            ties.side = 1;
+            if (!IsPathSegmentWalkableAt(from, to, unused, ties))
+            {
+                return false;
+            }
+        }
+        for (int kind = 0; kind < kMoveClassCount; ++kind)
+        {
+            lengths[kind] += walked[kind];
+        }
+        return true;
+    }
+
+    // IsPathSegmentWalkable with exact ties broken as ties says.
+    bool IsPathSegmentWalkableAt(const PathPoint& from, const PathPoint& to, MoveLengths& lengths, SampleTies& ties) const
     {
         const int otherStart = from.joins ? from.inPiece : kNoSurface;
         const int otherEnd = to.joins ? to.outPiece : kNoSurface;
         if ((from.outPiece == kGroundSurface || otherStart == kGroundSurface) && (to.inPiece == kGroundSurface || otherEnd == kGroundSurface))
         {
             MoveLengths ground{};
-            if (IsGroundSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, ground))
+            if (IsGroundSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, ground, &ties))
             {
                 for (int kind = 0; kind < kMoveClassCount; ++kind)
                 {
@@ -7711,9 +7861,9 @@ private:
                 return true;
             }
         }
-        return IsMixedSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, from.outPiece, to.inPiece, otherEnd, lengths)
+        return IsMixedSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, from.outPiece, to.inPiece, otherEnd, lengths, &ties)
             || (otherStart != kNoSurface
-                && IsMixedSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, otherStart, to.inPiece, otherEnd, lengths));
+                && IsMixedSegmentWalkable(from.worldX, from.worldY, to.worldX, to.worldY, otherStart, to.inPiece, otherEnd, lengths, &ties));
     }
 
     // The samples of a masked fine triangle's largest walkable piece, as the runtime's GetMajorPiece finds it: pieces are numbered
