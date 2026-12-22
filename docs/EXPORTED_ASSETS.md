@@ -34,6 +34,7 @@ export/
         ├── <model>.obj
         ├── <model>.phys.obj
         ├── <model>.json
+        ├── <model>.liquid.json
         └── <model>_ModelPlacementInformation.csv
 ```
 
@@ -44,6 +45,7 @@ export/
 - `<Table>-<locale>.csv` files at the version root are DB2 tables exported as semicolon-delimited CSV with a header row; fields may be double-quoted. There is one file per table and exported locale, such as `ChrRaces-enUS.csv`, and one export can include several locales. The compiler reads only the `enUS` files: the player's collision size from `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo` and `CreatureModelData` (see [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#collision-cylinder)), and the kind of each liquid from `LiquidType`.
 - `liquid_<tileY>_<tileX>.json` holds the liquids of a tile that has any (see [WORLD_FEATURES.md](WORLD_FEATURES.md#inputs-found)).
 - A WMO's doodads are placed by `<wmo>_set<sets>_ModelPlacementInformation.csv` beside the WMO's `<wmo>_set<sets>.obj`, where `<sets>` names the exported doodad sets, for example `20690_set1-2-3-4-5`. Not every WMO has one.
+- A WMO's water, lava and slime are in `<wmo>_set<sets>.liquid.json` beside its OBJ, written when liquid export is enabled, which is the default, and only for WMOs with at least one wet tile (see [WMO Liquid JSON](#wmo-liquid-json-liquidjson)).
 - A `.phys.obj` is a sibling of its model OBJ when collision geometry is available and collision export is enabled, which is the default. Not every model has one.
 
 ## File Formats
@@ -114,6 +116,36 @@ The JSON sidecars of models are descriptive metadata, not geometry:
 - WMO metadata (`"fileType": "wmo"`) includes the `FileDataID`, source name, version and counts, groups, materials, doodad sets, and related references.
 
 Texture references in JSON do not mean the texture image was exported. The current snapshot contains OBJ, collision OBJ, CSV, and JSON files; it has no separate MTL or texture-image files.
+
+### WMO Liquid JSON (`.liquid.json`)
+
+The liquid of a WMO comes from the `MLIQ` chunks of its groups. The CLI writes it in a small file of its own, so the compiler does not have to read the much larger WMO metadata JSON, which also holds the same data raw in `groups[i].liquid`. A missing file means the WMO has no liquid.
+
+```json
+{
+	"fileDataID": 7962574,
+	"tileSize": 4.1666665,
+	"groups": [{
+		"index": 279,
+		"name": "Canals",
+		"liquidType": 1344,
+		"groupLiquid": 1344,
+		"corner": [-475.0, -304.17, -6.48],
+		"tilesX": 97,
+		"tilesY": 142,
+		"heights": [],
+		"tiles": []
+	}]
+}
+```
+
+- `fileDataID` is the WMO root's; `index` and `name` identify the group in the WMO. Only groups with at least one wet tile are listed.
+- `corner` and `heights` are in the WMO's raw native frame (X, Y, Z up), the frame the WMO doodad rows use, not the OBJ frame: a point `(x, y, z)` is `(x, z, -y)` in the WMO's OBJ. Place them with the WMO's own transform, like its doodads.
+- The grid has `tilesX × tilesY` square tiles of `tileSize` units. Tile `(x, y)` spans `corner.x + x·tileSize` to `+tileSize` along X and `corner.y + y·tileSize` to `+tileSize` along Y.
+- `heights` holds `(tilesX + 1) × (tilesY + 1)` absolute Z values, one per grid corner, at index `y·(tilesX + 1) + x`. A tile's surface is given by its four corner heights.
+- `tiles` holds `tilesX × tilesY` bytes at index `y·tilesX + x`. Bits 0–3 are the legacy liquid type, and `0xF` means the tile has no liquid; the current data holds only 0, 4 and `0xF`. `0x40` marks the tile fishable. `0x80` means fatigue in ADT liquid; wowdev calls it "shared" for WMOs, and no WMO effect is confirmed. The meaning of `0x10` and `0x20` is unknown.
+- `liquidType` is a `LiquidType` ID, which the CLI converts from the group's raw `MOGP` value `groupLiquid` as TrinityCore's `vmap4_extractor` does. Values from 1 to 20 are basic types: `(value - 1) & 3` selects WMO Water (13), or WMO Ocean (14) when the group has flag `0x80000`, then WMO Ocean (14), WMO Magma (19) and WMO Slime (20). Larger values are `LiquidType` IDs as they are. When the root has flag `0x4`, the raw value is converted this way directly. Otherwise 15 means the type is in the tiles, and any other value is increased by one before it is converted, so legacy 0 to 3 are water, ocean, magma and slime. If that gives 0, the first wet tile's bits 0–3, increased by one, are converted as a basic type. The group's interior and exterior flags play no part.
+- No flow or texture-coordinate data is written; `groups[i].liquid` in the metadata JSON keeps it.
 
 ## Using the Exported Data as Navmesh Input
 

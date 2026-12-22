@@ -45,7 +45,7 @@ Compiled routes must suit every race, so the compiler uses the largest values:
 - **Height** 2.4274 yd, the troll female height.
 - **Narrowest passable gap** 0.6944 yd, twice the radius. Where there is room, routes keep [twice the radius](WORLD_FEATURES.md#clearance) from obstacles.
 
-The radius was checked in game on 2026-12-13 with a level 1 human female, whose listed radius is 0.3056 yd: walked head-on into the north wall of the Lion's Pride Inn in Goldshire at 11 points between worldY 9.4 and −6.1, she stopped 0.29 to 0.38 yd from the exported wall collision, 0.31 yd at the median, with the reported positions rounded to 0.1 yd. The client therefore collides with the exported collision mesh at the listed radius, and a gap is passable when it is wider than twice the player's radius. The same test with a level 1 gnome male, the widest player at a listed radius of 0.3472 yd, against a straight wall on the lower floor of Anvilmar in Coldridge Valley (worldY 368.5, worldX −6051.1 to −6061.1): at the 7 of 9 points where the floor under him is exported he stopped 0.35 yd from the wall collision; at the other two the floor mesh has an opening and his height is unknown. The compiled 0.6944 yd gap width is therefore the client's.
+The radius was checked in game with a level 1 human female, whose listed radius is 0.3056 yd: walked head-on into the north wall of the Lion's Pride Inn in Goldshire at 11 points between worldY 9.4 and −6.1, she stopped 0.29 to 0.38 yd from the exported wall collision, 0.31 yd at the median, with the reported positions rounded to 0.1 yd. The client therefore collides with the exported collision mesh at the listed radius, and a gap is passable when it is wider than twice the player's radius. The same test with a level 1 gnome male, the widest player at a listed radius of 0.3472 yd, against a straight wall on the lower floor of Anvilmar in Coldridge Valley (worldY 368.5, worldX −6051.1 to −6061.1): at the 7 of 9 points where the floor under him is exported he stopped 0.35 yd from the wall collision; at the other two the floor mesh has an opening and his height is unknown. The compiled 0.6944 yd gap width is therefore the client's.
 
 The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary](GLOSSARY.md#terrain-and-tiles)), so a gap the player fits through can be narrower than one triangle. The compiler therefore decides where a player can stand on a raster of about a quarter of a yard (grid step / 8, 0.26 yd); see [Walkable Surfaces](WORLD_FEATURES.md#step-1-walkable-surfaces).
 
@@ -55,7 +55,7 @@ The terrain grid step is 2.083 yd and a fine cell is 4.17 yd (see the [glossary]
 
 A player walks on slopes under 50 degrees in any direction. A slope of 50 degrees or more blocks the way up, and going down or across it makes the player [slide](#sliding). Such ground is absent from the data, and the ways down it are stored as [slides](WORLD_FEATURES.md#slides). Climbing steep slopes by repeated jumping is an exploit and is out of scope.
 
-Measured on 2026-12-18 in Elwynn Forest, with slopes computed from the exported terrain:
+Measured in Elwynn Forest, with slopes computed from the exported terrain:
 
 | Slope | Direction | Result |
 | --- | --- | --- |
@@ -65,9 +65,9 @@ Measured on 2026-12-18 in Elwynn Forest, with slopes computed from the exported 
 | 51.5°, 54.6°, 59.5° | Down | Slid, at every angle and speed tried |
 | 58° | Across | Slid |
 
-The limit is therefore 50° as closely as it can be measured. The walked 50.0006° does not contradict it: one 32-bit rounding of a world coordinate this far from the origin moves a triangle's slope by up to about 0.007°, so the client may see that triangle just under 50°. For the same reason no test on terrain can tell whether exactly 50° walks; it is counted as steep. The diagonal climb shows that the triangle's own slope decides, not the slope along the path. The compiler counted exactly 50° as walkable before 2026-12-18; no surface in the export sits exactly there, so the change left every data file byte for byte the same, and with it the search speed, memory per query, footprint and disk size.
+The limit is therefore 50° as closely as it can be measured. The walked 50.0006° does not contradict it: one 32-bit rounding of a world coordinate this far from the origin moves a triangle's slope by up to about 0.007°, so the client may see that triangle just under 50°. For the same reason no test on terrain can tell whether exactly 50° walks; it is counted as steep. The diagonal climb shows that the triangle's own slope decides, not the slope along the path.
 
-Placed objects can be walked on at such slopes too: a player walked over the rock `elwynncliffrock02` on the river bank west of Eastvale Logging Camp, from the west and without jumping (2026-12-18). Its face where the route goes up, at worldX −9558.2, worldY −1115.4 to −1117, slopes 49.55° in the exported collision mesh; the exact line walked was not recorded. A slope just over 50° on an object has not been tested.
+Placed objects can be walked on at such slopes too: a player walked over the rock `elwynncliffrock02` on the river bank west of Eastvale Logging Camp, from the west and without jumping. Its face where the route goes up, at worldX −9558.2, worldY −1115.4 to −1117, slopes 49.55° in the exported collision mesh; the exact line walked was not recorded. A slope just over 50° on an object has not been tested.
 
 ### Sliding
 
@@ -84,10 +84,10 @@ The step height is the largest rise a player walks onto without jumping, such as
 
 It is derived in two steps:
 
-1. From the export: gather the stair riser heights in WMO collision meshes, repeated horizontal treads separated by vertical faces. Players walk up all ordinary stairs, so the largest common riser is a lower bound. Done on 2026-12-13 over the 1,029 exported WMO collision meshes, counting only upward-facing treads that have a tread of equal rise both above and below them: risers are dense up to 0.30 yd, with peaks at 0.28 and 0.42 yd, and almost all are at most 0.56 yd. A handful of tiered surfaces of 0.64 to 0.76 yd (the Scarlet Monastery dais, Uldaman, Gnomeregan) may be decorative rather than stairs. The lower bound is therefore 0.56 yd. A first scan that paired any stacked horizontal faces, ceilings included, gave risers up to 2 yd and was discarded.
+1. From the export: gather the stair riser heights in WMO collision meshes, repeated horizontal treads separated by vertical faces. Players walk up all ordinary stairs, so the largest common riser is a lower bound. Done over the 1,029 exported WMO collision meshes, counting only upward-facing treads that have a tread of equal rise both above and below them: risers are dense up to 0.30 yd, with peaks at 0.28 and 0.42 yd, and almost all are at most 0.56 yd. A handful of tiered surfaces of 0.64 to 0.76 yd (the Scarlet Monastery dais, Uldaman, Gnomeregan) may be decorative rather than stairs. The lower bound is therefore 0.56 yd. A first scan that paired any stacked horizontal faces, ceilings included, gave risers up to 2 yd and was discarded.
 2. In game: walk onto exported ledges of known rise above that bound, such as crates and curbs near Goldshire. The limit lies between the highest rise walked without jumping and the lowest rise that blocks; test more ledges between the two until the gap is under about 0.05 yd, and take the highest rise walked.
 
-Measured on 2026-12-13 with a level 1 human female (collision height 2.0313 yd) near Goldshire, each rise computed from the exported collision and terrain at the reported position (`/run print(UnitPosition("player"))`):
+Measured with a level 1 human female (collision height 2.0313 yd) near Goldshire, each rise computed from the exported collision and terrain at the reported position (`/run print(UnitPosition("player"))`):
 
 | Object | Position (worldX, worldY) | Rise | Result |
 | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Measured on 2026-12-13 with a level 1 human female (collision height 2.0313 yd) 
 
 The decisive pair is one wall segment (`elwynnstonefence`, placement 353184), 0.5 yd thick on flat ground, whose top tilts 5° across its width: its north-east edge is 1.134 yd above the ground and its south-west edge 1.169 yd. For a human female the step height therefore lies between 1.134 and 1.169 yd; the compiler uses 1.15 yd, a round value inside that range.
 
-The test was repeated on 2026-12-13 with a level 1 gnome female (collision height 1.1002 yd) at the stone fence south of Kharanos:
+The test was repeated with a level 1 gnome female (collision height 1.1002 yd) at the stone fence south of Kharanos:
 
 | Object | Position (worldX, worldY) | Rise | Result |
 | --- | --- | --- | --- |
@@ -111,7 +111,7 @@ The test was repeated on 2026-12-13 with a level 1 gnome female (collision heigh
 | Fence post (placement 158850), north, west and south | −6261.1, 295.6 | 1.10–1.16 yd | Blocked |
 | Fence post further north | −6246.9, 323.0 | 1.11–1.13 yd | Blocked |
 
-The gnome walked onto every ledge a human did up to 1.09 yd, so the step height does not scale with height, but it was blocked from 1.10 yd, at 1.11 to 1.13 yd where a human walks. The step height is therefore the smaller of the constant and the player's own collision height, which is below it only for gnomes (1.0556 yd male, 1.1002 yd female). The compiler nevertheless uses 1.15 yd for every race, a decision taken on 2026-12-13: capping it at the gnome male's height would close the few ledges between 1.0556 and 1.15 yd to every player's routes, while a gnome meeting one simply jumps.
+The gnome walked onto every ledge a human did up to 1.09 yd, so the step height does not scale with height, but it was blocked from 1.10 yd, at 1.11 to 1.13 yd where a human walks. The step height is therefore the smaller of the constant and the player's own collision height, which is below it only for gnomes (1.0556 yd male, 1.1002 yd female). The compiler nevertheless uses 1.15 yd for every race: capping it at the gnome male's height would close the few ledges between 1.0556 and 1.15 yd to every player's routes, while a gnome meeting one simply jumps.
 
 Neither error is safe. A value too high lets routes climb ledges that block in game; a value too low turns low walkable surfaces such as WMO floors and paving into obstacles.
 
@@ -121,21 +121,20 @@ A floor is walkable only if the player's cylinder fits above it: collision withi
 
 ### Speeds
 
-Base run speed was measured in game on 2026-12-13 at 7.0 yd/s (6.99 to 7.02 over 2 s intervals), matching `GetUnitSpeed("player")`. Mount and talent bonuses multiply it: a 40% increase gives 9.8 yd/s, 60% gives 11.2 yd/s.
+Base run speed was measured in game at 7.0 yd/s (6.99 to 7.02 over 2 s intervals), matching `GetUnitSpeed("player")`. Mount and talent bonuses multiply it: a 40% increase gives 9.8 yd/s, 60% gives 11.2 yd/s.
 
 The search uses the client's current speeds, or those a query passes; the data holds none (see [Travel Time](PATH_SEARCH.md#travel-time)). Constants in the library, 7 and 4.7222218513489 yd/s, are only the fallback when the client gives no speed, as in the desktop tools. Speeds are not known to be the same in every game version, so measure them again for a new one.
 
 ### Swimming
 
-The base swim speed is 4.7222218513489 yd/s by `GetUnitSpeed`, 4.737 yd/s by position over one 2 s window at the surface, and 4.70 yd/s on average over six windows underwater (4.67 to 4.75), so one speed serves both (measured 2026-12-15 in Duskwood). Deep water, where fatigue applies, is swimmable at a time penalty (decided 2026-12-14, see [Decisions](WORLD_FEATURES.md#step-2-decisions)). Lava is compiled as blocking for now. Water too shallow to swim in does not slow the player, so it counts as ground (user, 2026-12-15).
+The base swim speed is 4.7222218513489 yd/s by `GetUnitSpeed`, 4.737 yd/s by position over one 2 s window at the surface, and 4.70 yd/s on average over six windows underwater (4.67 to 4.75), so one speed serves both (measured in Duskwood). Deep water, where fatigue applies, is swimmable at a time penalty (see [Decisions](WORLD_FEATURES.md#step-2-decisions)). Lava is compiled as blocking for now. Water too shallow to swim in does not slow the player, so it counts as ground.
 
-Swimming starts at a depth of 1.52 yd for most characters: 75% of the character's 2.03 yd collision height. Three crossings in each direction at a walk (2.5 yd/s) with a human male, near worldX −9617, worldY 1256 on 2026-12-15, give exported water depths of 1.53, 1.52 and 1.53 yd where swimming started and 1.49, 1.48 and 1.50 yd where it ended. Each reading is taken just after the change, so the true depth lies between the two groups, 1.49 to 1.53 yd. An earlier crossing at a run read 1.56 yd (worldX −10485.4, worldY 699.5), later into the water as expected at that speed. The user had reported 75 to 80% of the height.
-
+Swimming starts at a depth of 1.52 yd for most characters: 75% of the character's 2.03 yd collision height. Three crossings in each direction at a walk (2.5 yd/s) with a human male, near worldX −9617, worldY 1256 give exported water depths of 1.53, 1.52 and 1.53 yd where swimming started and 1.49, 1.48 and 1.50 yd where it ended. Each reading is taken just after the change, so the true depth lies between the two groups, 1.49 to 1.53 yd. An earlier crossing at a run read 1.56 yd (worldX −10485.4, worldY 699.5), later into the water as expected at that speed.
 The depth should scale with the height, though only a human male has been measured; scaled mounts and size buffs would shift it the same way. By collision height, every playable race and sex is 2.03 yd tall except gnomes (1.06 and 1.10 yd), dwarves (1.61 and 1.53 yd) and female trolls (2.43 yd), so at 75% the depth would be about 0.8 yd for gnomes, 1.15 to 1.2 yd for dwarves and 1.8 yd for female trolls.
 
-A player leaves the water over an object's surface as over terrain: the user walked out of the water up the side of a sunken boat where it is not too steep (zone map position 50.0, 7.8, zone to confirm, believed to be Westfall; 2026-12-15). A player can also jump out of the water onto a surface, as over a fence on the ground (user, 2026-12-15); the jump seems to start from the feet, so the height reached above the water is the normal jump height less the submerged part of the body (user's observation, not measured). By eye, the jump reaches about 0.5 yd above the water (user, 2026-12-15). At the surface only the head and the top of the shoulders are out of the water (user, 2026-12-15), which fits feet about 1.52 yd under, the swim depth. From that depth, 0.5 yd above the water needs a jump of about 2.0 yd, more than the unverified 1.64 yd apex on the ground. A higher launch speed in water would explain it: the commonly cited value is 9.10 yd/s against 7.96 on the ground (from memory, not checked against the client), an apex of 2.14 yd, or about 0.6 yd above the water. Those exits belong with [jumps](#jumping), so until jumps are modeled, routes leave the water only over walkable slopes.
+A player leaves the water over an object's surface as over terrain: a player walked out of the water up the side of a sunken boat where it is not too steep (zone map position 50.0, 7.8, zone to confirm, believed to be Westfall). A player can also jump out of the water onto a surface, as over a fence on the ground; the jump seems to start from the feet, so the height reached above the water is the normal jump height less the submerged part of the body (observed, not measured). By eye, the jump reaches about 0.5 yd above the water. At the surface only the head and the top of the shoulders are out of the water, which fits feet about 1.52 yd under, the swim depth. From that depth, 0.5 yd above the water needs a jump of about 2.0 yd, more than the unverified 1.64 yd apex on the ground. A higher launch speed in water would explain it: the commonly cited value is 9.10 yd/s against 7.96 on the ground (from memory, not checked against the client), an apex of 2.14 yd, or about 0.6 yd above the water. Those exits belong with [jumps](#jumping), so until jumps are modeled, routes leave the water only over walkable slopes.
 
-The highest ledge reached from the water so far is about 1.4 yd above it (user, 2026-12-15): at the Stormwind docks (zone map position 23.8, 57.6; near worldX −8662.5, worldY 1309.7) three wooden beams stand in water whose surface is at height 0. By the exported collision mesh `sw_harbor_docks_set0`, their tops are 1.33 yd at the rim to 1.57 yd at the center, 1.79 to 2.05 yd, and 4.35 to 4.58 yd above the water. The player could get onto the lowest only, barely, with what looked like a slight push from the game. The limit is therefore between about 1.3 and 1.8 yd, probably near the low end. It took the user many tries, so this is the extreme, not a height routes should rely on; the height that works every time is lower and not measured. That is higher than the feet seem to rise, so a player seems to be lifted onto an edge somewhat above the feet; whether the same happens on land is to be measured.
+The highest ledge reached from the water so far is about 1.4 yd above it: at the Stormwind docks (zone map position 23.8, 57.6; near worldX −8662.5, worldY 1309.7) three wooden beams stand in water whose surface is at height 0. By the exported collision mesh `sw_harbor_docks_set0`, their tops are 1.33 yd at the rim to 1.57 yd at the center, 1.79 to 2.05 yd, and 4.35 to 4.58 yd above the water. The player could get onto the lowest only, barely, with what looked like a slight push from the game. The limit is therefore between about 1.3 and 1.8 yd, probably near the low end. It took many tries, so this is the extreme, not a height routes should rely on; the height that works every time is lower and not measured. That is higher than the feet seem to rise, so a player seems to be lifted onto an edge somewhat above the feet; whether the same happens on land is to be measured.
 
 With `LibNavMesh.DEBUG` on, `/libnavmesh measure` starts and stops a recorder that samples `UnitPosition`, `IsSwimming` and `GetUnitSpeed` every frame and prints:
 
@@ -147,7 +146,7 @@ To measure:
 
 1. **Swim speed.** Swim straight at the surface for a few windows, then straight underwater at a constant depth; the planar rate at the surface and the 3D rate underwater are the speeds.
 2. **Swim depth.** Walk slowly from a gently sloping shore into a still lake, such as Crystal Lake in Elwynn Forest, and out again, several times; report each `swimming starts` and `swimming ends` line.
-3. **Fatigue.** Done for the edge, which matches the `deep` bits (see [Inputs Found](WORLD_FEATURES.md#inputs-found)): swimming back out of deep water prints a second `EXHAUSTION starts`, when the bar begins to refill, and `EXHAUSTION stops` when it is full. The bar lasts about 60 s, then the player loses about 20% of maximum health every 2 s (timed by the user, 2026-12-15), so death follows about 10 s later. At the base swim speed that is about 283 yd of deep water unharmed and about 330 yd at most. The bar refills faster than it drains: about 2.5 s after roughly 10 s of fatigue.
+3. **Fatigue.** Done for the edge, which matches the `deep` bits (see [Inputs Found](WORLD_FEATURES.md#inputs-found)): swimming back out of deep water prints a second `EXHAUSTION starts`, when the bar begins to refill, and `EXHAUSTION stops` when it is full. The bar lasts about 60 s, then the player loses about 20% of maximum health every 2 s (timed in game), so death follows about 10 s later. At the base swim speed that is about 283 yd of deep water unharmed and about 330 yd at most. The bar refills faster than it drains: about 2.5 s after roughly 10 s of fatigue.
 
 ## Jumping
 
@@ -155,7 +154,7 @@ Jumps are not modeled yet; the rules and their data are planned in [WORLD_FEATUR
 
 ### Measurements
 
-- **Reach on flat ground**: about 5.8 yd at base run speed, measured in game on 2026-12-13. A script recorded the player's position every frame and printed the distance from leaving the ground to landing: 17 jumps read 5.73 to 5.87 yd, mean about 5.79. The 0.07 yd spread is one frame of movement, so the true value is near the mean rather than the maximum.
+- **Reach on flat ground**: about 5.8 yd at base run speed, measured in game. A script recorded the player's position every frame and printed the distance from leaving the ground to landing: 17 jumps read 5.73 to 5.87 yd, mean about 5.79. The 0.07 yd spread is one frame of movement, so the true value is near the mean rather than the maximum.
 - **Height**: very close to the height of the fence around Princess's pen at the Brackwell Pumpkin Patch in Elwynn Forest, which players hop over. That fence's collision mesh in the export gives a first estimate, to confirm in game.
 
 ### Ballistics

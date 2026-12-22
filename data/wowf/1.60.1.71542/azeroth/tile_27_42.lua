@@ -12,7 +12,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNqVx0EKglAUheFzvQ3fQJwqj9pE41bhbho0ah9OEttDREREiIhESqvpnzUTvPBx/7OTdMEVN9zxwBMvtOjQY8AbH0z4YrU2nXLTOXerCz/Uhem4NY37v2XbZeUmCdGrzCWSz5JCNLJJySqzEJMm1ez9AAfNKN8=",
+    clusterGraph = "eNqVx8EKAWEUhuHv/MeC/ItptjP9cSdcg3I/bmU2prG3RJokSZIk92BtJd4rUE49nfcbSVphgy1a7LDHAUeccMYFV9xwxwOdgWlemBaFW136rC6t25/07LUch/XT9Hn/u102HYaYvMpdIvksKSYjm4yscospNJl+3hcTHy4T",
     clusterPaths = "eNpzYGBgyKAABwBxGBDHAHESA24AAAAWB70=",
 })
 if not success then

@@ -23,8 +23,8 @@ navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id> 
 navmesh_compile --input <tile.obj> --debug <dir>
 ```
 
-- **The map form** compiles every `adt_<Y>_<X>.obj` in the directory on all cores, traces the slides between them and adds the cluster graph.
-- **The tile form** inspects one tile: it prints its statistics and writes only debug output. It uses the placements of the tile and its eight neighbors, and keeps ground that reaches the tile's border, which only the map form can decide on.
+- **The map form** compiles every `adt_<Y>_<X>.obj` in the directory on all cores, joins the tiles and traces the slides between them, floods [reachability](WORLD_FEATURES.md#unreachable-ground) over the map, culls what it leaves unreached and adds the cluster graph.
+- **The tile form** inspects one tile: it prints its statistics and writes only debug output. It uses the placements of the tile and its eight neighbors and floods the tile alone, from open ground. It drops the layer pieces the flood leaves unreached but keeps all ground, since only the map form can tell whether ground is reachable.
 
 `--debug <dir>` writes, for every tile with a blocked sample, `blocked_<Y>_<X>.bin`: a text header line `LNMBLOCKED 1 <originX> <originZ> <step> <side>`, then one bit per raster sample, row-major by Z then X, least significant bit first, set where the terrain has no walkable floor at its level. The tile form also writes:
 
@@ -38,7 +38,8 @@ Keep the debug folder outside `data/`.
 Kalimdor takes the longest and needs the most memory. The compiler prints each stage's time and, under `Thread time`, how long all threads together spent in each part of the tile compile. What to keep in mind when changing it:
 
 - **No C++ streams in threads.** Constructing a stream takes a lock shared by the whole process; one per OBJ line made 24 threads take over 20 s for tiles that 24 processes compiled in 0.7 s. Keep streams, and anything else that uses the C++ locale, out of code that runs per line or per value in the workers.
-- **Dropping sealed ground compiles about half the tiles a second time.** Keeping their rasters in memory would save most of that, at the cost of several gigabytes.
+- **Each tile is rasterized once.** Its state at the cull point (columns, spans, floors, components, liquids) is written, zlib-compressed, to a folder `navmesh_compile_<map>_<n>` in the system temp folder. After the map-wide flood, the tiles with unreached ground resume from it to cull and encode again, and each file is deleted once its tile is done. The cache was projected at about 3 GB for Azeroth and 4 GB for Kalimdor, so the temp drive needs room for it.
+- **Tiles with unreached ground are encoded twice,** before the flood, because slides are traced on encoded tiles, and after it. Tracing slides on the cached raster instead would remove that, but `SlideTracer` would need a rewrite.
 - **The [clearance](WORLD_FEATURES.md#clearance) encodes each tile several times,** once without it and again until every connection holds.
 
 ## Current Tile Schema
@@ -199,7 +200,7 @@ The cell is stored so that a link's cell can be found from the link's index alon
 
 #### layerPieces
 
-2 bytes per piece: a uint16 mask number. 0 means that the piece covers every sample of its cell; any other number is the 1-based record in `layerMasks`. A piece is one connected floor of a cell away from terrain level, such as a bridge deck. The pieces of a cell are stored from the bottom up, and the k-th, from 0, is the cell's node `4 + k`. Pieces are always walkable in every direction and never water, so they need no code; their heights are not stored.
+2 bytes per piece, a uint16: the mask number in bits 0–13 and the movement class in bits 14–15. Mask number 0 means that the piece covers every sample of its cell; any other number is the 1-based record in `layerMasks`, so a tile holds at most 16,383 partial masks. The class is 0 where the piece is walked and 1 where it is swum, on the swim floor of [WMO water](WORLD_FEATURES.md#water-in-the-data); 2, deep water, and 3 are not used. A piece is one connected floor of a cell away from terrain level, such as a bridge deck. The pieces of a cell are stored from the bottom up, and the k-th, from 0, is the cell's node `4 + k`. Pieces are walkable in every direction; their heights are not stored.
 
 #### layerMasks
 
@@ -323,7 +324,7 @@ Without the surfaces, both are the ground. A stored surface is 0 for the ground,
 
 ### Field Budget
 
-Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles (2026-12-20):
+Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles:
 
 | Field | Bytes per tile | Read by |
 | --- | --- | --- |
@@ -349,15 +350,15 @@ A new field, or a field that grows, must state its measured bytes per tile here,
 
 ## Placed Objects
 
-**Inputs.** Each `adt_<Y>_<X>_ModelPlacementInformation.csv` row names a model OBJ relative to the CSV; its collision mesh is the `.phys.obj` beside it. A row without one has no collision and is skipped and counted; an empty `.phys.obj` (bushes, plants, critters) is loaded and skipped. Rows repeated in several tiles' files are kept once, by `Type` and `ModelId`. A WMO's collision mesh excludes its doodads, so when a `<wmo>_ModelPlacementInformation.csv` exists beside the WMO's OBJ, its rows are placed too. Each distinct mesh is read once, on all cores, and shared by its placements.
+**Inputs.** Each `adt_<Y>_<X>_ModelPlacementInformation.csv` row names a model OBJ relative to the CSV; its collision mesh is the `.phys.obj` beside it. A row without one has no collision and is skipped and counted; an empty `.phys.obj` (bushes, plants, critters) is loaded and skipped. Rows repeated in several tiles' files are kept once, by `Type` and `ModelId`. A WMO's collision mesh excludes its doodads, so when a `<wmo>_ModelPlacementInformation.csv` exists beside the WMO's OBJ, its rows are placed too. A WMO's `<wmo>.liquid.json` beside its OBJ holds its liquid, read once per placement after the liquid types. Each distinct mesh is read once, on all cores, and shared by its placements.
 
-**Transforms.** Rows use wow.export's Blender convention: the model OBJ's `(x, y, z)` is the native Z-up `(x, -z, y)`; it is scaled by `ScaleFactor`, rotated by the Euler angles (`RotationZ`, `RotationX`, `RotationY + 90`) in degrees, applied about X, then Y, then Z, and moved to (`17066.667 − PositionX`, `−(17066.667 − PositionZ)`, `PositionY`). The result `(x, y, z)` is the terrain frame's `(x, z, −y)`, that is exported X, height and Z. A WMO doodad row is placed by its quaternion (`RotationW`, `RotationX`, `RotationY`, `RotationZ`), scale and position in the WMO's native frame, then by the WMO's own transform.
+**Transforms.** Rows use wow.export's Blender convention: the model OBJ's `(x, y, z)` is the native Z-up `(x, -z, y)`; it is scaled by `ScaleFactor`, rotated by the Euler angles (`RotationZ`, `RotationX`, `RotationY + 90`) in degrees, applied about X, then Y, then Z, and moved to (`17066.667 − PositionX`, `−(17066.667 − PositionZ)`, `PositionY`). The result `(x, y, z)` is the terrain frame's `(x, z, −y)`, that is exported X, height and Z. A WMO doodad row is placed by its quaternion (`RotationW`, `RotationX`, `RotationY`, `RotationZ`), scale and position in the WMO's native frame, then by the WMO's own transform. A WMO's liquid grid lies in the same native frame and is placed the same way; a raster sample lies under a wet tile when its center does, mapped back into that frame, and its surface interpolates the tile's four corner heights.
 
 **Player size.** The collision radius and height are read from the DB2 CSVs at the export's version root, two folders above the map directory, as described in [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#collision-cylinder); the compiler prints the races it selected and the values with the race and sex they come from. The client data does not hold the step height, the 50° slope limit and the swim depth, so they are constants at the top of the compiler, with the raster step.
 
 **Surfaces.** Each tile is sampled on a 2,048 by 2,048 raster, 16 samples per cell side (0.26 yd), which becomes the column heightfield of [Walkable Surfaces](WORLD_FEATURES.md#step-1-walkable-surfaces).
 
-**Reports.** The compiler prints the placement counts, the floors per column, the sealed pockets a player could drop into, the water classes and areas, the steep triangles under floors, the floors dropped and kept for clearance, the bytes of each field, and the endpoint snap report: for every carved triangle, the horizontal distance from its centroid to the nearest present triangle, with the farthest sites in world coordinates. The [snap radius](PATH_SEARCH.md#query) is judged against that distance. Its median is 2 to 4 yd and its 99th percentile 58 to 98 yd, beyond the default radius of 40 yd, because wide areas of sealed ground lie far from any ground a player can reach.
+**Reports.** The compiler prints the placement counts, the WMO liquid types with their class and tiles, the floors per column, the flight points seeding reachability and any without a floor within step height, the components the flood reaches, the culled pockets a player could drop into, the water classes and areas, where WMO liquid lies over the terrain or over placed collision, the steep triangles under floors, the floors dropped and kept for clearance, the bytes of each field, and the endpoint snap report: for every carved triangle, the horizontal distance from its centroid to the nearest present triangle, with the farthest sites in world coordinates. The [snap radius](PATH_SEARCH.md#query) is judged against that distance. On map 2991 its median is 4 yd and its 99th percentile 75 yd. On Azeroth and Kalimdor the median is 88 and 115 yd and the 99th percentile 444 and 629 yd, far beyond the default radius of 40 yd, because whole mountain ranges and the ocean floor are [unreachable](WORLD_FEATURES.md#unreachable-ground).
 
 ## Testing Compiled Tiles
 

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -95,9 +96,17 @@ constexpr int kSurfaceFloorBuckets = 5; // Columns are counted by walkable floor
 constexpr std::uint8_t kSpanWalkableTop = 1; // The top surface is terrain or slopes under kWalkableSlopeDegrees.
 constexpr std::uint8_t kSpanBlockedTop = 2; // Collision within the player's radius reaches the band above the top.
 constexpr std::uint8_t kSpanMarginTop = 4; // Collision within the clearance, or a ledge, lies beside the top.
+constexpr std::uint8_t kSpanSwimTop = 8; // The top is the swim floor of WMO water over a floor of placed collision.
 constexpr double kClearanceFactor = 2.0; // Player radii kept between a route and collision where there is room.
 constexpr int kClearanceReach = 4; // Samples from floor with full clearance beyond which floor without it is kept.
 constexpr int kClearanceDetour = 6; // Triangles and pieces the clearance may add to the way between two that connect without it.
+constexpr std::uint8_t kSeedOpen = 1; // A component's seed bit: it holds the ground of a column without collision.
+constexpr std::uint8_t kSeedFlight = 2; // A component's seed bit: it holds the floor under a flight master's flight point.
+constexpr unsigned int kTaxiFactionFlags = 3; // TaxiNodes Flags bits of the Alliance and Horde flight masters.
+constexpr std::uint8_t kComponentAny = 1; // A tile component's flags at the cull point: it has a floor,
+constexpr std::uint8_t kComponentLevel = 2; // one at terrain level,
+constexpr std::uint8_t kComponentOpen = 4; // the ground of a column without collision,
+constexpr std::uint8_t kComponentBorder = 8; // and a floor on the tile's border.
 
 // Surface records of the generated data: sample masks, layer cells, pieces and links.
 constexpr int kCellSamples = kRasterPerCell * kRasterPerCell;
@@ -107,6 +116,8 @@ constexpr int kGroundMaskBytes = kSampleMaskBytes + 1; // The mask, then the ope
 constexpr int kGroupExtraBytes = 16;
 constexpr int kLayerCellBytes = 10;
 constexpr int kLayerPieceBytes = 2;
+constexpr int kPieceClassShift = 14; // A piece's uint16 holds its mask number below this bit and its movement class from it.
+constexpr std::uint32_t kPieceMaskLimit = (1u << kPieceClassShift) - 1; // Highest mask number a piece can name.
 constexpr int kLayerLinkBytes = 4;
 constexpr int kLinkGapBytes = 6;
 constexpr std::uint32_t kNoSurfaceNode = 0xFFFFFFFFu;
@@ -122,6 +133,7 @@ static_assert(kLiquidChunksPerAxis * kLiquidCellsPerChunk == kCellsPerAxis);
 constexpr double kLiquidPositionTolerance = 0.1; // Yards a chunk's exported corner may differ from its place in the tile.
 constexpr std::uint8_t kLiquidNone = 255; // The class of a sample without liquid.
 constexpr float kSwimFloorTolerance = 0.01f; // Yards; a floor this close to the swim level is the water itself.
+constexpr unsigned int kWmoLiquidTileEmpty = 0xF; // Bits 0-3 of a WMO liquid tile with this value: the tile holds no liquid.
 
 // Cluster graph tuning: these trade route quality against data size and search time.
 constexpr double kEntranceMaxSpan = 60.0; // Yards of border represented by one entrance.
@@ -1018,10 +1030,11 @@ enum TileStage
     kStageConnecting,
     kStageCulling,
     kStageEncoding,
+    kStageCache,
     kStageCount,
 };
 constexpr std::array<const char*, kStageCount> kStageNames = {
-    "read", "topology", "liquids", "spans", "blocked floors", "connected floors", "culling", "encoding"};
+    "read", "topology", "liquids", "spans", "blocked floors", "connected floors", "culling", "encoding", "cache"};
 std::array<std::atomic<long long>, kStageCount> stageNanoseconds{};
 
 /// Charges the time since its last mark to a stage.
@@ -1185,6 +1198,66 @@ double ParseCsvNumber(const CsvTable& table, const std::vector<std::string>& row
     return value;
 }
 
+/// A flight master's flight point, which seeds reachability.
+struct FlightSeed
+{
+    int id = 0;
+    std::string name;
+    double worldX = 0.0;
+    double worldY = 0.0;
+    double height = 0.0;
+    int tileY = 0;
+    int tileX = 0;
+};
+
+// Read the flight points of a map's Alliance and Horde flight masters from TaxiNodes. Nodes without either faction bit are
+// transport markers, quest-path waypoints and unused nodes, some of them on unreachable ground.
+std::vector<FlightSeed> ReadFlightSeeds(const fs::path& versionRoot, int mapID)
+{
+    const fs::path path = versionRoot / "TaxiNodes-enUS.csv";
+    std::vector<FlightSeed> seeds;
+    if (!fs::exists(path))
+    {
+        return seeds;
+    }
+    const CsvTable table = ReadCsv(path);
+    const std::size_t idColumn = table.Column("ID");
+    const std::size_t nameColumn = table.Column("Name_lang");
+    const std::size_t positionColumn = table.Column("Pos");
+    const std::size_t mapColumn = table.Column("ContinentID");
+    const std::size_t flagsColumn = table.Column("Flags");
+    for (const std::vector<std::string>& row : table.rows)
+    {
+        if (static_cast<int>(ParseCsvNumber(table, row, mapColumn)) != mapID
+            || (static_cast<unsigned int>(ParseCsvNumber(table, row, flagsColumn)) & kTaxiFactionFlags) == 0)
+        {
+            continue;
+        }
+        std::array<double, 3> position{};
+        std::size_t start = 0;
+        for (std::size_t axis = 0; axis < 3; ++axis)
+        {
+            const std::size_t end = axis < 2 ? row[positionColumn].find(',', start) : row[positionColumn].size();
+            if (end == std::string::npos)
+            {
+                Fail("invalid position \"" + row[positionColumn] + "\" in " + path.string());
+            }
+            position[axis] = std::stod(row[positionColumn].substr(start, end - start));
+            start = end + 1;
+        }
+        FlightSeed seed;
+        seed.id = static_cast<int>(ParseCsvNumber(table, row, idColumn));
+        seed.name = row[nameColumn];
+        seed.worldX = position[0];
+        seed.worldY = position[1];
+        seed.height = position[2];
+        seed.tileY = static_cast<int>(std::floor(32.0 - seed.worldY / kTileSize));
+        seed.tileX = static_cast<int>(std::floor(32.0 - seed.worldX / kTileSize));
+        seeds.push_back(seed);
+    }
+    return seeds;
+}
+
 /// Map each row's ID column to its row index.
 std::unordered_map<long long, std::size_t> IndexRowsById(const CsvTable& table)
 {
@@ -1327,6 +1400,21 @@ Vec3 MatApply(const Mat3& m, const Vec3& v)
     return {m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z, m[6] * v.x + m[7] * v.y + m[8] * v.z};
 }
 
+Mat3 MatInverse(const Mat3& m)
+{
+    const double determinant = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    if (std::abs(determinant) < 1e-12)
+    {
+        Fail("placement transform is not invertible");
+    }
+    const double scale = 1.0 / determinant;
+    return {
+        (m[4] * m[8] - m[5] * m[7]) * scale, (m[2] * m[7] - m[1] * m[8]) * scale, (m[1] * m[5] - m[2] * m[4]) * scale,
+        (m[5] * m[6] - m[3] * m[8]) * scale, (m[0] * m[8] - m[2] * m[6]) * scale, (m[2] * m[3] - m[0] * m[5]) * scale,
+        (m[3] * m[7] - m[4] * m[6]) * scale, (m[1] * m[6] - m[0] * m[7]) * scale, (m[0] * m[4] - m[1] * m[3]) * scale,
+    };
+}
+
 Mat3 Rotation(int axis, double degrees)
 {
     const double radians = degrees * (std::numbers::pi / 180.0);
@@ -1375,6 +1463,31 @@ struct PlacedInstance
     double maxZ = 0.0;
 };
 
+/// A placed WMO's liquid file, before it is read.
+struct WmoLiquidFile
+{
+    fs::path path;
+    Mat3 toTerrain{}; // Terrain = toTerrain * native point + offset.
+    Vec3 offset{};
+};
+
+/// One liquid group of a placed WMO: a grid of square tiles in the WMO's native frame (see docs/EXPORTED_ASSETS.md#wmo-liquid-json-liquidjson).
+struct PlacedLiquid
+{
+    Mat3 toTerrain{};
+    Vec3 offset{};
+    Mat3 toNative{}; // Inverse of toTerrain.
+    double cornerX = 0.0;
+    double cornerY = 0.0;
+    double tileSize = 0.0;
+    int tilesX = 0;
+    int tilesY = 0;
+    std::vector<float> heights; // (tilesX + 1) * (tilesY + 1) native Z values, row y.
+    std::vector<std::uint8_t> wet; // tilesX * tilesY flags.
+    long long type = 0; // LiquidType ID.
+    bool hazard = false;
+};
+
 /// Every placed collision mesh of a map, bucketed by the tiles whose raster they can reach.
 class ObstacleSet
 {
@@ -1384,6 +1497,9 @@ public:
     bool debugFloors = false; // Whether the debug output includes the floor dump and OBJ.
     std::vector<PlacedInstance> instances;
     std::unordered_map<int, std::vector<std::uint32_t>> tileInstances; // tileY * 64 + tileX to instance indices.
+    std::vector<WmoLiquidFile> liquidFiles; // Liquid files of the placed WMOs, read by LoadWmoLiquids.
+    std::vector<PlacedLiquid> liquids;
+    std::unordered_map<int, std::vector<std::uint32_t>> tileLiquids; // tileY * 64 + tileX to the liquid groups over its raster.
 
     void Load(const std::vector<fs::path>& placementFiles)
     {
@@ -1470,6 +1586,11 @@ public:
                 if (row[typeColumn] != "wmo")
                 {
                     continue;
+                }
+                const fs::path liquid = withSuffix(model, ".liquid.json");
+                if (fileExists(liquid))
+                {
+                    liquidFiles.push_back({liquid, MatMul(kWorldToTerrain, world), MatApply(kWorldToTerrain, location)});
                 }
 
                 // A WMO's collision mesh excludes its doodads; place them from the set's CSV when one was exported.
@@ -1559,7 +1680,8 @@ public:
             }
         }
         std::cout << "Placements: " << rows << " rows, " << duplicates << " duplicates, " << noCollision
-            << " without a collision mesh; " << expandedWMOs << " WMOs expanded into " << doodadRows << " doodads ("
+            << " without a collision mesh; " << liquidFiles.size() << " WMOs with liquid; " << expandedWMOs << " WMOs expanded into "
+            << doodadRows << " doodads ("
             << doodadNoCollision << " without a collision mesh); " << instances.size() << " placed collision meshes ("
             << empty << " empty skipped), " << triangles << " triangles, " << meshes_.size() << " distinct meshes\n";
     }
@@ -1927,6 +2049,8 @@ struct LayerPiece
     float low = 0.0f; // Its lowest floor, which orders the pieces of a cell.
     std::int32_t component = 0; // Tile-local component number.
     int samples = 0;
+    int swimSamples = 0; // Samples on the swim floor of WMO water.
+    std::uint8_t moveClass = 0; // Swimming where most samples are, on a tie too; never deep.
 };
 
 /// A connection from a node of a cell to a node of the same or an adjacent cell. Before encoding, a layer node is
@@ -1949,6 +2073,7 @@ struct SeamFloor
     std::uint32_t node = kNoSurfaceNode; // As in LayerLink; kNoSurfaceNode for ground outside its triangle's main piece.
     bool level = false; // At terrain level.
     bool swum = false; // At terrain level in swum water.
+    bool absent = false; // At terrain level on a ground triangle coded absent, which no link names.
 };
 
 /// The floors of one side of a tile, column by column along it.
@@ -1971,9 +2096,18 @@ struct SurfaceEncoding
     std::vector<LayerPiece> pieces;
     std::vector<LayerLink> links;
     std::vector<LayerLink> linkGaps; // Where linked nodes hold neighboring samples too far apart in height; direction is always a side plus one.
-    std::vector<std::uint8_t> seeded; // Per component: it holds the ground of a column without collision.
-    std::vector<std::uint8_t> kept; // Per component: a path from such open ground reaches it.
-    std::vector<std::uint8_t> borderGround; // Per component: it holds kept ground, reaches the border and is not seeded here.
+    std::vector<std::uint8_t> seeded; // Per component: seed bits, kSeedOpen and kSeedFlight.
+    std::vector<std::uint8_t> componentFlags; // Per component: its kComponentAny, kComponentLevel, kComponentOpen and kComponentBorder.
+    // The component of each sample's walkable terrain-level floor, where slides start and land: per cell, -1 for none, the
+    // component all its such floors share, or -2 - n for the cell's samples in sampleComponents[n].
+    std::vector<std::int32_t> cellComponents;
+    std::vector<std::array<std::int32_t, kCellSamples>> sampleComponents;
+    std::vector<int> skippedSeeds; // Flight points of the tile without a walkable floor within step height.
+    std::vector<std::uint8_t> kept; // Per component: the map pass reaches it.
+    std::size_t unjoinedLinks = 0; // The sizes of links and linkGaps before tiles are joined, and openSides, so a join can run again.
+    std::size_t unjoinedLinkGaps = 0;
+    std::vector<std::uint8_t> unjoinedOpenSides;
+    bool joined = false;
     std::vector<std::int32_t> pieceNode; // Per piece once kept pieces are numbered: its node in its cell, or -1.
     std::array<SurfaceSeam, 4> seams;
 };
@@ -2002,7 +2136,8 @@ struct TileSurfaces
     std::size_t elevatedComponents = 0; // Components without a floor at terrain level.
     std::size_t smallComponents = 0; // Components of fewer floors than a cell has samples.
     std::size_t blockedSamples = 0; // Samples with ground but no walkable floor within step height of it.
-    std::size_t culledSamples = 0; // Of those, samples whose ground floor no step-height path joins to open ground.
+    std::size_t culledSamples = 0; // Of those, samples whose ground floor the map pass left unreached.
+    std::size_t culledSteepSamples = 0; // Of those, samples of bare steep ground that touches only culled ground.
     std::size_t marginFloors = 0; // Floors dropped for being too close to collision or a ledge.
     std::size_t narrowFloors = 0; // Floors as close, kept because there is no room.
     std::size_t restoredCells = 0; // Cells that kept those floors because the encoding could not hold a connection without them.
@@ -2022,6 +2157,11 @@ struct TileSurfaces
     std::size_t steepShoreTriangles = 0; // Of those, steep ones, kept steep instead of coded as water.
     std::size_t cutSeamPairs = 0; // Sample pairs across tile seams where water ends more than step height above its neighbor.
     std::size_t objectLandings = 0; // Connections between swim floors and walkable ones where placed collision is involved.
+    std::size_t wmoTerrainSamples = 0; // WMO liquid samples over the terrain, joined to its liquid.
+    std::size_t wmoSwimSamples = 0; // WMO water samples over a floor of placed collision that gained a swim floor.
+    std::size_t wmoHazardSamples = 0; // WMO hazard samples over a floor of placed collision.
+    std::size_t wmoUnbeddedSamples = 0; // WMO liquid samples with no walkable floor below.
+    std::size_t swimPieces = 0; // Layer pieces swum, before unreachable ones are dropped.
     std::size_t maskedCells = 0; // Cells whose present triangles are partly blocked.
     std::size_t carvedTriangles = 0; // Present triangles without a walkable sample.
     std::size_t coveredTriangles = 0; // Steep triangles under a gentle floor, coded walkable.
@@ -2032,7 +2172,7 @@ struct TileSurfaces
     std::size_t pieces = 0; // Layer pieces before unreachable ones are dropped.
     std::size_t keptPieces = 0;
     std::size_t keptLinks = 0;
-    std::size_t unreachableLinks = 0; // Links within the tile dropped because their ground triangle cannot reach the crossing.
+    std::size_t unreachableLinks = 0; // Links within the tile dropped because their ground triangle is absent or cannot reach the crossing.
     std::size_t extendedGroups = 0;
     std::size_t layerCells = 0;
     std::size_t groundMaskRecords = 0; // Distinct ground masks.
@@ -2090,30 +2230,537 @@ enum LiquidClass
     kLiquidClassCount,
 };
 
+/// The surface of a WMO's liquid over a raster sample.
+struct WmoSurface
+{
+    float height = 0.0f;
+    bool hazard = false;
+};
+
 /// The liquid over every raster sample of a tile.
 struct LiquidColumns
 {
     std::vector<std::uint8_t> classes; // LiquidClass, or kLiquidNone.
     std::vector<float> surfaces; // Surface height where there is liquid.
+    std::vector<std::uint32_t> wmoFirst; // Index of each column's first WMO surface, and the end; empty without WMO liquid.
+    std::vector<WmoSurface> wmoSurfaces; // By column, from the lowest.
 };
 
 bool TriangleGradient(const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale,
     int cellX, int cellZ, int size, int type, double& gradientX, double& gradientZ);
 
-// Build a tile's column heightfield, keep its walkable floors, connect them and write any debug output, and
-// derive the tile's ground masks, layer pieces, links and seams (see docs/NAVMESH_COMPILER.md#surface-fields). Ground
-// that no step-height path joins to open ground is culled, unless it reaches the tile's border; cull names the border
-// components, by number, that the joined map found unreached, for a second compile of the tile. Water deep
-// enough to swim replaces the terrain as its column's base floor, at the height of a swimmer's feet: the surface minus the
-// swim depth. It thus meets the bed where the player starts to swim, and the step, headroom and radius rules apply to the
-// swimmer unchanged. Floors under such water, and under a hazard's surface, stop being floors.
+// Per triangle slot of a tile: whether the terrain triangle slopes at kWalkableSlopeDegrees or more.
+std::vector<std::uint8_t> SteepSlots(const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale)
+{
+    const double steepGradientSquared = std::pow(std::tan(kWalkableSlopeDegrees * (std::numbers::pi / 180.0)), 2.0);
+    std::vector<std::uint8_t> steep(kTriangleSlotCount, 0);
+    for (int slot = 0; slot < kTriangleSlotCount; ++slot)
+    {
+        const int cell = slot % kTrianglesPerType;
+        double gradientX = 0.0;
+        double gradientZ = 0.0;
+        steep[slot] = TriangleGradient(heightBytes, heightMinimum, heightScale, cell % kCellsPerAxis, cell / kCellsPerAxis, 1,
+            slot / kTrianglesPerType, gradientX, gradientZ) && gradientX * gradientX + gradientZ * gradientZ >= steepGradientSquared ? 1 : 0;
+    }
+    return steep;
+}
+
+/// Writes a tile cache file through zlib, at its fastest level.
+class CacheWriter
+{
+public:
+    explicit CacheWriter(const fs::path& path) : path_(path), file_(path, std::ios::binary)
+    {
+        if (!file_ || deflateInit(&stream_, 1) != Z_OK)
+        {
+            Fail("could not create the tile cache " + path.string());
+        }
+    }
+
+    ~CacheWriter()
+    {
+        deflateEnd(&stream_);
+    }
+
+    void Write(const void* data, std::size_t size)
+    {
+        const auto* bytes = static_cast<const Bytef*>(data);
+        while (size > 0)
+        {
+            const auto chunk = static_cast<uInt>(std::min<std::size_t>(size, 1u << 30));
+            stream_.next_in = const_cast<Bytef*>(bytes);
+            stream_.avail_in = chunk;
+            Pump(Z_NO_FLUSH);
+            bytes += chunk;
+            size -= chunk;
+        }
+    }
+
+    template <typename T>
+    void WriteVector(const std::vector<T>& values)
+    {
+        const std::uint64_t count = values.size();
+        Write(&count, sizeof(count));
+        Write(values.data(), values.size() * sizeof(T));
+    }
+
+    void Finish()
+    {
+        stream_.next_in = nullptr;
+        stream_.avail_in = 0;
+        Pump(Z_FINISH);
+        file_.close();
+        if (!file_)
+        {
+            Fail("could not write the tile cache " + path_.string());
+        }
+    }
+
+private:
+    void Pump(int flush)
+    {
+        int status = Z_OK;
+        do
+        {
+            stream_.next_out = buffer_.data();
+            stream_.avail_out = static_cast<uInt>(buffer_.size());
+            status = deflate(&stream_, flush);
+            if (status == Z_STREAM_ERROR)
+            {
+                Fail("could not compress the tile cache " + path_.string());
+            }
+            file_.write(reinterpret_cast<const char*>(buffer_.data()), static_cast<std::streamsize>(buffer_.size() - stream_.avail_out));
+        } while (stream_.avail_out == 0 || (flush == Z_FINISH && status != Z_STREAM_END));
+    }
+
+    fs::path path_;
+    std::ofstream file_;
+    z_stream stream_{};
+    std::vector<Bytef> buffer_ = std::vector<Bytef>(1u << 20);
+};
+
+/// Reads a tile cache file that CacheWriter wrote.
+class CacheReader
+{
+public:
+    explicit CacheReader(const fs::path& path) : path_(path), file_(path, std::ios::binary)
+    {
+        if (!file_ || inflateInit(&stream_) != Z_OK)
+        {
+            Fail("could not open the tile cache " + path.string());
+        }
+    }
+
+    ~CacheReader()
+    {
+        inflateEnd(&stream_);
+    }
+
+    void Read(void* data, std::size_t size)
+    {
+        auto* bytes = static_cast<Bytef*>(data);
+        while (size > 0)
+        {
+            const auto chunk = static_cast<uInt>(std::min<std::size_t>(size, 1u << 30));
+            stream_.next_out = bytes;
+            stream_.avail_out = chunk;
+            while (stream_.avail_out > 0)
+            {
+                if (stream_.avail_in == 0)
+                {
+                    file_.read(reinterpret_cast<char*>(buffer_.data()), static_cast<std::streamsize>(buffer_.size()));
+                    stream_.next_in = buffer_.data();
+                    stream_.avail_in = static_cast<uInt>(file_.gcount());
+                    if (stream_.avail_in == 0)
+                    {
+                        Fail("the tile cache ends early: " + path_.string());
+                    }
+                }
+                const int status = inflate(&stream_, Z_NO_FLUSH);
+                if (status != Z_OK && !(status == Z_STREAM_END && stream_.avail_out == 0))
+                {
+                    Fail("could not decompress the tile cache " + path_.string());
+                }
+            }
+            bytes += chunk;
+            size -= chunk;
+        }
+    }
+
+    template <typename T>
+    void ReadVector(std::vector<T>& values)
+    {
+        std::uint64_t count = 0;
+        Read(&count, sizeof(count));
+        values.resize(static_cast<std::size_t>(count));
+        Read(values.data(), values.size() * sizeof(T));
+    }
+
+private:
+    fs::path path_;
+    std::ifstream file_;
+    z_stream stream_{};
+    std::vector<Bytef> buffer_ = std::vector<Bytef>(1u << 20);
+};
+
+/// A tile's surfaces at the cull point: everything culling and encoding read, cached to disk between the compile of every
+/// tile and the map-wide reachability pass, so that a tile with ground to cull resumes here instead of compiling again.
+struct SurfaceState
+{
+    explicit SurfaceState(double playerHeight) : headroom(playerHeight)
+    {
+    }
+
+    double headroom = 0.0;
+    std::vector<float> ground; // Not cached: RasterGround rebuilds it from the tile's heights.
+    std::vector<std::uint8_t> steep; // Not cached: SteepSlots rebuilds it from the tile's heights.
+    std::vector<float> base;
+    LiquidColumns liquids;
+    std::vector<std::array<float, 2>> drowned; // Per WMO surface: the heights it drowns, from and below.
+    std::vector<std::int32_t> head;
+    std::vector<std::uint8_t> touched;
+    std::vector<std::uint8_t> sealed;
+    std::vector<std::uint8_t> touchedCells;
+    std::vector<SurfaceSpan> spans;
+    std::vector<std::uint8_t> collided;
+    std::vector<std::int32_t> parent;
+    std::vector<std::uint8_t> bits;
+    std::vector<std::uint8_t> layered;
+    std::vector<std::uint8_t> layeredCells;
+    std::vector<std::uint8_t> groundWalk;
+    std::vector<std::uint8_t> rootFlags;
+    std::vector<std::uint32_t> rootSizes;
+    std::vector<std::int32_t> componentNumber;
+    std::int32_t componentCount = 0;
+
+    static std::size_t CellOf(std::size_t column)
+    {
+        return column / kRasterSide / kRasterPerCell * kCellsPerAxis + column % kRasterSide / kRasterPerCell;
+    }
+
+    std::uint8_t LiquidClass(std::size_t column) const
+    {
+        return liquids.classes[column];
+    }
+
+    bool IsSwum(std::size_t column) const
+    {
+        const std::uint8_t kind = LiquidClass(column);
+        return kind == kLiquidSwim || kind == kLiquidDeep;
+    }
+
+    // Whether a height lies under the swimmer's level or under a hazard's surface, over the bed. Floors below the bed, such
+    // as those of a cave under a lake, are dry.
+    bool IsSubmerged(std::size_t column, float height) const
+    {
+        const bool wmoLiquid = !liquids.wmoSurfaces.empty();
+        for (std::uint32_t index = wmoLiquid ? liquids.wmoFirst[column] : 0; wmoLiquid && index < liquids.wmoFirst[column + 1]; ++index)
+        {
+            if (height >= drowned[index][0] && height < drowned[index][1])
+            {
+                return true;
+            }
+        }
+        if (std::isnan(ground[column]) || height < ground[column] - kStepHeight)
+        {
+            return false;
+        }
+        return IsSwum(column) ? height < liquids.surfaces[column] - kSwimDepth - kSwimFloorTolerance
+            : LiquidClass(column) == kLiquidHazard && height < liquids.surfaces[column];
+    }
+
+    // The walkable floors of a column, bottom up.
+    void FloorsOf(std::size_t column, std::vector<SurfaceFloor>& floors) const
+    {
+        floors.clear();
+        if (!touched[column])
+        {
+            if (!std::isnan(base[column]) && !sealed[column])
+            {
+                floors.push_back({base[column], static_cast<std::int32_t>(column)});
+            }
+            return;
+        }
+        const std::size_t columnCount = base.size();
+        for (std::int32_t index = head[column]; index != -1; index = spans[index].next)
+        {
+            const SurfaceSpan& span = spans[index];
+            if ((span.flags & kSpanWalkableTop) != 0 && (span.flags & kSpanBlockedTop) == 0
+                && (span.next == -1 || spans[span.next].bottom - span.top >= headroom) && !IsSubmerged(column, span.top))
+            {
+                floors.push_back({span.top, static_cast<std::int32_t>(columnCount + index)});
+            }
+        }
+    }
+
+    // Whether a floor is bare steep terrain, which a player only slides down.
+    bool IsSlide(std::size_t column, float height) const
+    {
+        const std::size_t sample = column / kRasterSide % kRasterPerCell * kRasterPerCell + column % kRasterSide % kRasterPerCell;
+        return steep[SampleTriangles()[sample] * kTrianglesPerType + CellOf(column)] != 0 && !IsSwum(column)
+            && std::abs(height - base[column]) <= kCoveringFloorTolerance;
+    }
+
+    bool AtTerrainLevel(std::size_t column, float height) const
+    {
+        return !std::isnan(base[column]) && std::abs(height - base[column]) <= kStepHeight;
+    }
+
+    // The floor of a neighboring column a floor connects to, or -1: the one within step height. At most one can be, given the
+    // headroom. Terrain-level floors farther apart are not joined: across a near-vertical face of the raster, a player can at
+    // most drop, and joining them would connect pockets sealed inside models to the open ground (see
+    // docs/WORLD_FEATURES.md#unreachable-ground).
+    static int MatchFloor(const std::vector<SurfaceFloor>& floors, float height)
+    {
+        for (std::size_t index = 0; index < floors.size(); ++index)
+        {
+            if (std::abs(floors[index].height - height) <= kStepHeight)
+            {
+                return static_cast<int>(index);
+            }
+        }
+        return -1;
+    }
+
+    std::int32_t FindRoot(std::int32_t id)
+    {
+        while (parent[id] != id)
+        {
+            parent[id] = parent[parent[id]];
+            id = parent[id];
+        }
+        return id;
+    }
+
+    // Write the cached state: full-tile arrays as their exceptions, flags as bits and the union-find as runs of roots. The
+    // ground is not written, and sealed and componentNumber follow from the rest.
+    void Write(const fs::path& path)
+    {
+        CacheWriter file(path);
+        const std::size_t columnCount = ground.size();
+        const auto writeBits = [&](const std::vector<std::uint8_t>& flags)
+        {
+            std::vector<std::uint8_t> packed((flags.size() + 7) / 8, 0);
+            for (std::size_t index = 0; index < flags.size(); ++index)
+            {
+                packed[index / 8] = static_cast<std::uint8_t>(packed[index / 8] | ((flags[index] != 0 ? 1u : 0u) << (index % 8)));
+            }
+            file.WriteVector(packed);
+        };
+        std::vector<std::uint32_t> changedColumns;
+        std::vector<float> changedBases;
+        for (std::size_t column = 0; column < columnCount; ++column)
+        {
+            if (std::memcmp(&base[column], &ground[column], sizeof(float)) != 0)
+            {
+                changedColumns.push_back(static_cast<std::uint32_t>(column));
+                changedBases.push_back(base[column]);
+            }
+        }
+        file.WriteVector(changedColumns);
+        file.WriteVector(changedBases);
+        file.WriteVector(liquids.classes);
+        std::vector<float> surfaces;
+        for (std::size_t column = 0; column < columnCount; ++column)
+        {
+            if (liquids.classes[column] != kLiquidNone)
+            {
+                surfaces.push_back(liquids.surfaces[column]);
+            }
+        }
+        file.WriteVector(surfaces);
+        std::vector<std::uint32_t> wmoColumns;
+        for (std::size_t column = 0; !liquids.wmoFirst.empty() && column < columnCount; ++column)
+        {
+            for (std::uint32_t index = liquids.wmoFirst[column]; index < liquids.wmoFirst[column + 1]; ++index)
+            {
+                wmoColumns.push_back(static_cast<std::uint32_t>(column));
+            }
+        }
+        const std::uint8_t hasWmo = liquids.wmoFirst.empty() ? 0 : 1;
+        file.Write(&hasWmo, sizeof(hasWmo));
+        file.WriteVector(wmoColumns);
+        file.WriteVector(liquids.wmoSurfaces);
+        file.WriteVector(drowned);
+        writeBits(touched);
+        std::vector<std::int32_t> heads;
+        for (std::size_t column = 0; column < columnCount; ++column)
+        {
+            if (touched[column])
+            {
+                heads.push_back(head[column]);
+            }
+        }
+        file.WriteVector(heads);
+        file.WriteVector(touchedCells);
+        file.WriteVector(spans);
+        writeBits(collided);
+        // Runs of ids sharing a root, or of ids that are their own roots (written as root -1).
+        std::vector<std::uint32_t> runLengths;
+        std::vector<std::int32_t> runRoots;
+        for (std::size_t id = 0; id < parent.size(); ++id)
+        {
+            const std::int32_t root = FindRoot(static_cast<std::int32_t>(id));
+            const std::int32_t written = root == static_cast<std::int32_t>(id) ? -1 : root;
+            if (!runRoots.empty() && runRoots.back() == written)
+            {
+                ++runLengths.back();
+            }
+            else
+            {
+                runLengths.push_back(1);
+                runRoots.push_back(written);
+            }
+        }
+        const std::uint64_t ids = parent.size();
+        file.Write(&ids, sizeof(ids));
+        file.WriteVector(runLengths);
+        file.WriteVector(runRoots);
+        file.WriteVector(bits);
+        writeBits(layered);
+        file.WriteVector(layeredCells);
+        writeBits(groundWalk);
+        std::vector<std::int32_t> roots;
+        std::vector<std::uint8_t> flags;
+        std::vector<std::uint32_t> sizes;
+        for (std::size_t root = 0; root < rootFlags.size(); ++root)
+        {
+            if (rootFlags[root] != 0)
+            {
+                roots.push_back(static_cast<std::int32_t>(root));
+                flags.push_back(rootFlags[root]);
+                sizes.push_back(rootSizes[root]);
+            }
+        }
+        file.WriteVector(roots);
+        file.WriteVector(flags);
+        file.WriteVector(sizes);
+        file.Finish();
+    }
+
+    // Read the cached state; the ground must already be rebuilt.
+    void Read(const fs::path& path)
+    {
+        CacheReader file(path);
+        const std::size_t columnCount = ground.size();
+        const auto readBits = [&](std::vector<std::uint8_t>& flags)
+        {
+            std::vector<std::uint8_t> packed;
+            file.ReadVector(packed);
+            flags.assign(columnCount, 0);
+            for (std::size_t index = 0; index < columnCount; ++index)
+            {
+                flags[index] = static_cast<std::uint8_t>((packed[index / 8] >> (index % 8)) & 1u);
+            }
+        };
+        std::vector<std::uint32_t> changedColumns;
+        std::vector<float> changedBases;
+        file.ReadVector(changedColumns);
+        file.ReadVector(changedBases);
+        base = ground;
+        for (std::size_t index = 0; index < changedColumns.size(); ++index)
+        {
+            base[changedColumns[index]] = changedBases[index];
+        }
+        file.ReadVector(liquids.classes);
+        std::vector<float> surfaces;
+        file.ReadVector(surfaces);
+        liquids.surfaces.assign(columnCount, 0.0f);
+        for (std::size_t column = 0, next = 0; column < columnCount; ++column)
+        {
+            if (liquids.classes[column] != kLiquidNone)
+            {
+                liquids.surfaces[column] = surfaces[next++];
+            }
+        }
+        std::uint8_t hasWmo = 0;
+        file.Read(&hasWmo, sizeof(hasWmo));
+        std::vector<std::uint32_t> wmoColumns;
+        file.ReadVector(wmoColumns);
+        file.ReadVector(liquids.wmoSurfaces);
+        file.ReadVector(drowned);
+        liquids.wmoFirst.clear();
+        if (hasWmo != 0)
+        {
+            liquids.wmoFirst.assign(columnCount + 1, 0);
+            for (const std::uint32_t column : wmoColumns)
+            {
+                ++liquids.wmoFirst[column + 1];
+            }
+            for (std::size_t column = 0; column < columnCount; ++column)
+            {
+                liquids.wmoFirst[column + 1] += liquids.wmoFirst[column];
+            }
+        }
+        readBits(touched);
+        std::vector<std::int32_t> heads;
+        file.ReadVector(heads);
+        head.assign(columnCount, -1);
+        for (std::size_t column = 0, next = 0; column < columnCount; ++column)
+        {
+            if (touched[column])
+            {
+                head[column] = heads[next++];
+            }
+        }
+        file.ReadVector(touchedCells);
+        file.ReadVector(spans);
+        readBits(collided);
+        std::uint64_t ids = 0;
+        file.Read(&ids, sizeof(ids));
+        std::vector<std::uint32_t> runLengths;
+        std::vector<std::int32_t> runRoots;
+        file.ReadVector(runLengths);
+        file.ReadVector(runRoots);
+        parent.resize(static_cast<std::size_t>(ids));
+        std::size_t id = 0;
+        for (std::size_t run = 0; run < runLengths.size(); ++run)
+        {
+            for (std::uint32_t count = 0; count < runLengths[run]; ++count, ++id)
+            {
+                parent[id] = runRoots[run] < 0 ? static_cast<std::int32_t>(id) : runRoots[run];
+            }
+        }
+        file.ReadVector(bits);
+        readBits(layered);
+        file.ReadVector(layeredCells);
+        readBits(groundWalk);
+        std::vector<std::int32_t> roots;
+        std::vector<std::uint8_t> flags;
+        std::vector<std::uint32_t> sizes;
+        file.ReadVector(roots);
+        file.ReadVector(flags);
+        file.ReadVector(sizes);
+        rootFlags.assign(parent.size(), 0);
+        rootSizes.assign(parent.size(), 0);
+        componentNumber.assign(parent.size(), -1);
+        for (std::size_t index = 0; index < roots.size(); ++index)
+        {
+            rootFlags[roots[index]] = flags[index];
+            rootSizes[roots[index]] = sizes[index];
+            componentNumber[roots[index]] = static_cast<std::int32_t>(index);
+        }
+        componentCount = static_cast<std::int32_t>(roots.size());
+        sealed.assign(columnCount, 0);
+    }
+};
+
+// Build a tile's column heightfield, keep its walkable floors and connect them, up to the cull point: state gets what
+// CullSurfaces reads (see docs/NAVMESH_COMPILER.md#surface-fields). Water deep enough to swim replaces the terrain as its
+// column's base floor, at the height of a swimmer's feet: the surface minus the swim depth. It thus meets the bed where the
+// player starts to swim, and the step, headroom and radius rules apply to the swimmer unchanged. Floors under such water,
+// and under a hazard's surface, stop being floors. The liquids move into state.
 TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, double originX, double originZ,
     const std::vector<bool>& occupiedSlots, const std::vector<std::uint8_t>& heightBytes, double heightMinimum, double heightScale,
-    SurfaceEncoding& out, const std::vector<std::int32_t>* cull, const LiquidColumns& liquids)
+    SurfaceState& state, LiquidColumns& liquidInput)
 {
     TileSurfaces result;
     StageTimer timer;
-    const std::vector<float> ground = RasterGround(occupiedSlots, heightBytes, heightMinimum, heightScale);
+    state.ground = RasterGround(occupiedSlots, heightBytes, heightMinimum, heightScale);
+    state.steep = SteepSlots(heightBytes, heightMinimum, heightScale);
+    const std::vector<float>& ground = state.ground;
+    state.liquids = std::move(liquidInput);
+    LiquidColumns& liquids = state.liquids;
     const std::size_t columnCount = ground.size();
     const double radius = obstacles.player.radius;
     const double clearance = radius * kClearanceFactor;
@@ -2121,14 +2768,127 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     const double step = kStepHeight;
     const auto liquidClass = [&](std::size_t column)
     {
-        return liquids.classes[column];
+        return state.LiquidClass(column);
     };
     const auto isSwum = [&](std::size_t column)
     {
-        const std::uint8_t kind = liquidClass(column);
-        return kind == kLiquidSwim || kind == kLiquidDeep;
+        return state.IsSwum(column);
     };
-    std::vector<float> base = ground; // Each column's base floor: its ground or the feet of a swimmer, NaN where there is none.
+    std::vector<std::uint32_t> noInstances;
+    const auto found = obstacles.tileInstances.find(tileY * 64 + tileX);
+    const std::vector<std::uint32_t>& instanceIndices = found == obstacles.tileInstances.end() ? noInstances : found->second;
+    // The placed collision triangles within the clearance of the tile.
+    std::vector<std::array<Vec3, 3>> collision;
+    std::vector<Vec3> placed;
+    for (const std::uint32_t instanceIndex : instanceIndices)
+    {
+        const PlacedInstance& instance = obstacles.instances[instanceIndex];
+        placed.clear();
+        for (const Vec3& vertex : instance.mesh->vertices)
+        {
+            placed.push_back(ObstacleSet::Place(instance, vertex));
+        }
+        const double reach = clearance + kRasterStep;
+        for (const Face& face : instance.mesh->faces)
+        {
+            const Vec3& a = placed[face.indices[0]];
+            const Vec3& b = placed[face.indices[1]];
+            const Vec3& c = placed[face.indices[2]];
+            if (std::max({a.x, b.x, c.x}) >= originX - reach && std::min({a.x, b.x, c.x}) <= originX + kTileSize + reach
+                && std::max({a.z, b.z, c.z}) >= originZ - reach && std::min({a.z, b.z, c.z}) <= originZ + kTileSize + reach)
+            {
+                collision.push_back({a, b, c});
+            }
+        }
+    }
+
+
+    const double walkableNormal = std::cos(kWalkableSlopeDegrees * (std::numbers::pi / 180.0));
+    const auto isWalkableTriangle = [&](const Vec3& a, const Vec3& b, const Vec3& c)
+    {
+        const double normalX = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+        const double normalY = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+        const double normalZ = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        const double normalLength = std::sqrt(normalX * normalX + normalY * normalY + normalZ * normalZ);
+        return normalLength > 0.0 && std::abs(normalY) > walkableNormal * normalLength;
+    };
+
+    // WMO liquid lies over a floor of placed collision where a walkable collision triangle rises more than a step above the
+    // terrain under its surface, or there is no terrain. Elsewhere it lies over the terrain, joins its liquid and replaces it
+    // where its surface is higher; the rest is applied to the spans below.
+    const bool wmoLiquid = !liquids.wmoSurfaces.empty();
+    std::vector<std::uint8_t> overFloor(liquids.wmoSurfaces.size(), 0);
+    if (wmoLiquid)
+    {
+        std::vector<ClippedPolygon> slices;
+        for (const auto& [a, b, c] : collision)
+        {
+            if (!isWalkableTriangle(a, b, c))
+            {
+                continue;
+            }
+            const int firstX = std::max(0, static_cast<int>(std::floor((std::min({a.x, b.x, c.x}) - originX) / kRasterStep)));
+            const int lastX = std::min(kRasterSide - 1, static_cast<int>(std::floor((std::max({a.x, b.x, c.x}) - originX) / kRasterStep)));
+            const int firstZ = std::max(0, static_cast<int>(std::floor((std::min({a.z, b.z, c.z}) - originZ) / kRasterStep)));
+            const int lastZ = std::min(kRasterSide - 1, static_cast<int>(std::floor((std::max({a.z, b.z, c.z}) - originZ) / kRasterStep)));
+            slices.clear();
+            for (int sampleZ = firstZ; sampleZ <= lastZ; ++sampleZ)
+            {
+                for (int sampleX = firstX; sampleX <= lastX; ++sampleX)
+                {
+                    const std::size_t column = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
+                    if (liquids.wmoFirst[column] == liquids.wmoFirst[column + 1])
+                    {
+                        continue;
+                    }
+                    if (slices.empty())
+                    {
+                        for (int x = firstX; x <= lastX; ++x)
+                        {
+                            const double left = originX + x * kRasterStep;
+                            slices.push_back(ClipTriangleAlongX(a, b, c, left, left + kRasterStep));
+                        }
+                    }
+                    double low = 0.0;
+                    double high = 0.0;
+                    const double z = originZ + sampleZ * kRasterStep;
+                    if (!ClippedHeightRange(slices[sampleX - firstX], z, z + kRasterStep, low, high))
+                    {
+                        continue;
+                    }
+                    for (std::uint32_t index = liquids.wmoFirst[column]; index < liquids.wmoFirst[column + 1]; ++index)
+                    {
+                        if ((std::isnan(ground[column]) || high > ground[column] + step) && low <= liquids.wmoSurfaces[index].height)
+                        {
+                            overFloor[index] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (std::size_t column = 0; column < columnCount; ++column)
+        {
+            for (std::uint32_t index = liquids.wmoFirst[column]; index < liquids.wmoFirst[column + 1]; ++index)
+            {
+                const WmoSurface& surface = liquids.wmoSurfaces[index];
+                const double depth = surface.height - ground[column];
+                if (overFloor[index] != 0 || std::isnan(ground[column]) || depth <= 0.0)
+                {
+                    overFloor[index] = 1;
+                    continue;
+                }
+                ++result.wmoTerrainSamples;
+                if (liquids.classes[column] == kLiquidNone || liquids.surfaces[column] < surface.height)
+                {
+                    liquids.classes[column] = static_cast<std::uint8_t>(surface.hazard ? kLiquidHazard : depth < kSwimDepth ? kLiquidShallow : kLiquidSwim);
+                    liquids.surfaces[column] = surface.height;
+                }
+            }
+        }
+    }
+
+    state.base = ground; // Each column's base floor: its ground or the feet of a swimmer, NaN where there is none.
+    std::vector<float>& base = state.base;
     for (std::size_t column = 0; column < columnCount; ++column)
     {
         if (isSwum(column))
@@ -2170,15 +2930,20 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     {
         Fail("the clearance exceeds a cell");
     }
-    const double walkableNormal = std::cos(kWalkableSlopeDegrees * (std::numbers::pi / 180.0));
-    std::vector<std::int32_t> head(columnCount, -1);
-    std::vector<std::uint8_t> touched(columnCount, 0);
-    std::vector<std::uint8_t> touchedCells(static_cast<std::size_t>(kTrianglesPerType), 0); // Cells holding a touched column.
+    state.head.assign(columnCount, -1);
+    std::vector<std::int32_t>& head = state.head;
+    state.touched.assign(columnCount, 0);
+    std::vector<std::uint8_t>& touched = state.touched;
+    state.sealed.assign(columnCount, 0); // Untouched columns whose ground is culled, joined to no seed.
+    std::vector<std::uint8_t> rasterTouched; // With swim floors over placed collision: the columns touched before they were added.
+    std::vector<std::uint8_t> flagTouched; // With them: the columns the radius pass touched.
+    state.touchedCells.assign(static_cast<std::size_t>(kTrianglesPerType), 0); // Cells holding a touched column.
+    std::vector<std::uint8_t>& touchedCells = state.touchedCells;
     const auto cellOf = [](std::size_t column)
     {
-        return column / kRasterSide / kRasterPerCell * kCellsPerAxis + column % kRasterSide / kRasterPerCell;
+        return SurfaceState::CellOf(column);
     };
-    std::vector<SurfaceSpan> spans;
+    std::vector<SurfaceSpan>& spans = state.spans;
     std::vector<std::int32_t> freeSpans;
 
     // A column without collision holds only its base floor, implicitly; touching it stores that floor as a span.
@@ -2311,6 +3076,10 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                     continue;
                 }
                 touch(column);
+                if (!flagTouched.empty())
+                {
+                    flagTouched[column] = 1;
+                }
                 bool clipped = false;
                 double low = 0.0;
                 double high = 0.0;
@@ -2342,34 +3111,6 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         }
     };
 
-    std::vector<std::uint32_t> noInstances;
-    const auto found = obstacles.tileInstances.find(tileY * 64 + tileX);
-    const std::vector<std::uint32_t>& instanceIndices = found == obstacles.tileInstances.end() ? noInstances : found->second;
-    // The placed collision triangles within the clearance of the tile.
-    std::vector<std::array<Vec3, 3>> collision;
-    std::vector<Vec3> placed;
-    for (const std::uint32_t instanceIndex : instanceIndices)
-    {
-        const PlacedInstance& instance = obstacles.instances[instanceIndex];
-        placed.clear();
-        for (const Vec3& vertex : instance.mesh->vertices)
-        {
-            placed.push_back(ObstacleSet::Place(instance, vertex));
-        }
-        const double reach = clearance + kRasterStep;
-        for (const Face& face : instance.mesh->faces)
-        {
-            const Vec3& a = placed[face.indices[0]];
-            const Vec3& b = placed[face.indices[1]];
-            const Vec3& c = placed[face.indices[2]];
-            if (std::max({a.x, b.x, c.x}) >= originX - reach && std::min({a.x, b.x, c.x}) <= originX + kTileSize + reach
-                && std::max({a.z, b.z, c.z}) >= originZ - reach && std::min({a.z, b.z, c.z}) <= originZ + kTileSize + reach)
-            {
-                collision.push_back({a, b, c});
-            }
-        }
-    }
-
     // Rasterize every placed collision triangle into the columns it overlaps.
     std::vector<ClippedPolygon> slices; // The triangle clipped to each raster column along X.
     for (const auto& [a, b, c] : collision)
@@ -2382,11 +3123,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         {
             continue;
         }
-        const double normalX = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
-        const double normalY = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
-        const double normalZ = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-        const double normalLength = std::sqrt(normalX * normalX + normalY * normalY + normalZ * normalZ);
-        const std::uint8_t flags = normalLength > 0.0 && std::abs(normalY) > walkableNormal * normalLength ? kSpanWalkableTop : 0;
+        const std::uint8_t flags = isWalkableTriangle(a, b, c) ? kSpanWalkableTop : 0;
         slices.clear();
         for (int sampleX = firstX; sampleX <= lastX; ++sampleX)
         {
@@ -2405,6 +3142,55 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                     addSpan(static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX, static_cast<float>(low), static_cast<float>(high),
                         flags);
                 }
+            }
+        }
+    }
+
+    // WMO liquid over a floor of placed collision: the bed is the highest walkable top under the surface. Water deep enough to
+    // swim adds a swim floor at a swimmer's feet, as over the terrain; floors from a step below the bed up to the swimmer, or up
+    // to a hazard's surface, drown.
+    state.drowned.assign(liquids.wmoSurfaces.size(), {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()});
+    std::vector<std::array<float, 2>>& drowned = state.drowned;
+    if (wmoLiquid)
+    {
+        rasterTouched = touched;
+        flagTouched.assign(columnCount, 0);
+    }
+    for (std::size_t column = 0; wmoLiquid && column < columnCount; ++column)
+    {
+        for (std::uint32_t index = liquids.wmoFirst[column]; index < liquids.wmoFirst[column + 1]; ++index)
+        {
+            if (overFloor[index] == 0)
+            {
+                continue;
+            }
+            const WmoSurface& surface = liquids.wmoSurfaces[index];
+            float bed = std::numeric_limits<float>::quiet_NaN();
+            if (!touched[column])
+            {
+                bed = !std::isnan(base[column]) && base[column] <= surface.height ? base[column] : bed;
+            }
+            for (std::int32_t span = touched[column] ? head[column] : -1; span != -1 && spans[span].top <= surface.height; span = spans[span].next)
+            {
+                bed = (spans[span].flags & kSpanWalkableTop) != 0 ? spans[span].top : bed;
+            }
+            if (std::isnan(bed))
+            {
+                ++result.wmoUnbeddedSamples;
+                continue;
+            }
+            if (surface.hazard)
+            {
+                touch(column);
+                drowned[index] = {static_cast<float>(bed - step), surface.height};
+                ++result.wmoHazardSamples;
+            }
+            else if (surface.height - bed >= kSwimDepth)
+            {
+                const auto swimmer = static_cast<float>(surface.height - kSwimDepth);
+                addSpan(column, swimmer, swimmer, kSpanWalkableTop | kSpanSwimTop);
+                drowned[index] = {static_cast<float>(bed - step), swimmer - kSwimFloorTolerance};
+                ++result.wmoSwimSamples;
             }
         }
     }
@@ -2458,78 +3244,44 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         }
     };
     flagAll(radius, kSpanBlockedTop);
-    const std::vector<std::uint8_t> collided = touched; // Columns holding placed collision, or within the player's radius of it.
+    state.collided = touched; // Columns holding placed collision, or within the player's radius of it.
+    std::vector<std::uint8_t>& collided = state.collided;
+    for (std::size_t column = 0; !rasterTouched.empty() && column < columnCount; ++column)
+    {
+        collided[column] = rasterTouched[column] | flagTouched[column]; // A swim floor alone is no collision.
+    }
     flagAll(clearance, kSpanMarginTop);
 
     timer.Mark(kStageBlocking);
 
-    // Whether a height lies under the swimmer's level or under a hazard's surface, over the bed. Floors below the bed, such
-    // as those of a cave under a lake, are dry.
-    const auto isSubmerged = [&](std::size_t column, float height)
-    {
-        if (std::isnan(ground[column]) || height < ground[column] - step)
-        {
-            return false;
-        }
-        return isSwum(column) ? height < liquids.surfaces[column] - kSwimDepth - kSwimFloorTolerance
-            : liquidClass(column) == kLiquidHazard && height < liquids.surfaces[column];
-    };
-    // The walkable floors of a column, bottom up.
     const auto floorsOf = [&](std::size_t column, std::vector<SurfaceFloor>& floors)
     {
-        floors.clear();
-        if (!touched[column])
-        {
-            if (!std::isnan(base[column]))
-            {
-                floors.push_back({base[column], static_cast<std::int32_t>(column)});
-            }
-            return;
-        }
-        for (std::int32_t index = head[column]; index != -1; index = spans[index].next)
-        {
-            const SurfaceSpan& span = spans[index];
-            if ((span.flags & kSpanWalkableTop) != 0 && (span.flags & kSpanBlockedTop) == 0
-                && (span.next == -1 || spans[span.next].bottom - span.top >= headroom) && !isSubmerged(column, span.top))
-            {
-                floors.push_back({span.top, static_cast<std::int32_t>(columnCount + index)});
-            }
-        }
+        state.FloorsOf(column, floors);
     };
     const auto atTerrainLevel = [&](std::size_t column, float height)
     {
-        return !std::isnan(base[column]) && std::abs(height - base[column]) <= step;
+        return state.AtTerrainLevel(column, height);
     };
-    // The floor of a neighboring column a floor connects to, or -1: the one within step height. At most one can be, given the
-    // headroom. Terrain-level floors farther apart are not joined: across a near-vertical face of the raster, a player can at
-    // most drop, and joining them would connect pockets sealed inside models to the open ground (see
-    // docs/WORLD_FEATURES.md#sealed-ground).
     const auto matchFloor = [&](const std::vector<SurfaceFloor>& floors, float height)
     {
-        for (std::size_t index = 0; index < floors.size(); ++index)
-        {
-            if (std::abs(floors[index].height - height) <= step)
-            {
-                return static_cast<int>(index);
-            }
-        }
-        return -1;
+        return SurfaceState::MatchFloor(floors, height);
+    };
+    const auto isSlide = [&](std::size_t column, float height)
+    {
+        return state.IsSlide(column, height);
     };
 
-    // Connect floors of neighboring columns within step height of each other.
-    std::vector<std::int32_t> parent(columnCount + spans.size());
+    // Connect floors of neighboring columns within step height of each other. Bare steep terrain joins nothing and is no
+    // component: a player only slides down it, which the map pass follows as one-way edges.
+    state.parent.resize(columnCount + spans.size());
+    std::vector<std::int32_t>& parent = state.parent;
     for (std::size_t index = 0; index < parent.size(); ++index)
     {
         parent[index] = static_cast<std::int32_t>(index);
     }
     const auto findRoot = [&](std::int32_t id)
     {
-        while (parent[id] != id)
-        {
-            parent[id] = parent[parent[id]];
-            id = parent[id];
-        }
-        return id;
+        return state.FindRoot(id);
     };
     // Roots are the lowest IDs of their sets, which lie behind the scan, so that finding one takes few steps.
     const auto join = [&](std::int32_t first, std::int32_t second)
@@ -2540,10 +3292,14 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     };
     std::vector<SurfaceFloor> here;
     std::vector<SurfaceFloor> there;
-    std::vector<std::uint8_t> bits(columnCount / 8, 0);
-    std::vector<std::uint8_t> layered(columnCount, 0); // The column has a walkable floor away from terrain level.
-    std::vector<std::uint8_t> layeredCells(static_cast<std::size_t>(kTrianglesPerType), 0); // The cell holds such a column.
-    std::vector<std::uint8_t> groundWalk(columnCount, 0); // The column has a walkable floor at terrain level.
+    state.bits.assign(columnCount / 8, 0);
+    std::vector<std::uint8_t>& bits = state.bits;
+    state.layered.assign(columnCount, 0); // The column has a walkable floor away from terrain level.
+    std::vector<std::uint8_t>& layered = state.layered;
+    state.layeredCells.assign(static_cast<std::size_t>(kTrianglesPerType), 0); // The cell holds such a column.
+    std::vector<std::uint8_t>& layeredCells = state.layeredCells;
+    state.groundWalk.assign(columnCount, 0); // The column has a walkable floor at terrain level.
+    std::vector<std::uint8_t>& groundWalk = state.groundWalk;
     for (int sampleZ = 0; sampleZ < kRasterSide; ++sampleZ)
     {
         for (int sampleX = 0; sampleX < kRasterSide; ++sampleX)
@@ -2563,11 +3319,16 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                 ++result.floors;
                 ++result.columnsByFloors[1];
                 groundWalk[column] = 1;
-                if (hasRight && std::abs(base[column + 1] - base[column]) <= step)
+                if (isSlide(column, base[column]))
+                {
+                    continue;
+                }
+                if (hasRight && std::abs(base[column + 1] - base[column]) <= step && !isSlide(column + 1, base[column + 1]))
                 {
                     join(static_cast<std::int32_t>(column), static_cast<std::int32_t>(column + 1));
                 }
-                if (hasBelow && std::abs(base[column + kRasterSide] - base[column]) <= step)
+                if (hasBelow && std::abs(base[column + kRasterSide] - base[column]) <= step
+                    && !isSlide(column + kRasterSide, base[column + kRasterSide]))
                 {
                     join(static_cast<std::int32_t>(column), static_cast<std::int32_t>(column + kRasterSide));
                 }
@@ -2642,7 +3403,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                 for (std::size_t rank = 0; rank < here.size(); ++rank)
                 {
                     const int match = matchFloor(there, here[rank].height);
-                    if (match < 0)
+                    if (match < 0 || isSlide(column, here[rank].height) || isSlide(neighbor, there[match].height))
                     {
                         continue;
                     }
@@ -2658,13 +3419,12 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     timer.Mark(kStageConnecting);
 
     // Flag each component: it has a floor, one at terrain level, the ground of a column without collision, which is open to
-    // the sky and seeds reachability, and a floor on the tile's border, where it may join a neighboring tile's.
-    constexpr std::uint8_t kComponentAny = 1;
-    constexpr std::uint8_t kComponentLevel = 2;
-    constexpr std::uint8_t kComponentOpen = 4;
-    constexpr std::uint8_t kComponentBorder = 8;
-    std::vector<std::uint8_t> rootFlags(parent.size(), 0);
-    std::vector<std::uint32_t> rootSizes(parent.size(), 0);
+    // the sky and seeds reachability, and a floor on the tile's border, where it may join a neighboring tile's. Bare steep
+    // terrain is in no component.
+    state.rootFlags.assign(parent.size(), 0);
+    std::vector<std::uint8_t>& rootFlags = state.rootFlags;
+    state.rootSizes.assign(parent.size(), 0);
+    std::vector<std::uint32_t>& rootSizes = state.rootSizes;
     for (std::size_t column = 0; column < columnCount; ++column)
     {
         const std::size_t sampleX = column % kRasterSide;
@@ -2672,7 +3432,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         const bool border = sampleX == 0 || sampleZ == 0 || sampleX + 1 == kRasterSide || sampleZ + 1 == kRasterSide;
         if (!touched[column])
         {
-            if (!std::isnan(base[column]))
+            if (!std::isnan(base[column]) && !isSlide(column, base[column]))
             {
                 const std::int32_t root = findRoot(static_cast<std::int32_t>(column));
                 rootFlags[root] |= static_cast<std::uint8_t>(kComponentAny | kComponentLevel | kComponentOpen | (border ? kComponentBorder : 0));
@@ -2683,6 +3443,10 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         floorsOf(column, here);
         for (const SurfaceFloor& floor : here)
         {
+            if (isSlide(column, floor.height))
+            {
+                continue;
+            }
             const std::int32_t root = findRoot(floor.id);
             rootFlags[root] |= static_cast<std::uint8_t>(kComponentAny | (atTerrainLevel(column, floor.height) ? kComponentLevel : 0)
                 | (!collided[column] ? kComponentOpen : 0) | (border ? kComponentBorder : 0));
@@ -2691,8 +3455,9 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     }
 
     // Number the components in the order of their roots, which is the same for every compile of the tile.
-    std::vector<std::int32_t> componentNumber(parent.size(), -1);
-    std::int32_t componentCount = 0;
+    state.componentNumber.assign(parent.size(), -1);
+    std::vector<std::int32_t>& componentNumber = state.componentNumber;
+    std::int32_t& componentCount = state.componentCount;
     for (std::size_t root = 0; root < rootFlags.size(); ++root)
     {
         if (rootFlags[root] != 0)
@@ -2701,22 +3466,78 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         }
     }
 
-    // Cull ground that no step-height path joins to open ground, such as the terrain sealed inside a model under a ramp.
-    // Ground on the tile's border is kept unless cull names its component, since the masks are encoded before tiles join.
+    return result;
+}
+
+// Cull a tile's surfaces from its state at the cull point, as BuildSurfaces leaves it or the tile cache restores it, and
+// derive the tile's ground masks, layer pieces, links and seams, find the components under its flight points, and write any
+// debug output. The ground of the components cull names, by number, is culled: those the map pass found unreached. The state
+// is changed.
+TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const ObstacleSet& obstacles, int tileY, int tileX,
+    double originX, double originZ, const std::vector<bool>& occupiedSlots, const std::vector<std::uint8_t>& heightBytes,
+    double heightMinimum, double heightScale, SurfaceEncoding& out, const std::vector<std::int32_t>* cull,
+    const std::vector<FlightSeed>& seeds)
+{
+    StageTimer timer;
+    const std::vector<float>& ground = state.ground;
+    const std::size_t columnCount = ground.size();
+    const double headroom = obstacles.player.height;
+    const double step = kStepHeight;
+    std::vector<float>& base = state.base;
+    std::vector<std::int32_t>& head = state.head;
+    std::vector<std::uint8_t>& touched = state.touched;
+    std::vector<std::uint8_t>& sealed = state.sealed;
+    std::vector<std::uint8_t>& touchedCells = state.touchedCells;
+    std::vector<SurfaceSpan>& spans = state.spans;
+    std::vector<std::uint8_t>& collided = state.collided;
+    std::vector<std::uint8_t>& bits = state.bits;
+    std::vector<std::uint8_t>& layered = state.layered;
+    std::vector<std::uint8_t>& layeredCells = state.layeredCells;
+    std::vector<std::uint8_t>& groundWalk = state.groundWalk;
+    std::vector<std::uint8_t>& rootFlags = state.rootFlags;
+    std::vector<std::uint32_t>& rootSizes = state.rootSizes;
+    std::vector<std::int32_t>& componentNumber = state.componentNumber;
+    const std::int32_t componentCount = state.componentCount;
+    const auto liquidClass = [&](std::size_t column)
+    {
+        return state.LiquidClass(column);
+    };
+    const auto isSwum = [&](std::size_t column)
+    {
+        return state.IsSwum(column);
+    };
+    const auto cellOf = [](std::size_t column)
+    {
+        return SurfaceState::CellOf(column);
+    };
+    const auto floorsOf = [&](std::size_t column, std::vector<SurfaceFloor>& floors)
+    {
+        state.FloorsOf(column, floors);
+    };
+    const auto atTerrainLevel = [&](std::size_t column, float height)
+    {
+        return state.AtTerrainLevel(column, height);
+    };
+    const auto matchFloor = [&](const std::vector<SurfaceFloor>& floors, float height)
+    {
+        return SurfaceState::MatchFloor(floors, height);
+    };
+    const auto findRoot = [&](std::int32_t id)
+    {
+        return state.FindRoot(id);
+    };
+    std::vector<SurfaceFloor> here;
+    std::vector<SurfaceFloor> there;
+
+    // Cull the ground of the components that no seed reaches, such as the terrain sealed inside a model under a ramp.
     const auto culled = [&](std::int32_t root)
     {
-        const std::uint8_t flags = rootFlags[root];
-        if ((flags & kComponentOpen) != 0)
-        {
-            return false;
-        }
-        return (flags & kComponentBorder) == 0
-            || (cull != nullptr && std::binary_search(cull->begin(), cull->end(), componentNumber[root]));
+        return rootFlags[root] != 0 && cull != nullptr && std::binary_search(cull->begin(), cull->end(), componentNumber[root]);
     };
     std::vector<std::int32_t> culledRoot(columnCount, -1);
     for (std::size_t column = 0; column < columnCount; ++column)
     {
-        if (!groundWalk[column] || !touched[column]) // Ground without collision is open, and never culled.
+        if (!groundWalk[column])
         {
             continue;
         }
@@ -2726,13 +3547,104 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             const std::int32_t root = findRoot(floor.id);
             if (atTerrainLevel(column, floor.height) && culled(root))
             {
-                spans[floor.id - static_cast<std::int32_t>(columnCount)].flags |= kSpanBlockedTop;
+                if (touched[column])
+                {
+                    spans[floor.id - static_cast<std::int32_t>(columnCount)].flags |= kSpanBlockedTop;
+                }
+                else
+                {
+                    sealed[column] = 1;
+                    touchedCells[cellOf(column)] = 1; // Its cell needs a ground mask to drop the sample.
+                }
                 groundWalk[column] = 0;
                 culledRoot[column] = root;
                 bits[column / 8] |= static_cast<std::uint8_t>(1u << (column % 8));
                 ++result.blockedSamples;
                 ++result.culledSamples;
             }
+        }
+    }
+
+    // Cull the bare steep ground that touches only culled ground, such as steep terrain sealed under a ramp. Steep floors join
+    // no component, so the map pass cannot name them; left, they would keep the floor of placed collision over a buried
+    // cliff from covering it. A steep region on the tile's border may touch kept ground across the seam, and stays.
+    std::vector<std::uint8_t> steepSeen(cull != nullptr && !cull->empty() ? columnCount : 0, 0);
+    const auto slideFloor = [&](std::size_t column)
+    {
+        floorsOf(column, here);
+        for (const SurfaceFloor& floor : here)
+        {
+            if (atTerrainLevel(column, floor.height) && state.IsSlide(column, floor.height))
+            {
+                return floor;
+            }
+        }
+        return SurfaceFloor{0.0f, -1};
+    };
+    std::vector<std::size_t> region;
+    std::vector<std::size_t> regionFloors;
+    for (std::size_t start = 0; start < steepSeen.size(); ++start)
+    {
+        if (steepSeen[start] || !groundWalk[start] || slideFloor(start).id < 0)
+        {
+            continue;
+        }
+        region.assign(1, start);
+        steepSeen[start] = 1;
+        bool kept = false;
+        for (std::size_t item = 0; item < region.size(); ++item)
+        {
+            const std::size_t column = region[item];
+            const float height = slideFloor(column).height;
+            const int sampleX = static_cast<int>(column % kRasterSide);
+            const int sampleZ = static_cast<int>(column / kRasterSide);
+            kept = kept || sampleX == 0 || sampleZ == 0 || sampleX + 1 == kRasterSide || sampleZ + 1 == kRasterSide;
+            for (int side = 0; side < 4; ++side)
+            {
+                const int x = sampleX + kSideX[side];
+                const int z = sampleZ + kSideZ[side];
+                if (x < 0 || x >= kRasterSide || z < 0 || z >= kRasterSide)
+                {
+                    continue;
+                }
+                const std::size_t neighbor = static_cast<std::size_t>(z) * kRasterSide + x;
+                floorsOf(neighbor, there);
+                const int match = matchFloor(there, height);
+                if (match < 0)
+                {
+                    continue;
+                }
+                if (!atTerrainLevel(neighbor, there[match].height) || !state.IsSlide(neighbor, there[match].height))
+                {
+                    kept = true;
+                }
+                else if (groundWalk[neighbor] && !steepSeen[neighbor])
+                {
+                    steepSeen[neighbor] = 1;
+                    region.push_back(neighbor);
+                }
+            }
+        }
+        if (kept)
+        {
+            continue;
+        }
+        for (const std::size_t column : region)
+        {
+            const SurfaceFloor floor = slideFloor(column);
+            if (touched[column])
+            {
+                spans[floor.id - static_cast<std::int32_t>(columnCount)].flags |= kSpanBlockedTop;
+            }
+            else
+            {
+                sealed[column] = 1;
+                touchedCells[cellOf(column)] = 1;
+            }
+            groundWalk[column] = 0;
+            bits[column / 8] |= static_cast<std::uint8_t>(1u << (column % 8));
+            ++result.blockedSamples;
+            ++result.culledSteepSamples;
         }
     }
 
@@ -2806,21 +3718,10 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
 
     const double steepGradientSquared = std::pow(std::tan(kWalkableSlopeDegrees * (std::numbers::pi / 180.0)), 2.0);
     const std::array<std::uint8_t, kCellSamples>& sampleTriangle = SampleTriangles();
-    std::vector<std::uint8_t> steep(kTriangleSlotCount, 0);
-    for (int slot = 0; slot < kTriangleSlotCount; ++slot)
-    {
-        const int cell = slot % kTrianglesPerType;
-        double gradientX = 0.0;
-        double gradientZ = 0.0;
-        steep[slot] = TriangleGradient(heightBytes, heightMinimum, heightScale, cell % kCellsPerAxis, cell / kCellsPerAxis, 1,
-            slot / kTrianglesPerType, gradientX, gradientZ) && gradientX * gradientX + gradientZ * gradientZ >= steepGradientSquared ? 1 : 0;
-    }
-    // Whether a floor is bare steep terrain, which a player only slides down.
+    const std::vector<std::uint8_t>& steep = state.steep;
     const auto isSlide = [&](std::size_t column, float height)
     {
-        const std::size_t sample = column / kRasterSide % kRasterPerCell * kRasterPerCell + column % kRasterSide % kRasterPerCell;
-        return steep[sampleTriangle[sample] * kTrianglesPerType + cellOf(column)] != 0 && !isSwum(column)
-            && std::abs(height - base[column]) <= kCoveringFloorTolerance;
+        return state.IsSlide(column, height);
     };
 
     // Keep routes clear of collision and ledges where there is room. Of the floors within the clearance of collision, or beside
@@ -3047,15 +3948,42 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             + static_cast<std::size_t>(cell % kCellsPerAxis * kRasterPerCell + sample % kRasterPerCell);
     };
     out.seeded.assign(static_cast<std::size_t>(componentCount), 0);
-    out.borderGround.assign(static_cast<std::size_t>(componentCount), 0);
+    out.componentFlags.assign(static_cast<std::size_t>(componentCount), 0);
     for (std::size_t root = 0; root < rootFlags.size(); ++root)
     {
         const std::uint8_t flags = rootFlags[root];
         if (flags != 0)
         {
-            out.seeded[componentNumber[root]] = (flags & kComponentOpen) != 0 ? 1 : 0;
-            out.borderGround[componentNumber[root]] = (flags & (kComponentOpen | kComponentBorder | kComponentLevel))
-                == (kComponentBorder | kComponentLevel) && !culled(static_cast<std::int32_t>(root)) ? 1 : 0;
+            out.seeded[componentNumber[root]] = (flags & kComponentOpen) != 0 ? kSeedOpen : 0;
+            out.componentFlags[componentNumber[root]] = flags;
+        }
+    }
+    // A flight point seeds the component of the walkable floor nearest to it in its column, within step height.
+    for (const FlightSeed& seed : seeds)
+    {
+        // Terrain X is worldY and terrain Z is worldX.
+        const int sampleX = std::clamp(static_cast<int>(std::floor((seed.worldY - originX) / kRasterStep)), 0, kRasterSide - 1);
+        const int sampleZ = std::clamp(static_cast<int>(std::floor((seed.worldX - originZ) / kRasterStep)), 0, kRasterSide - 1);
+        const std::size_t column = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
+        floorsOf(column, here);
+        std::int32_t component = -1;
+        double nearest = kStepHeight;
+        for (const SurfaceFloor& floor : here)
+        {
+            const double apart = std::abs(floor.height - seed.height);
+            if (apart <= nearest && !isSlide(column, floor.height))
+            {
+                nearest = apart;
+                component = componentNumber[findRoot(floor.id)];
+            }
+        }
+        if (component < 0)
+        {
+            out.skippedSeeds.push_back(seed.id);
+        }
+        else
+        {
+            out.seeded[component] |= kSeedFlight;
         }
     }
 
@@ -3067,6 +3995,14 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     {
         const std::int32_t masked = out.groundMaskOf[cell];
         return masked < 0 || MaskBit(out.majorMasks[masked], sample);
+    };
+
+    // Whether a sample's ground triangle is coded absent: carved, or steep and neither covered nor swum. A link never names
+    // one, since the search cannot stand there; its open sides stay, as slides start across them.
+    const auto groundAbsent = [&](int cell, int sample)
+    {
+        const int slot = sampleTriangle[sample] * kTrianglesPerType + cell;
+        return !occupiedSlots[slot] || out.carvedSlots[slot] || (state.steep[slot] && !out.coveredSlots[slot] && out.moveClasses[slot] == 0);
     };
 
     // The node of a floor: its ground triangle at terrain level, else its layer piece; kNoSurfaceNode for ground outside
@@ -3473,10 +4409,16 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                 SetMaskBit(piece.mask, sample);
                 piece.low = std::min(piece.low, floor.height);
                 ++piece.samples;
+                piece.swimSamples += (spans[floor.id - static_cast<std::int32_t>(columnCount)].flags & kSpanSwimTop) != 0 ? 1 : 0;
                 pieceOfSpan[floor.id - static_cast<std::int32_t>(columnCount)] = static_cast<std::int32_t>(inserted.first->second);
             }
         }
         result.pieces = out.pieces.size();
+        for (LayerPiece& piece : out.pieces)
+        {
+            piece.moveClass = piece.swimSamples * 2 >= piece.samples ? 1 : 0;
+            result.swimPieces += piece.moveClass;
+        }
 
         // Links: neighboring samples whose floors connect, unless both are at terrain level, between different nodes.
         for (int sampleZ = 0; sampleZ < kRasterSide; ++sampleZ)
@@ -3512,6 +4454,16 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                         const std::uint32_t target = nodeOf(neighbor, there[match]);
                         if (source == kNoSurfaceNode || target == kNoSurfaceNode || (cell == neighborCell && source == target))
                         {
+                            continue;
+                        }
+                        const auto sampleOf = [](int x, int z)
+                        {
+                            return z % kRasterPerCell * kRasterPerCell + x % kRasterPerCell;
+                        };
+                        if ((source < static_cast<std::uint32_t>(kLayerNodeBase) && groundAbsent(cell, sampleOf(sampleX, sampleZ)))
+                            || (target < static_cast<std::uint32_t>(kLayerNodeBase) && groundAbsent(neighborCell, sampleOf(neighborX, neighborZ))))
+                        {
+                            ++result.unreachableLinks;
                             continue;
                         }
                         const auto direction = static_cast<std::uint8_t>(cell == neighborCell ? 0 : side + 1);
@@ -3846,6 +4798,52 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     {
         ++(floor.kept ? result.narrowFloors : result.marginFloors);
     }
+    // The component of each sample's walkable terrain-level floor, where slides start and land.
+    out.cellComponents.assign(kTrianglesPerType, -1);
+    out.sampleComponents.clear();
+    std::array<std::int32_t, kCellSamples> cellSamples{};
+    for (int cell = 0; cell < kTrianglesPerType; ++cell)
+    {
+        bool mixed = false;
+        std::int32_t shared = -1;
+        for (int sample = 0; sample < kCellSamples; ++sample)
+        {
+            const std::size_t column = columnOf(cell, sample);
+            cellSamples[sample] = -1;
+            if (!groundWalk[column])
+            {
+                continue;
+            }
+            floorsOf(column, here);
+            for (const SurfaceFloor& floor : here)
+            {
+                if (atTerrainLevel(column, floor.height) && !isSlide(column, floor.height))
+                {
+                    cellSamples[sample] = componentNumber[findRoot(floor.id)];
+                    break;
+                }
+            }
+            if (cellSamples[sample] >= 0)
+            {
+                mixed = mixed || (shared >= 0 && shared != cellSamples[sample]);
+                shared = shared < 0 ? cellSamples[sample] : shared;
+            }
+        }
+        // A cell with samples of no component is mixed too, unless none has one.
+        for (int sample = 0; sample < kCellSamples && shared >= 0 && !mixed; ++sample)
+        {
+            mixed = cellSamples[sample] < 0;
+        }
+        if (mixed)
+        {
+            out.cellComponents[cell] = -2 - static_cast<std::int32_t>(out.sampleComponents.size());
+            out.sampleComponents.push_back(cellSamples);
+        }
+        else
+        {
+            out.cellComponents[cell] = shared;
+        }
+    }
 
     // Seams: the floors of each border column, for joining tiles.
     for (int side = 0; side < 4; ++side)
@@ -3859,10 +4857,13 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             const std::size_t column = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
             seam.first[k] = static_cast<std::uint32_t>(seam.floors.size());
             floorsOf(column, here);
+            const int seamCell = sampleZ / kRasterPerCell * kCellsPerAxis + sampleX / kRasterPerCell;
+            const int seamSample = sampleZ % kRasterPerCell * kRasterPerCell + sampleX % kRasterPerCell;
             for (const SurfaceFloor& floor : here)
             {
-                seam.floors.push_back({floor.height, componentNumber[findRoot(floor.id)], nodeOf(column, floor),
-                    atTerrainLevel(column, floor.height), isSwum(column) && atTerrainLevel(column, floor.height)});
+                const bool level = atTerrainLevel(column, floor.height);
+                seam.floors.push_back({floor.height, componentNumber[findRoot(floor.id)], nodeOf(column, floor), level,
+                    isSwum(column) && level, level && groundAbsent(seamCell, seamSample)});
             }
         }
         seam.first[kRasterSide] = static_cast<std::uint32_t>(seam.floors.size());
@@ -4429,6 +5430,209 @@ TileLiquids ClassifyLiquids(const fs::path& terrainPath, int tileY, int tileX, c
     return result;
 }
 
+// Read the liquid files of the placed WMOs and bucket their groups by the tiles they cover. Each group is classed by its
+// LiquidType like terrain liquid; a WMO's water has no deep mask, so it is never deep.
+void LoadWmoLiquids(ObstacleSet& obstacles, const LiquidRules& rules)
+{
+    using Kind = JsonValue::Kind;
+    std::map<long long, std::size_t> typeTiles;
+    std::size_t wetTiles = 0;
+    for (const WmoLiquidFile& file : obstacles.liquidFiles)
+    {
+        std::ifstream input(file.path, std::ios::binary);
+        if (!input)
+        {
+            Fail("unable to open " + file.path.string());
+        }
+        const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        try
+        {
+            const JsonValue root = JsonParser(text).Parse();
+            const double tileSize = root.Member("tileSize", Kind::Number).number;
+            if (!(tileSize > 0.0))
+            {
+                Fail("non-positive liquid tile size");
+            }
+            for (const JsonValue& group : root.Member("groups", Kind::Array).items)
+            {
+                PlacedLiquid liquid;
+                liquid.toTerrain = file.toTerrain;
+                liquid.offset = file.offset;
+                liquid.toNative = MatInverse(file.toTerrain);
+                liquid.tileSize = tileSize;
+                liquid.tilesX = static_cast<int>(group.Member("tilesX", Kind::Number).number);
+                liquid.tilesY = static_cast<int>(group.Member("tilesY", Kind::Number).number);
+                const std::vector<JsonValue>& corner = group.Member("corner", Kind::Array).items;
+                const std::vector<JsonValue>& heights = group.Member("heights", Kind::Array).items;
+                const std::vector<JsonValue>& tiles = group.Member("tiles", Kind::Array).items;
+                if (liquid.tilesX <= 0 || liquid.tilesY <= 0 || corner.size() != 3
+                    || heights.size() != static_cast<std::size_t>(liquid.tilesX + 1) * (liquid.tilesY + 1)
+                    || tiles.size() != static_cast<std::size_t>(liquid.tilesX) * liquid.tilesY)
+                {
+                    Fail("liquid group " + group.Member("name", Kind::String).text + " has an inconsistent grid");
+                }
+                liquid.cornerX = corner[0].number;
+                liquid.cornerY = corner[1].number;
+                liquid.type = static_cast<long long>(group.Member("liquidType", Kind::Number).number);
+                const auto type = rules.types.find(liquid.type);
+                if (type == rules.types.end())
+                {
+                    Fail("liquid type " + std::to_string(liquid.type) + " missing from LiquidType-enUS.csv");
+                }
+                liquid.hazard = type->second.hazard;
+                for (const JsonValue& height : heights)
+                {
+                    liquid.heights.push_back(static_cast<float>(height.number));
+                }
+                std::size_t wet = 0;
+                for (const JsonValue& tile : tiles)
+                {
+                    const bool present = (static_cast<unsigned int>(tile.number) & kWmoLiquidTileEmpty) != kWmoLiquidTileEmpty;
+                    liquid.wet.push_back(present ? 1 : 0);
+                    wet += present ? 1 : 0;
+                }
+                if (wet == 0)
+                {
+                    continue;
+                }
+                typeTiles[liquid.type] += wet;
+                wetTiles += wet;
+
+                // The tiles whose raster the group's grid reaches.
+                double minX = std::numeric_limits<double>::infinity();
+                double maxX = -minX;
+                double minZ = minX;
+                double maxZ = -minX;
+                const float low = *std::min_element(liquid.heights.begin(), liquid.heights.end());
+                const float high = *std::max_element(liquid.heights.begin(), liquid.heights.end());
+                for (int index = 0; index < 8; ++index)
+                {
+                    const Vec3 native{liquid.cornerX + (index & 1) * liquid.tilesX * tileSize, liquid.cornerY + (index >> 1 & 1) * liquid.tilesY * tileSize,
+                        (index & 4) != 0 ? high : low};
+                    const Vec3 point = MatApply(liquid.toTerrain, native);
+                    minX = std::min(minX, point.x + liquid.offset.x);
+                    maxX = std::max(maxX, point.x + liquid.offset.x);
+                    minZ = std::min(minZ, point.z + liquid.offset.z);
+                    maxZ = std::max(maxZ, point.z + liquid.offset.z);
+                }
+                const auto index = static_cast<std::uint32_t>(obstacles.liquids.size());
+                obstacles.liquids.push_back(std::move(liquid));
+                const int firstTileY = std::max(0, 31 - static_cast<int>(std::floor((maxX + kRasterStep) / kTileSize)));
+                const int lastTileY = std::min(63, 31 - static_cast<int>(std::floor((minX - kRasterStep) / kTileSize)));
+                const int firstTileX = std::max(0, 31 - static_cast<int>(std::floor((maxZ + kRasterStep) / kTileSize)));
+                const int lastTileX = std::min(63, 31 - static_cast<int>(std::floor((minZ - kRasterStep) / kTileSize)));
+                for (int tileY = firstTileY; tileY <= lastTileY; ++tileY)
+                {
+                    for (int tileX = firstTileX; tileX <= lastTileX; ++tileX)
+                    {
+                        obstacles.tileLiquids[tileY * 64 + tileX].push_back(index);
+                    }
+                }
+            }
+        }
+        catch (const std::exception& exception)
+        {
+            Fail(file.path.string() + ": " + exception.what());
+        }
+    }
+    std::cout << "WMO liquids: " << obstacles.liquids.size() << " groups, " << wetTiles << " wet tiles\n";
+    for (const auto& [type, tiles] : typeTiles)
+    {
+        const LiquidType& row = rules.types.at(type);
+        std::cout << "  " << type << " " << row.name << ": " << (row.hazard ? "hazard" : "water") << ", " << tiles << " tiles\n";
+    }
+}
+
+// Find the WMO liquid surfaces over every raster sample of a tile. A sample lies under a wet tile of a group when its
+// center does, in the group's native frame; its surface interpolates the tile's corner heights.
+void SampleWmoLiquids(const ObstacleSet& obstacles, int tileY, int tileX, double originX, double originZ, LiquidColumns& columns)
+{
+    columns.wmoFirst.clear();
+    columns.wmoSurfaces.clear();
+    const auto found = obstacles.tileLiquids.find(tileY * 64 + tileX);
+    if (found == obstacles.tileLiquids.end())
+    {
+        return;
+    }
+    std::vector<std::pair<std::uint32_t, WmoSurface>> hits;
+    for (const std::uint32_t index : found->second)
+    {
+        const PlacedLiquid& liquid = obstacles.liquids[index];
+        const auto heightAt = [&](int x, int y)
+        {
+            return static_cast<double>(liquid.heights[static_cast<std::size_t>(y) * (liquid.tilesX + 1) + x]);
+        };
+        for (int y = 0; y < liquid.tilesY; ++y)
+        {
+            for (int x = 0; x < liquid.tilesX; ++x)
+            {
+                if (liquid.wet[static_cast<std::size_t>(y) * liquid.tilesX + x] == 0)
+                {
+                    continue;
+                }
+                const double left = liquid.cornerX + x * liquid.tileSize;
+                const double bottom = liquid.cornerY + y * liquid.tileSize;
+                const double middle = (heightAt(x, y) + heightAt(x + 1, y) + heightAt(x, y + 1) + heightAt(x + 1, y + 1)) / 4.0;
+                double minX = std::numeric_limits<double>::infinity();
+                double maxX = -minX;
+                double minZ = minX;
+                double maxZ = -minX;
+                for (int corner = 0; corner < 4; ++corner)
+                {
+                    const Vec3 point = MatApply(liquid.toTerrain, {left + (corner & 1) * liquid.tileSize, bottom + (corner >> 1) * liquid.tileSize, middle});
+                    minX = std::min(minX, point.x + liquid.offset.x);
+                    maxX = std::max(maxX, point.x + liquid.offset.x);
+                    minZ = std::min(minZ, point.z + liquid.offset.z);
+                    maxZ = std::max(maxZ, point.z + liquid.offset.z);
+                }
+                const double level = MatApply(liquid.toTerrain, {left, bottom, middle}).y + liquid.offset.y; // Height used to invert the placement.
+                const int firstX = std::max(0, static_cast<int>(std::ceil((minX - originX) / kRasterStep - 0.5)));
+                const int lastX = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxX - originX) / kRasterStep - 0.5)));
+                const int firstZ = std::max(0, static_cast<int>(std::ceil((minZ - originZ) / kRasterStep - 0.5)));
+                const int lastZ = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxZ - originZ) / kRasterStep - 0.5)));
+                for (int sampleZ = firstZ; sampleZ <= lastZ; ++sampleZ)
+                {
+                    for (int sampleX = firstX; sampleX <= lastX; ++sampleX)
+                    {
+                        const Vec3 terrain{originX + (sampleX + 0.5) * kRasterStep - liquid.offset.x, level - liquid.offset.y,
+                            originZ + (sampleZ + 0.5) * kRasterStep - liquid.offset.z};
+                        const Vec3 native = MatApply(liquid.toNative, terrain);
+                        const double u = (native.x - left) / liquid.tileSize;
+                        const double v = (native.y - bottom) / liquid.tileSize;
+                        if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0)
+                        {
+                            continue;
+                        }
+                        const double surface = (heightAt(x, y) * (1.0 - u) + heightAt(x + 1, y) * u) * (1.0 - v)
+                            + (heightAt(x, y + 1) * (1.0 - u) + heightAt(x + 1, y + 1) * u) * v;
+                        const double height = MatApply(liquid.toTerrain, {native.x, native.y, surface}).y + liquid.offset.y;
+                        hits.push_back({static_cast<std::uint32_t>(sampleZ * kRasterSide + sampleX), {static_cast<float>(height), liquid.hazard}});
+                    }
+                }
+            }
+        }
+    }
+    if (hits.empty())
+    {
+        return;
+    }
+    std::sort(hits.begin(), hits.end(), [](const auto& first, const auto& second)
+    {
+        return first.first != second.first ? first.first < second.first : first.second.height < second.second.height;
+    });
+    const std::size_t columnCount = static_cast<std::size_t>(kRasterSide) * kRasterSide;
+    columns.wmoFirst.assign(columnCount + 1, 0);
+    for (const auto& hit : hits)
+    {
+        ++columns.wmoFirst[hit.first + 1];
+        columns.wmoSurfaces.push_back(hit.second);
+    }
+    for (std::size_t column = 0; column < columnCount; ++column)
+    {
+        columns.wmoFirst[column + 1] += columns.wmoFirst[column];
+    }
+}
+
 /// A way down steep ground. Samples are numbered from the tile's origin; a landing on a neighboring tile lies outside 0 to kRasterSide - 1.
 struct Slide
 {
@@ -4458,6 +5662,7 @@ struct CompiledTile
     std::vector<int> carvedTriangles; // Slots of the carved triangles.
     TileLiquids liquids; // Liquid statistics.
     TileSurfaces surfaces; // Walkable-surfaces statistics.
+    TileSurfaces cullPointSurfaces; // The statistics at the cull point, where ResumeTile starts.
     std::vector<std::uint8_t> levels; // Adaptive level of every cell, row-major.
     std::vector<std::uint8_t> fineCodes; // Code of every canonical triangle slot of a fine cell; unused under merged leaves.
     std::vector<std::uint8_t> moveClasses; // The movement class of every triangle slot.
@@ -4738,31 +5943,49 @@ void PutUnsigned(std::vector<std::uint8_t>& bytes, std::uint32_t value, int coun
     }
 }
 
-// Join the tiles' surfaces across their seams: connect components, open the outer sides of masked border cells, and link
-// nodes across seams. Then keep the components that some open ground reaches.
-void JoinSurfaceTiles(std::vector<CompiledTile>& tiles)
+// The seed bits that seed reachability on a map: flight points where any tile holds one, else open ground, as on maps without
+// flight masters.
+std::uint8_t MapSeedMask(const std::vector<CompiledTile>& tiles)
+{
+    for (const CompiledTile& tile : tiles)
+    {
+        for (const std::uint8_t seed : tile.surfaceData.seeded)
+        {
+            if ((seed & kSeedFlight) != 0)
+            {
+                return kSeedFlight;
+            }
+        }
+    }
+    return kSeedOpen;
+}
+
+// Join the tiles' surfaces across their seams: open the outer sides of masked border cells and link nodes across seams. Then keep
+// the components reached says, per tile, the map pass reaches. Without it, the join is for tracing slides, which read only the
+// ground: it keeps no layer pieces, which unculled tiles can hold more of than the format does. A join can run again, after
+// tiles were culled: it starts over from the tiles' unjoined state.
+void JoinSurfaceTiles(std::vector<CompiledTile>& tiles, const std::vector<std::vector<std::uint8_t>>* reached)
 {
     std::unordered_map<int, std::size_t> byTile;
-    std::vector<std::size_t> base(tiles.size() + 1, 0);
     for (std::size_t index = 0; index < tiles.size(); ++index)
     {
         byTile[tiles[index].tileY * 64 + tiles[index].tileX] = index;
-        base[index + 1] = base[index] + tiles[index].surfaceData.seeded.size();
-    }
-    std::vector<std::size_t> parent(base.back());
-    for (std::size_t index = 0; index < parent.size(); ++index)
-    {
-        parent[index] = index;
-    }
-    const auto findRoot = [&](std::size_t id)
-    {
-        while (parent[id] != id)
+        SurfaceEncoding& encoding = tiles[index].surfaceData;
+        if (!encoding.joined)
         {
-            parent[id] = parent[parent[id]];
-            id = parent[id];
+            encoding.joined = true;
+            encoding.unjoinedLinks = encoding.links.size();
+            encoding.unjoinedLinkGaps = encoding.linkGaps.size();
+            encoding.unjoinedOpenSides = encoding.openSides;
         }
-        return id;
-    };
+        else
+        {
+            encoding.links.resize(encoding.unjoinedLinks);
+            encoding.linkGaps.resize(encoding.unjoinedLinkGaps);
+            encoding.openSides = encoding.unjoinedOpenSides;
+        }
+        tiles[index].surfaces.cutSeamPairs = 0;
+    }
     for (std::size_t index = 0; index < tiles.size(); ++index)
     {
         for (int side = 0; side < 2; ++side)
@@ -4801,12 +6024,7 @@ void JoinSurfaceTiles(std::vector<CompiledTile>& tiles)
                     {
                         continue;
                     }
-                    // Components join within step height only, as within a tile; two terrain-level floors still open the side
-                    // between their triangles, which say whether the slope is walkable.
-                    if (std::abs(fb->height - fa.height) <= kStepHeight)
-                    {
-                        parent[findRoot(base[index] + fa.component)] = findRoot(base[other] + fb->component);
-                    }
+                    // Two terrain-level floors open the side between their triangles, which say whether the slope is walkable.
                     if (fa.level && fb->level)
                     {
                         const float drop = fa.height - fb->height;
@@ -4828,7 +6046,7 @@ void JoinSurfaceTiles(std::vector<CompiledTile>& tiles)
                         }
                         continue;
                     }
-                    if (fa.node == kNoSurfaceNode || fb->node == kNoSurfaceNode
+                    if (fa.node == kNoSurfaceNode || fb->node == kNoSurfaceNode || fa.absent || fb->absent
                         || !IsLinkCrossingReachable(fa.node, EdgeSample(side, position), kSideX[side] * 0.5, kSideZ[side] * 0.5)
                         || !IsLinkCrossingReachable(fb->node, EdgeSample(side + 2, position), -kSideX[side] * 0.5, -kSideZ[side] * 0.5))
                     {
@@ -4868,22 +6086,16 @@ void JoinSurfaceTiles(std::vector<CompiledTile>& tiles)
             }
         }
     }
-    std::vector<std::uint8_t> rootSeeded(parent.size(), 0);
-    for (std::size_t index = 0; index < tiles.size(); ++index)
-    {
-        const std::vector<std::uint8_t>& seeded = tiles[index].surfaceData.seeded;
-        for (std::size_t component = 0; component < seeded.size(); ++component)
-        {
-            rootSeeded[findRoot(base[index] + component)] |= seeded[component];
-        }
-    }
     for (std::size_t index = 0; index < tiles.size(); ++index)
     {
         SurfaceEncoding& encoding = tiles[index].surfaceData;
-        encoding.kept.resize(encoding.seeded.size());
-        for (std::size_t component = 0; component < encoding.kept.size(); ++component)
+        if (reached != nullptr)
         {
-            encoding.kept[component] = rootSeeded[findRoot(base[index] + component)];
+            encoding.kept = (*reached)[index];
+        }
+        else
+        {
+            encoding.kept.assign(encoding.seeded.size(), 0);
         }
 
         // Number the kept pieces within their cells, bottom up.
@@ -4926,6 +6138,19 @@ void FinishSurfaceTile(CompiledTile& tile, const std::array<const SurfaceEncodin
     SurfaceEncoding& encoding = tile.surfaceData;
     TileSurfaces& stats = tile.surfaces;
     const std::string name = std::to_string(tile.tileY) + "_" + std::to_string(tile.tileX);
+    // A tile is finished again once the map pass culled it or its neighbors: start over.
+    tile.linkGaps.clear();
+    tile.groundMasks.clear();
+    tile.layerMasks.clear();
+    tile.layerCells.clear();
+    tile.layerPieces.clear();
+    tile.layerLinks.clear();
+    tile.groupExtras.clear();
+    tile.carvedTriangles.clear();
+    tile.walkableCount = 0;
+    tile.steepCount = 0;
+    tile.incompleteCount = 0;
+    tile.carvedCount = 0;
 
     // Links between kept nodes, by cell, source, direction and target.
     struct PackedLink
@@ -5007,7 +6232,7 @@ void FinishSurfaceTile(CompiledTile& tile, const std::array<const SurfaceEncodin
         }
     }
 
-    tile.moveClasses = std::move(encoding.moveClasses);
+    tile.moveClasses = encoding.moveClasses;
     std::vector<std::uint8_t> cellClasses;
     for (int cell = 0; cell < kTrianglesPerType; ++cell)
     {
@@ -5081,7 +6306,7 @@ void FinishSurfaceTile(CompiledTile& tile, const std::array<const SurfaceEncodin
                     }
                     maskNumber = inserted.first->second;
                 }
-                PutUnsigned(tile.layerPieces, maskNumber, 2);
+                PutUnsigned(tile.layerPieces, maskNumber | static_cast<std::uint32_t>(piece.moveClass) << kPieceClassShift, 2);
                 ++pieceCount;
             }
             for (std::size_t index = firstLink[cell]; index < firstLink[cell + 1]; ++index)
@@ -5101,18 +6326,46 @@ void FinishSurfaceTile(CompiledTile& tile, const std::array<const SurfaceEncodin
             PutUnsigned(tile.groupExtras, number, 2);
         }
     }
-    if (groundIndex.size() > 0xFFFF || layerCellCount > 0xFFFF || pieceCount > 0xFFFF || layerMaskIndex.size() > 0xFFFF)
+    if (groundIndex.size() > 0xFFFF || layerCellCount > 0xFFFF || pieceCount > 0xFFFF || layerMaskIndex.size() > kPieceMaskLimit)
     {
-        Fail("tile " + name + " has more surface records than its format holds");
+        Fail("tile " + name + " has more surface records than its format holds: " + std::to_string(groundIndex.size()) + " ground masks, "
+            + std::to_string(layerCellCount) + " layer cells, " + std::to_string(pieceCount) + " pieces, " + std::to_string(layerMaskIndex.size())
+            + " piece masks");
     }
     stats.layerCells = layerCellCount;
     stats.groundMaskRecords = groundIndex.size();
     stats.layerMaskRecords = layerMaskIndex.size();
 }
 
-// Join the tiles' components across their seams, as JoinSurfaceTiles does, and return per tile the border components holding
-// ground that no open ground of any tile reaches, sorted by number, for a second compile that culls them.
-std::vector<std::vector<std::int32_t>> FindUnreachedBorderGround(const std::vector<CompiledTile>& tiles)
+// The component, numbered map-wide from base, of a raster sample's walkable terrain-level floor in a tile, which may lie across
+// its border; -1 for none.
+std::int64_t MapComponentAt(const std::vector<CompiledTile>& tiles, const std::unordered_map<int, std::size_t>& byTile,
+    const std::vector<std::size_t>& base, std::size_t index, int sampleX, int sampleZ)
+{
+    // Terrain +X is the tile with the next lower tileY, and terrain +Z the one with the next lower tileX.
+    const int acrossX = sampleX < 0 ? -1 : sampleX >= kRasterSide ? 1 : 0;
+    const int acrossZ = sampleZ < 0 ? -1 : sampleZ >= kRasterSide ? 1 : 0;
+    const auto found = byTile.find((tiles[index].tileY - acrossX) * 64 + tiles[index].tileX - acrossZ);
+    if (found == byTile.end())
+    {
+        return -1;
+    }
+    const int localX = sampleX - acrossX * kRasterSide;
+    const int localZ = sampleZ - acrossZ * kRasterSide;
+    const int cell = localZ / kRasterPerCell * kCellsPerAxis + localX / kRasterPerCell;
+    const int sample = localZ % kRasterPerCell * kRasterPerCell + localX % kRasterPerCell;
+    const SurfaceEncoding& encoding = tiles[found->second].surfaceData;
+    std::int32_t component = encoding.cellComponents[cell];
+    if (component <= -2)
+    {
+        component = encoding.sampleComponents[static_cast<std::size_t>(-2 - component)][sample];
+    }
+    return component < 0 ? -1 : static_cast<std::int64_t>(base[found->second] + component);
+}
+
+// Flood reachability over a map from its seeds (see MapSeedMask): walking within step height both ways, within tiles and across
+// their seams, and down slides one way. Returns per tile whether each component is reached.
+std::vector<std::vector<std::uint8_t>> FloodMap(const std::vector<CompiledTile>& tiles)
 {
     std::unordered_map<int, std::size_t> byTile;
     std::vector<std::size_t> base(tiles.size() + 1, 0);
@@ -5157,7 +6410,11 @@ std::vector<std::vector<std::int32_t>> FindUnreachedBorderGround(const std::vect
                         const SeamFloor& fb = seamB.floors[floorB];
                         if (std::abs(fb.height - fa.height) <= kStepHeight)
                         {
-                            parent[findRoot(base[index] + fa.component)] = findRoot(base[other] + fb.component);
+                            // Bare steep terrain (component -1) joins nothing.
+                            if (fa.component >= 0 && fb.component >= 0)
+                            {
+                                parent[findRoot(base[index] + fa.component)] = findRoot(base[other] + fb.component);
+                            }
                             break;
                         }
                     }
@@ -5165,28 +6422,155 @@ std::vector<std::vector<std::int32_t>> FindUnreachedBorderGround(const std::vect
             }
         }
     }
-    std::vector<std::uint8_t> rootSeeded(parent.size(), 0);
+
+    // Slides lead one way, from the group at their mouth to the group where they land.
+    std::vector<std::pair<std::size_t, std::size_t>> edges;
+    std::size_t slides = 0;
+    for (std::size_t index = 0; index < tiles.size(); ++index)
+    {
+        for (const Slide& slide : tiles[index].slides)
+        {
+            const std::int64_t mouth = MapComponentAt(tiles, byTile, base, index, slide.mouthX, slide.mouthZ);
+            const std::int64_t landing = MapComponentAt(tiles, byTile, base, index, slide.landingX, slide.landingZ);
+            ++slides;
+            if (mouth >= 0 && landing >= 0)
+            {
+                const std::size_t from = findRoot(static_cast<std::size_t>(mouth));
+                const std::size_t to = findRoot(static_cast<std::size_t>(landing));
+                if (from != to)
+                {
+                    edges.emplace_back(from, to);
+                }
+            }
+        }
+    }
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    std::vector<std::size_t> firstEdge(parent.size() + 1, 0);
+    for (const auto& edge : edges)
+    {
+        ++firstEdge[edge.first + 1];
+    }
+    for (std::size_t root = 0; root < parent.size(); ++root)
+    {
+        firstEdge[root + 1] += firstEdge[root];
+    }
+
+    const std::uint8_t seedMask = MapSeedMask(tiles);
+    std::vector<std::uint8_t> rootReached(parent.size(), 0);
+    std::vector<std::size_t> queue;
+    std::size_t seededComponents = 0;
+    std::vector<int> skipped;
     for (std::size_t index = 0; index < tiles.size(); ++index)
     {
         const std::vector<std::uint8_t>& seeded = tiles[index].surfaceData.seeded;
         for (std::size_t component = 0; component < seeded.size(); ++component)
         {
-            rootSeeded[findRoot(base[index] + component)] |= seeded[component];
-        }
-    }
-    std::vector<std::vector<std::int32_t>> unreached(tiles.size());
-    for (std::size_t index = 0; index < tiles.size(); ++index)
-    {
-        const std::vector<std::uint8_t>& borderGround = tiles[index].surfaceData.borderGround;
-        for (std::size_t component = 0; component < borderGround.size(); ++component)
-        {
-            if (borderGround[component] && !rootSeeded[findRoot(base[index] + component)])
+            const std::size_t root = findRoot(base[index] + component);
+            if ((seeded[component] & seedMask) != 0)
             {
-                unreached[index].push_back(static_cast<std::int32_t>(component));
+                ++seededComponents;
+                if (!rootReached[root])
+                {
+                    rootReached[root] = 1;
+                    queue.push_back(root);
+                }
+            }
+        }
+        skipped.insert(skipped.end(), tiles[index].surfaceData.skippedSeeds.begin(), tiles[index].surfaceData.skippedSeeds.end());
+    }
+    for (std::size_t next = 0; next < queue.size(); ++next)
+    {
+        for (std::size_t edge = firstEdge[queue[next]]; edge < firstEdge[queue[next] + 1]; ++edge)
+        {
+            const std::size_t target = edges[edge].second;
+            if (!rootReached[target])
+            {
+                rootReached[target] = 1;
+                queue.push_back(target);
             }
         }
     }
-    return unreached;
+
+    std::vector<std::vector<std::uint8_t>> reached(tiles.size());
+    std::size_t reachedComponents = 0;
+    for (std::size_t index = 0; index < tiles.size(); ++index)
+    {
+        reached[index].resize(tiles[index].surfaceData.seeded.size());
+        for (std::size_t component = 0; component < reached[index].size(); ++component)
+        {
+            reached[index][component] = rootReached[findRoot(base[index] + component)];
+            reachedComponents += reached[index][component];
+        }
+    }
+    std::sort(skipped.begin(), skipped.end());
+    std::cout << "Reachability: " << seededComponents << " components seeded by " << (seedMask == kSeedFlight ? "flight points" : "open ground")
+        << "; " << edges.size() << " one-way slide edges between groups from " << slides << " slides; " << reachedComponents << " of "
+        << base.back() << " components reached\n";
+    if (seedMask == kSeedFlight && !skipped.empty())
+    {
+        std::cout << "  Flight points without a walkable floor within step height:";
+        for (const int id : skipped)
+        {
+            std::cout << ' ' << id;
+        }
+        std::cout << '\n';
+    }
+    return reached;
+}
+
+// Drop the slides whose mouth the map pass left unreached, or whose mouth or landing culling removed.
+void DropUnreachedSlides(std::vector<CompiledTile>& tiles, const std::vector<std::vector<std::uint8_t>>& reached)
+{
+    std::unordered_map<int, std::size_t> byTile;
+    std::vector<std::size_t> base(tiles.size() + 1, 0);
+    for (std::size_t index = 0; index < tiles.size(); ++index)
+    {
+        byTile[tiles[index].tileY * 64 + tiles[index].tileX] = index;
+        base[index + 1] = base[index] + reached[index].size();
+    }
+    const auto isReached = [&](std::int64_t component)
+    {
+        const std::size_t tile = static_cast<std::size_t>(std::upper_bound(base.begin(), base.end(), static_cast<std::size_t>(component)) - base.begin()) - 1;
+        return reached[tile][static_cast<std::size_t>(component) - base[tile]] != 0;
+    };
+    std::size_t unreachedMouths = 0;
+    std::size_t culledMouths = 0;
+    std::size_t culledLandings = 0;
+    std::size_t unreachedLandings = 0;
+    for (std::size_t index = 0; index < tiles.size(); ++index)
+    {
+        std::vector<Slide>& slides = tiles[index].slides;
+        const auto end = std::remove_if(slides.begin(), slides.end(), [&](const Slide& slide)
+        {
+            const std::int64_t mouth = MapComponentAt(tiles, byTile, base, index, slide.mouthX, slide.mouthZ);
+            const std::int64_t landing = MapComponentAt(tiles, byTile, base, index, slide.landingX, slide.landingZ);
+            if (mouth < 0)
+            {
+                ++culledMouths;
+                return true;
+            }
+            if (!isReached(mouth))
+            {
+                ++unreachedMouths;
+                return true;
+            }
+            if (landing < 0)
+            {
+                ++culledLandings;
+                return true;
+            }
+            if (!isReached(landing))
+            {
+                ++unreachedLandings;
+                return true;
+            }
+            return false;
+        });
+        slides.erase(end, slides.end());
+    }
+    std::cout << "Slides: dropped " << unreachedMouths << " whose mouth is unreached, " << culledMouths << " whose mouth and "
+        << culledLandings << " whose landing culling removed, " << unreachedLandings << " landing unreached from a reached mouth\n";
 }
 
 /// Traces the slides of a map. A player on steep ground follows the steepest line down, without control, until the ground is
@@ -5627,10 +7011,9 @@ private:
     mutable std::mutex mutex_; // Guards the tiles' slides: an edge on a seam belongs to the tile of its gentle side.
 };
 
-// Join the compiled tiles and finish each, on all cores, then trace the slides between them.
-void FinishSurfaceTiles(std::vector<CompiledTile>& tiles)
+// Finish the joined tiles that which marks, or all of them without it, on all cores.
+void FinishJoinedTiles(std::vector<CompiledTile>& tiles, const std::vector<std::uint8_t>* which)
 {
-    JoinSurfaceTiles(tiles);
     std::unordered_map<int, const SurfaceEncoding*> byTile;
     for (const CompiledTile& tile : tiles)
     {
@@ -5642,6 +7025,10 @@ void FinishSurfaceTiles(std::vector<CompiledTile>& tiles)
     {
         for (std::size_t index = next++; index < tiles.size(); index = next++)
         {
+            if (which != nullptr && !(*which)[index])
+            {
+                continue;
+            }
             CompiledTile& tile = tiles[index];
             std::array<const SurfaceEncoding*, 4> neighbors{};
             for (int side = 0; side < 4; ++side)
@@ -5678,7 +7065,11 @@ void FinishSurfaceTiles(std::vector<CompiledTile>& tiles)
             Fail(error);
         }
     }
-    SlideTracer(tiles).TraceAll();
+}
+
+// Free what the tiles held only to be joined and finished.
+void ReleaseSurfaceData(std::vector<CompiledTile>& tiles)
+{
     for (CompiledTile& tile : tiles)
     {
         tile.surfaceData = {};
@@ -5687,8 +7078,24 @@ void FinishSurfaceTiles(std::vector<CompiledTile>& tiles)
     }
 }
 
+// The flight points of a map on one tile.
+std::vector<FlightSeed> TileSeeds(const std::vector<FlightSeed>& seeds, int tileY, int tileX)
+{
+    std::vector<FlightSeed> found;
+    for (const FlightSeed& seed : seeds)
+    {
+        if (seed.tileY == tileY && seed.tileX == tileX)
+        {
+            found.push_back(seed);
+        }
+    }
+    return found;
+}
+
+// Compile a tile, culling nothing yet; with cacheFile, write its surfaces at the cull point there for ResumeTile. seeds are
+// the map's flight points.
 CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles, const LiquidRules& liquids,
-    const std::vector<std::int32_t>* cull = nullptr)
+    const std::vector<FlightSeed>& seeds, const fs::path* cacheFile = nullptr)
 {
     CompiledTile tile;
     tile.source = inputPath;
@@ -5895,9 +7302,19 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles
     timer.Mark(kStageTopology);
     tile.liquids = ClassifyLiquids(inputPath, tile.tileY, tile.tileX, liquids, occupiedSlots, heightBytes, minimumHeight, heightScale,
         liquidColumns);
+    SampleWmoLiquids(obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, liquidColumns);
     timer.Mark(kStageLiquids);
-    tile.surfaces = BuildSurfaces(obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, occupiedSlots, heightBytes, minimumHeight,
-        heightScale, tile.surfaceData, cull, liquidColumns);
+    SurfaceState state(obstacles.player.height);
+    tile.cullPointSurfaces = BuildSurfaces(obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, occupiedSlots, heightBytes,
+        minimumHeight, heightScale, state, liquidColumns);
+    if (cacheFile != nullptr)
+    {
+        StageTimer cacheTimer;
+        state.Write(*cacheFile);
+        cacheTimer.Mark(kStageCache);
+    }
+    tile.surfaces = CullSurfaces(state, tile.cullPointSurfaces, obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, occupiedSlots,
+        heightBytes, minimumHeight, heightScale, tile.surfaceData, nullptr, TileSeeds(seeds, tile.tileY, tile.tileX));
     // The triangles are coded once the tiles are joined (see FinishSurfaceTile).
     tile.occupiedSlots = std::move(occupiedSlots);
     tile.heightBytes = std::move(heightBytes);
@@ -5914,6 +7331,23 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles
     }));
     tile.faceCount = faces.size();
     return tile;
+}
+
+// Cull and encode a compiled tile's surfaces again from its cached state at the cull point, culling the components cull
+// names, as a compile of the tile with them would.
+void ResumeTile(CompiledTile& tile, const ObstacleSet& obstacles, const fs::path& cacheFile, const std::vector<std::int32_t>& cull,
+    const std::vector<FlightSeed>& seeds)
+{
+    StageTimer timer;
+    SurfaceState state(obstacles.player.height);
+    state.ground = RasterGround(tile.occupiedSlots, tile.heightBytes, tile.heightMinimum, tile.heightScale);
+    state.steep = SteepSlots(tile.heightBytes, tile.heightMinimum, tile.heightScale);
+    state.Read(cacheFile);
+    timer.Mark(kStageCache);
+    tile.surfaceData = SurfaceEncoding{};
+    tile.surfaces = CullSurfaces(state, tile.cullPointSurfaces, obstacles, tile.tileY, tile.tileX, tile.originX, tile.originZ,
+        tile.occupiedSlots, tile.heightBytes, tile.heightMinimum, tile.heightScale, tile.surfaceData, &cull,
+        TileSeeds(seeds, tile.tileY, tile.tileX));
 }
 
 void PrintTileReport(const CompiledTile& tile)
@@ -5962,7 +7396,7 @@ struct GraphLeaf
     int leafZ;
     int size;
     int cluster;
-    int moveClass = 0; // Layer pieces are walked.
+    int moveClass = 0;
     bool piece = false;
     int cell = 0; // A layer piece's cell and node.
     int node = 0;
@@ -6268,7 +7702,7 @@ private:
                 }
             }
 
-            // Layer pieces: one leaf each, in the cluster of its cell, never steep.
+            // Layer pieces: one leaf each, in the cluster of its cell, never steep, walked or swum by their class.
             for (int cell = 0; cell < kTrianglesPerType; ++cell)
             {
                 const std::int32_t record = view.layerCell[cell];
@@ -6277,9 +7711,11 @@ private:
                     continue;
                 }
                 const int count = view.tile->layerCells[static_cast<std::size_t>(record) + 4];
+                const std::size_t firstPiece = ReadU16(view.tile->layerCells, static_cast<std::size_t>(record) + 2);
                 for (int piece = 0; piece < count; ++piece)
                 {
                     GraphLeaf leaf{};
+                    leaf.moveClass = ReadU16(view.tile->layerPieces, (firstPiece + piece) * kLayerPieceBytes) >> kPieceClassShift;
                     leaf.tile = slot;
                     leaf.triangle = -1;
                     leaf.type = -1;
@@ -7074,7 +8510,7 @@ private:
         const CompiledTile& tile = *view.tile;
         const std::size_t record = static_cast<std::size_t>(view.layerCell[piece.cell]);
         const std::size_t index = static_cast<std::size_t>(ReadU16(tile.layerCells, record + 2) + piece.node - kLayerNodeBase);
-        const int mask = ReadU16(tile.layerPieces, index * kLayerPieceBytes);
+        const int mask = ReadU16(tile.layerPieces, index * kLayerPieceBytes) & static_cast<int>(kPieceMaskLimit);
         return mask == 0
             || (tile.layerMasks[static_cast<std::size_t>(mask - 1) * kSampleMaskBytes + static_cast<std::size_t>(sample >> 3)] >> (sample & 7) & 1) != 0;
     }
@@ -9110,6 +10546,7 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         total.smallComponents += surfaces.smallComponents;
         total.blockedSamples += surfaces.blockedSamples;
         total.culledSamples += surfaces.culledSamples;
+        total.culledSteepSamples += surfaces.culledSteepSamples;
         total.marginFloors += surfaces.marginFloors;
         total.narrowFloors += surfaces.narrowFloors;
         total.restoredCells += surfaces.restoredCells;
@@ -9129,7 +10566,8 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         << " components within tiles, " << total.elevatedComponents << " never at terrain level, " << total.smallComponents
         << " smaller than a cell; " << total.blockedSamples
         << " samples with no walkable floor at terrain level, " << total.culledSamples
-        << " of them culled as ground no step-height path joins to open ground\n";
+        << " of them culled as ground no seed reaches and " << total.culledSteepSamples
+        << " as steep ground touching only culled ground\n";
     std::cout << "Surfaces: " << total.marginFloors << " floors dropped for clearance from collision and ledges, " << total.narrowFloors
         << " kept without it; " << total.restoredCells << " cells kept theirs to stay connected once encoded\n";
     std::size_t dropSamples = 0;
@@ -9166,6 +10604,17 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         swim.deepTriangles += surfaces.deepTriangles;
         swim.mixedTriangles += surfaces.mixedTriangles;
         swim.steepShoreTriangles += surfaces.steepShoreTriangles;
+        swim.wmoTerrainSamples += surfaces.wmoTerrainSamples;
+        swim.wmoSwimSamples += surfaces.wmoSwimSamples;
+        swim.wmoHazardSamples += surfaces.wmoHazardSamples;
+        swim.wmoUnbeddedSamples += surfaces.wmoUnbeddedSamples;
+        swim.swimPieces += surfaces.swimPieces;
+    }
+    if (swim.wmoTerrainSamples + swim.wmoSwimSamples + swim.wmoHazardSamples + swim.wmoUnbeddedSamples > 0)
+    {
+        std::cout << "WMO liquid samples: " << swim.wmoTerrainSamples << " over the terrain; over placed collision, " << swim.wmoSwimSamples
+            << " with a swim floor, " << swim.wmoHazardSamples << " hazard, " << swim.wmoUnbeddedSamples << " with no floor below; "
+            << swim.swimPieces << " layer pieces swum\n";
     }
     if (swim.swimFloors + swim.deepFloors + swim.blockedSwimSamples > 0)
     {
@@ -9457,9 +10906,17 @@ void CompileSingleTile(const Options& options)
     const std::unique_ptr<ObstacleSet> obstacles = LoadObstacles(options, options.input.parent_path(), placementFiles);
     obstacles->debugFloors = true;
     const LiquidRules liquids = LoadLiquidRules(VersionRootOfMap(options.input.parent_path()));
+    LoadWmoLiquids(*obstacles, liquids);
     std::vector<CompiledTile> tiles;
-    tiles.push_back(CompileTile(options.input, *obstacles, liquids));
-    FinishSurfaceTiles(tiles);
+    tiles.push_back(CompileTile(options.input, *obstacles, liquids, {}));
+    // As the map form, but the tile alone is not culled again: its unreached ground stays, and only their pieces drop.
+    JoinSurfaceTiles(tiles, nullptr);
+    FinishJoinedTiles(tiles, nullptr);
+    SlideTracer(tiles).TraceAll();
+    const std::vector<std::vector<std::uint8_t>> reached = FloodMap(tiles);
+    JoinSurfaceTiles(tiles, &reached);
+    FinishJoinedTiles(tiles, nullptr);
+    ReleaseSurfaceData(tiles);
     PrintTileReport(tiles[0]);
     PrintSurfaceSummary(tiles);
     PrintLiquidSummary(tiles, liquids);
@@ -9492,6 +10949,26 @@ void CompileMap(const Options& options)
     }
     const std::unique_ptr<ObstacleSet> obstacles = LoadObstacles(options, options.mapInput, placementFiles);
     const LiquidRules liquids = LoadLiquidRules(VersionRootOfMap(options.mapInput));
+    LoadWmoLiquids(*obstacles, liquids);
+    const std::vector<FlightSeed> seeds = ReadFlightSeeds(VersionRootOfMap(options.mapInput), options.mapID);
+    std::cout << "Reachability: " << seeds.size() << " flight points of flight masters on the map\n";
+    // Each tile's surfaces at the cull point, cached on disk until the map-wide pass knows what to cull.
+    const fs::path cacheDirectory = fs::temp_directory_path() / ("navmesh_compile_" + std::to_string(options.mapID) + "_"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(cacheDirectory);
+    struct CacheCleanup
+    {
+        fs::path directory;
+        ~CacheCleanup()
+        {
+            std::error_code error;
+            fs::remove_all(directory, error);
+        }
+    } cacheCleanup{cacheDirectory};
+    const auto cacheFileOf = [&](const fs::path& input)
+    {
+        return cacheDirectory / (input.stem().string() + ".bin");
+    };
     std::vector<CompiledTile> tiles(inputs.size());
     std::vector<std::string> errors(inputs.size());
     std::vector<char> empty(inputs.size(), 0);
@@ -9503,7 +10980,8 @@ void CompileMap(const Options& options)
         {
             try
             {
-                tiles[index] = CompileTile(inputs[index], *obstacles, liquids);
+                const fs::path cacheFile = cacheFileOf(inputs[index]);
+                tiles[index] = CompileTile(inputs[index], *obstacles, liquids, seeds, &cacheFile);
                 progress.Advance();
             }
             catch (const std::exception& exception)
@@ -9552,22 +11030,44 @@ void CompileMap(const Options& options)
         }
     }
 
-    // Ground sealed off across tile seams is found only once the tiles join: compile its tiles again, culling it.
-    const std::vector<std::vector<std::int32_t>> unreached = FindUnreachedBorderGround(compiled);
+    // Encode every tile once and trace its slides, which the map pass follows from the seeds; then cull what it leaves
+    // unreached, resuming each tile with ground to cull from its cache, and finish again the tiles that changed and their
+    // neighbors, whose links across seams change with them.
+    JoinSurfaceTiles(compiled, nullptr);
+    FinishJoinedTiles(compiled, nullptr);
+    SlideTracer(compiled).TraceAll();
+    const std::vector<std::vector<std::uint8_t>> reached = FloodMap(compiled);
+    std::vector<std::vector<std::int32_t>> unreached(compiled.size());
+    std::vector<std::uint8_t> changed(compiled.size(), 0);
     std::vector<std::size_t> again;
     std::size_t components = 0;
     for (std::size_t index = 0; index < compiled.size(); ++index)
     {
+        const std::vector<std::uint8_t>& flags = compiled[index].surfaceData.componentFlags;
+        for (std::size_t component = 0; component < flags.size(); ++component)
+        {
+            if (!reached[index][component])
+            {
+                changed[index] = 1;
+                if ((flags[component] & kComponentLevel) != 0)
+                {
+                    unreached[index].push_back(static_cast<std::int32_t>(component));
+                }
+            }
+        }
         if (!unreached[index].empty())
         {
             again.push_back(index);
             components += unreached[index].size();
         }
+        else
+        {
+            fs::remove(cacheFileOf(compiled[index].source));
+        }
     }
-    std::cout << "Surfaces: " << components << " ground components reach a tile border but no open ground; compiling "
-        << again.size() << " tiles again to cull them\n";
+    std::cout << "Surfaces: " << components << " unreached components hold ground; culling them in " << again.size() << " tiles\n";
     std::atomic<std::size_t> nextAgain{0};
-    Progress againProgress("Culling sealed ground", again.size());
+    Progress againProgress("Culling unreached ground", again.size());
     const auto againWorker = [&]()
     {
         for (std::size_t item = nextAgain++; item < again.size(); item = nextAgain++)
@@ -9575,7 +11075,9 @@ void CompileMap(const Options& options)
             const std::size_t index = again[item];
             try
             {
-                compiled[index] = CompileTile(compiled[index].source, *obstacles, liquids, &unreached[index]);
+                const fs::path cacheFile = cacheFileOf(compiled[index].source);
+                ResumeTile(compiled[index], *obstacles, cacheFile, unreached[index], seeds);
+                fs::remove(cacheFile);
                 againProgress.Advance();
             }
             catch (const std::exception& exception)
@@ -9602,7 +11104,28 @@ void CompileMap(const Options& options)
             Fail(error);
         }
     }
-    FinishSurfaceTiles(compiled);
+    std::unordered_map<int, std::size_t> byTile;
+    for (std::size_t index = 0; index < compiled.size(); ++index)
+    {
+        byTile[compiled[index].tileY * 64 + compiled[index].tileX] = index;
+    }
+    std::vector<std::uint8_t> refinish = changed;
+    for (std::size_t index = 0; index < compiled.size(); ++index)
+    {
+        for (int side = 0; side < 4 && changed[index]; ++side)
+        {
+            const auto found = byTile.find((compiled[index].tileY - kSideX[side]) * 64 + compiled[index].tileX - kSideZ[side]);
+            if (found != byTile.end())
+            {
+                refinish[found->second] = 1;
+            }
+        }
+    }
+    std::cout << "Surfaces: finishing " << std::count(refinish.begin(), refinish.end(), std::uint8_t{1}) << " tiles again\n";
+    JoinSurfaceTiles(compiled, &reached);
+    FinishJoinedTiles(compiled, &refinish);
+    DropUnreachedSlides(compiled, reached);
+    ReleaseSurfaceData(compiled);
     PrintSnapReport(options, compiled);
     PrintSurfaceSummary(compiled);
     PrintLiquidSummary(compiled, liquids);

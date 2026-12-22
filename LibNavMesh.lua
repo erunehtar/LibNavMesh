@@ -150,7 +150,8 @@ local SURFACE = {
     GROUND_MASK_BYTES = 33, -- Bytes of a ground mask: a sample mask, then the open sides of the cell's triangles.
     SAMPLE_MASK_BYTES = 32, -- Bytes of a sample mask: bit sampleX % 8 of byte sampleZ * 2 + floor(sampleX / 8).
     LAYER_CELL_BYTES = 10, -- Bytes of a layer cell: cell, first piece, piece count, first link (uint24) and link count.
-    LAYER_PIECE_BYTES = 2, -- Bytes of a layer piece: its mask number.
+    LAYER_PIECE_BYTES = 2, -- Bytes of a layer piece: its mask number in bits 0-13 and its movement class in bits 14-15, as uint16.
+    PIECE_CLASS_STEP = 64, -- Value of the movement class's lowest bit in a piece's high byte.
     LINK_GAP_BYTES = 6, -- Bytes of a link gap: cell, sample, source node, and side + target node * 8 as uint16.
     GROUND_LOOK_BACK = 1.5, -- Samples before the blocked part of a segment from which its walk looks for where the ground ends.
     GROUND_LOOK_AHEAD = 40, -- Most samples that search goes on over ground.
@@ -1412,14 +1413,16 @@ function Surface.ReadLink(tile, linkIndex)
     return source, direction, (packed - direction) / 8, sample
 end
 
---- Return a layer piece's mask.
+--- Return a layer piece's mask and how a player moves on it.
 --- @param tile LibNavMesh.CompiledTile Compiled tile.
 --- @param pieceIndex integer Zero-based index in layerPieces.
 --- @return integer? maskOffset Zero-based byte offset of its mask in layerMasks, or nil when it holds every sample of its cell.
+--- @return integer code Triangle code of its movement: walked, or water the player swims in.
 function Surface.GetPiece(tile, pieceIndex)
     local maskLow, maskHigh = byte(tile.layerPieces, pieceIndex * SURFACE.LAYER_PIECE_BYTES + 1, pieceIndex * SURFACE.LAYER_PIECE_BYTES + 2)
-    local maskNumber = maskLow + maskHigh * 256
-    return maskNumber > 0 and (maskNumber - 1) * SURFACE.SAMPLE_MASK_BYTES or nil
+    local classBits = maskHigh % SURFACE.PIECE_CLASS_STEP
+    local maskNumber = maskLow + classBits * 256
+    return maskNumber > 0 and (maskNumber - 1) * SURFACE.SAMPLE_MASK_BYTES or nil, TRIANGLE_WALKABLE + (maskHigh - classBits) / SURFACE.PIECE_CLASS_STEP
 end
 
 --- Test whether a layer piece holds a sample of its cell.
@@ -2410,9 +2413,18 @@ local function GetSearchLeaf(context, leafKey)
         return leaf
     end
 
-    -- A layer piece is walkable by its slope, and it is never water; its key comes only from a link or an endpoint.
+    -- A layer piece is walkable by its slope, at the pace of its movement class; its key comes only from a link or an endpoint.
     if leafKey >= SURFACE.PIECE_LEAF_BASE then
-        leaf = { Surface.GetLeafCluster(leafKey), context.paces[TRIANGLE_WALKABLE], false, 0 }
+        local tileIndex, cellX, cellZ, node = Surface.DecodeLeafKey(leafKey)
+        local pieceTile = context.tiles[tileIndex]
+        local code = TRIANGLE_WALKABLE
+        if pieceTile then
+            local _, layerNumber = Surface.GetCellSurface(pieceTile, cellX, cellZ)
+            if layerNumber > 0 then
+                _, code = Surface.GetPiece(pieceTile, Surface.ReadLayerCell(pieceTile, layerNumber) + node - SURFACE.NODE_BASE)
+            end
+        end
+        leaf = { Surface.GetLeafCluster(leafKey), context.paces[code], false, 0 }
         context.leaves[leafKey] = leaf
         return leaf
     end
@@ -4139,12 +4151,14 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
     local nextZ, stepZ, spanZ = huge, slopeZ > 0 and 1 or -1, slopeZ > 0 and 1 / slopeZ or slopeZ < 0 and -1 / slopeZ or 0
 
     local pieceIndex = nil --- @type integer? Piece walked on, as an index among its tile's pieces.
+    local pieceCode --- @type integer Triangle code of the piece's movement.
     local travel = context.travel
     local runs, runCount = context.groundRuns, 0 -- Start and end of each run on the ground, as fractions of the segment.
+    local pieceStarts, pieceStartCount = context.pieceStarts, 0 -- Where each piece walked on starts, as a fraction of the segment, and its code.
 
     if not runs then
-        runs = {}
-        context.groundRuns = runs
+        runs, pieceStarts = {}, {}
+        context.groundRuns, context.pieceStarts = runs, pieceStarts
     end
 
     -- State of the cell walked through, read when the walk enters it rather than at every sample.
@@ -4170,7 +4184,9 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
         end
         localX = sample % cellSide
         localZ = (sample - localX) / cellSide
-        pieceMask, layerMasks = Surface.GetPiece(tile, pieceIndex) or false, tile.layerMasks
+        pieceMask, pieceCode = Surface.GetPiece(tile, pieceIndex)
+        pieceMask, layerMasks = pieceMask or false, tile.layerMasks
+        pieceStarts[1], pieceStarts[2], pieceStartCount = 0, pieceCode, 2
     end
     while true do
         if groundStart then
@@ -4267,7 +4283,9 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
                     if not pieceIndex then
                         return false
                     end
-                    pieceMask, layerMasks = Surface.GetPiece(tile, pieceIndex) or false, tile.layerMasks
+                    pieceMask, pieceCode = Surface.GetPiece(tile, pieceIndex)
+                    pieceMask, layerMasks = pieceMask or false, tile.layerMasks
+                    pieceStarts[pieceStartCount + 1], pieceStarts[pieceStartCount + 2], pieceStartCount = progress, pieceCode, pieceStartCount + 2
                     runs[runCount + 1], runs[runCount + 2], runCount = groundStart, progress, runCount + 2
                     groundStart = nil
                 elseif steps > SURFACE.GROUND_LOOK_AHEAD then
@@ -4295,7 +4313,9 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
                     if not pieceIndex then
                         return false
                     end
-                    pieceMask, layerMasks = Surface.GetPiece(tile, pieceIndex) or false, tile.layerMasks
+                    pieceMask, pieceCode = Surface.GetPiece(tile, pieceIndex)
+                    pieceMask, layerMasks = pieceMask or false, tile.layerMasks
+                    pieceStarts[pieceStartCount + 1], pieceStarts[pieceStartCount + 2], pieceStartCount = progress, pieceCode, pieceStartCount + 2
                 end
             end
         end
@@ -4311,16 +4331,22 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
     if surface ~= endSurface and surface ~= otherEndSurface then
         return false
     end
-    -- Each run on the ground is checked as any segment on it; the layer pieces between them hold no water.
-    local cost, reached = 0, 0
+    -- Each run on the ground is checked as any segment on it; between them, each piece is costed by its movement class.
+    local cost, reached, nextStart, code = 0, 0, 1, TRIANGLE_WALKABLE
+    local paces = context.paces
     runs[runCount + 1], runs[runCount + 2] = 1, 1
     for index = 1, runCount + 1, 2 do
         local from, to = runs[index], runs[index + 1]
-        if from > reached then
-            cost = cost + (from - reached) * length * context.paces[TRIANGLE_WALKABLE]
-            if travel then
-                Surface.AddTravel(travel, TRIANGLE_WALKABLE, (from - reached) * length)
+        while from > reached do
+            while nextStart < pieceStartCount and pieceStarts[nextStart] <= reached do
+                code, nextStart = pieceStarts[nextStart + 1], nextStart + 2
             end
+            local stop = nextStart < pieceStartCount and pieceStarts[nextStart] < from and pieceStarts[nextStart] or from
+            cost = cost + (stop - reached) * length * paces[code]
+            if travel then
+                Surface.AddTravel(travel, code, (stop - reached) * length)
+            end
+            reached = stop
         end
         reached = to
         local walkable, runCost = IsSegmentWalkable(context, startX + from * deltaX, startY + from * deltaY, startX + to * deltaX, startY + to * deltaY)

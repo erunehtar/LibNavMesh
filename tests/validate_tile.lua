@@ -144,8 +144,9 @@ for record = 0, extendedRecords - 1 do
             assert(firstPiece == nextPiece and firstLink == nextLink, "layer pieces or links not consecutive")
             assert(pieceCount > 0 or linkCount > 0, "empty layer cell")
             for piece = firstPiece, firstPiece + pieceCount - 1 do
-                local mask = u16(layerPieces, piece * 2)
-                assert(mask <= #layerMasks / 32, "invalid layer piece")
+                local value = u16(layerPieces, piece * 2)
+                local mask, moveClass = value % 16384, math.floor(value / 16384)
+                assert(mask <= #layerMasks / 32 and moveClass <= 1, "invalid layer piece")
             end
             cellPieces[cell] = { firstPiece, pieceCount }
             local cellLinks = {}
@@ -202,7 +203,7 @@ do
         end
         local pieces = cellPieces[cell]
         assert(node - 4 < pieces[2], "a link gap names no piece")
-        local mask = u16(layerPieces, (pieces[1] + node - 4) * 2)
+        local mask = u16(layerPieces, (pieces[1] + node - 4) * 2) % 16384
         return mask == 0 or math.floor(string.byte(layerMasks, (mask - 1) * 32 + math.floor(sample / 8) + 1) / 2 ^ (sample % 8)) % 2 == 1
     end
     local lastCell = 0

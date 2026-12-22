@@ -39,7 +39,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Layer piece**: the connected floors away from terrain level within one cell, such as a piece of a bridge deck. Each has its own mask and is a leaf of its own.
 - **Layer link**: a stored connection between a layer piece and a neighboring piece or ground triangle, with the sample where the search crosses it.
 - **Link gap**: a pair of neighboring samples where two linked surfaces are a step too high apart, so that a segment cannot step across there.
-- **Sealed ground**: terrain enclosed by placed objects, which no walk from open ground reaches. The compiler drops it.
+- **Unreachable ground**: ground and layer pieces that no walk or slide from a flight point reaches, such as terrain buried under a city, mountain ranges and the ocean floor. The compiler drops it.
 - **Swim floor**: the height of a swimmer's feet, the water's surface minus the swim depth. It replaces the bed as the ground of water deep enough to swim in.
 - **Deep water**: water where the player fatigues, as the client's data marks it.
 

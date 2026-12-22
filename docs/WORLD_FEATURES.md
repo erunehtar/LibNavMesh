@@ -4,13 +4,13 @@ How the compiled data models the parts of the world beyond bare terrain: placed 
 
 ## Order
 
-1. **Walkable surfaces**: done 2026-12-14.
-2. **Costs in time, and liquids**: done 2026-12-15.
+1. **Walkable surfaces**: done.
+2. **Costs in time, and liquids**: done.
 3. **[Off-mesh links](#step-3-off-mesh-links)**: flight paths first, then portals and the hearthstone. Not started.
 
 [Jumps and drops](#jumps-and-drops) are not numbered: they build on steps 1 and 2 and can come before or after step 3.
 
-Correctness comes first and search speed is tuned afterward (user, 2026-12-14). Every change is measured before and after on the four axes of [AGENTS.md](../AGENTS.md#performance-measurements), with the disk and memory cost recorded in the [field budget](NAVMESH_COMPILER.md#field-budget). Agents do not bump the schema, LibStub or TOC versions; nothing has been released, so the format changes in place at schema version 1 and the user decides when that ends.
+Correctness comes first and search speed is tuned afterward. Every change is measured before and after on the four axes of [AGENTS.md](../AGENTS.md#performance-measurements), with the disk and memory cost recorded in the [field budget](NAVMESH_COMPILER.md#field-budget). Agents do not bump the schema, LibStub or TOC versions; nothing has been released, so the format changes in place at schema version 1 and the user decides when that ends.
 
 ## Step 1: Walkable Surfaces
 
@@ -38,19 +38,23 @@ The shortest route touches every corner it turns, and at exactly the player's ra
 - **Tile borders are left alone,** so that tiles still join the same, and a route may pass closer to an object there.
 - **Connections are checked in the encoding too.** It holds one piece of ground per triangle and nothing through the corner of a cell, so a line of samples can connect on the raster but not in the data. The compiler encodes each tile without and with the clearance, and where two triangles or pieces that connected no longer do within a few steps, the cells between them keep all their floors. That is about 37 cells per tile on Azeroth.
 
-### Sealed Ground
+### Unreachable Ground
 
-The terrain runs on under placed models, so a model with walls and a deck, such as the Blackrock Mountain ramp, encloses terrain that has headroom everywhere. Decided by the user (2026-12-14), the compiler drops such ground:
+The terrain runs on under placed models and whole cities, and much of a map is scenery no player reaches: mountain ranges, the ocean floor, roofs and the tops of walls. Open sky does not mark reachable ground, since players cannot fly and many unreachable places are open to the sky. The compiler keeps only the floors a player can reach. It starts from places known to be reachable and follows the moves the runtime allows:
 
-- **Terrain-level floors join within step height too.** Slopes up to about 77° stay joined at the raster's step; a buried cliff does not, so it no longer connects a sealed pocket to open ground.
-- **Open ground seeds reachability:** the ground of a column without collision at any height. Ground and layer pieces that no step-height path joins to open ground, across tile seams, are dropped. Interiors reached through doors or stairs, such as Karazhan and the Undercity, stay.
-- **Two passes.** A tile drops its unseeded components that stay inside it; the tiles holding one that reaches a border but that no tile's open ground reaches are then compiled again with those components named.
+- **Flight points seed reachability.** Each flight master's flight point, a `TaxiNodes` row with the Alliance or Horde bit in `Flags`, seeds the walkable floor nearest to it in its column, within step height. Every one lies within 0.61 yd of a floor, and the compiler reports any that has none. Nodes without either bit are transport markers, quest-path waypoints and unused nodes, and some lie on unreachable ground (`Generic, World target` is on the terrain buried under Stormwind), so they do not seed. A map without flight masters, such as map 2991 or an instance, is seeded by open ground instead: the ground of a column without collision at any height.
+- **Walking joins floors both ways** within step height, inside tiles and across their seams. Steep terrain, 50° or more, joins nothing: nobody walks on it. It stays unless it touches only dropped ground, such as steep terrain sealed under a ramp, where a bare steep sample would keep the ramp from covering a [buried cliff](#buried-cliffs) and cut the ramp off from the ground above.
+- **Slides lead one way,** from the floors at a stored [slide](#slides)'s mouth to those where it lands, whatever fall limit a query uses.
+- **Links are not modeled yet** (boats, zeppelins, elevators, portals), so ground that only a link reaches is dropped. The top of Teldrassil, reached only by the portal from Rut'theran Village, is dropped for now.
+- **Everything the flood misses is dropped,** ground and layer pieces alike. Interiors reached through doors or stairs, such as Karazhan and the Undercity, stay. The terrain buried under city streets is dropped.
 
-A roofed pocket that a player could only drop into is dropped too, since no walk leads out. The compiler counts those beside a kept floor with room to fall: 13,174 on Azeroth, 55,388 on Kalimdor, 2,140 on map 2991. Among the largest are those behind the walls west of Stormwind and behind the Greymane Wall. Routes into them wait for [Jumps and Drops](#jumps-and-drops).
+Compared with seeding from open sky, this drops about 9.3 million yd² more on Azeroth and 14.0 million on Kalimdor, two thirds of it in regions under 10,000 yd². The large regions were checked in game: on Azeroth the ocean, Gilneas, the range between Tirisfal and Silverpine and other mountain ranges; on Kalimdor the land around Razorfen Kraul, the range between Orgrimmar and Azshara, the Azshara bowl and other mountains. All of them are unreachable.
+
+A roofed pocket that a player could only drop into is dropped too, since no walk leads out. The compiler counts those beside a kept floor with room to fall: 17,692 on Azeroth, 33,906 on Kalimdor, 798 on map 2991. Routes into them wait for [Jumps and Drops](#jumps-and-drops).
 
 ### Slides
 
-Ground of 50 degrees or more cannot be walked in any direction. A player who steps onto it [slides](PLAYER_MOVEMENT.md#sliding) down the steepest line, without control, and the whole way is one fall. The search once walked down and across such ground as if it were gentle, so routes led over deadly cliffs. Now steep ground is absent from the data, and the useful ways down it are stored as one-way slides with the height of the fall. Decided by the user (2026-12-18): the data keeps every fall a player can survive, and each query chooses its limit.
+Ground of 50 degrees or more cannot be walked in any direction. A player who steps onto it [slides](PLAYER_MOVEMENT.md#sliding) down the steepest line, without control, and the whole way is one fall. The search once walked down and across such ground as if it were gentle, so routes led over deadly cliffs. Now steep ground is absent from the data, and the useful ways down it are stored as one-way slides with the height of the fall. The data keeps every fall a player can survive, and each query chooses its limit.
 
 - **Tracing.** From every edge where gentle ground meets a steep triangle that falls away from it, the compiler follows the steepest line down the terrain, in steps of 0.05 yd, to the first gentle ground. It does so from five points along the edge, since a player does not leave it at an exact spot, and keeps the slide only if all five land within 5 yd of the middle one. The largest of the five drops counts.
 - **Refused** are slides that drop 82 yd or more, which nobody survives, that meet an obstacle or a hole in the terrain, or that get stuck in a steep pit.
@@ -69,7 +73,7 @@ Ground of 50 degrees or more cannot be walked in any direction. A player who ste
 
 A position has no height, so an endpoint stands on the ground even where only a floor above it can be reached, such as the ramp to Blackrock Mountain's doorway at worldX −7802.3, worldY −1133.7, over a ledge no route reaches. When the first floors have no route, `Surface.SearchOtherFloors` searches again on the other layer pieces under each endpoint, bottom up, and returns the first route. Where the ground and a floor above it are both reachable, an endpoint means the ground. Over 36,000 random queries this found 134 more routes and lost none; only queries that fail at first take longer.
 
-Endpoints once took an optional height and tiles stored each layer piece's. It was removed on 2026-12-16: the client gives addons no height to pass, so nothing could use it.
+Endpoints once took an optional height and tiles stored each layer piece's. It was removed: the client gives addons no height to pass, so nothing could use it.
 
 ### Buried Cliffs
 
@@ -85,7 +89,7 @@ This recodes 1,788 triangles on Azeroth, 2,197 on Kalimdor and 46 on map 2991. N
 
 Places to check after a change to the surfaces:
 
-- **Blackrock Mountain.** The stormwind-blackrock destination (worldX −7952.6, worldY −1139.6) is on the ramp into the mountain (WMO `md_cavetunnel01`), 8.3 yd above sealed ground. The ramp joins the terrain at its foot, near −7959.9, −1157.7.
+- **Blackrock Mountain.** The stormwind-blackrock destination (worldX −7952.6, worldY −1139.6) is on the ramp into the mountain (WMO `md_cavetunnel01`), 8.3 yd above the terrain sealed under it. The ramp joins the terrain at its foot, near −7959.9, −1157.7.
 - **Burning Steppes lavabridge** (M2, worldX −8507, worldY −2560). The deck, about 2.3 yd above the ground, is joined to the road at both ends.
 - **Redridge road doorway** (worldX −8545, worldY −2560). About 10 yd wide, with low rubble that counts as ground at a 1.15 yd step height.
 - **Thandol Span and Dun Algaz.** The plaguelands-stranglethorn route crosses both; neither is passable on terrain alone.
@@ -98,8 +102,6 @@ Places to check after a change to the surfaces:
 
 ### Step 2 Decisions
 
-Decided by the user (2026-12-14 and 2026-12-15):
-
 - **Time is the only cost.** Distance as a second criterion would need a second set of cluster edges.
 - **Speeds are per query; the data holds none.** Run and swim speed vary per character and moment, and effects change one without the other. Tiles store lengths per class, walked, swum and in deep water, which the search converts with the query's speeds. Inside a cluster with water the cheapest path depends on the ratio of the speeds, so the compiler keeps every path that is cheapest at some ratio.
 - **Deep water is swimmable, at a penalty of 4 by default,** so routes avoid fatigue unless nothing else comes close. A penalty does not make a route survivable, so a route reports its longest stretch of deep water.
@@ -109,13 +111,14 @@ Decided by the user (2026-12-14 and 2026-12-15):
 ### Inputs Found
 
 - **`liquid_<Y>_<X>.json`** holds per chunk its liquid instances: a `liquidType`, an extent `bitmap` over 8×8 cells, `minHeightLevel` and `maxHeightLevel`, and 9×9 `height` and `depth` vertex data where heights vary. `terrainChunkPosition` gives the worldX and worldY of the chunk's high corner; chunks, bitmap rows and vertex rows run from the high corner, rows along worldX and columns along worldY, lowest bit first. An empty bitmap covers the whole chunk, and heights that are all 0 mean a flat surface at `minHeightLevel`. A liquid cell covers exactly one fine cell.
-- **Deep water** is each chunk's `deep` mask, one bit per cell. A liquid chunk without an attribute block, which the exporter writes as the number 0, is deep throughout, so deep water is all the open ocean beyond an edge, not a line. The bits mark fatigue: off Westfall the bar started and refilled within half a second of the compiled edge (checked in game, 2026-12-15). Map 2991 has none.
-- **Water or hazard.** A liquid type whose `LiquidType` name contains `Magma` or `Lava`, or that has a `SpellID`, is a blocking hazard; every other type is water (user, 2026-12-15). No other column tells them apart: lava, the Un'Goro tar pits and Felwood's fel liquids share their sound bank and material, yet the last two are harmless. The only row with a spell is Naxxramas slime, and terrain holds no slime. The compiler prints each type a map uses with its class, so a new type shows in the build log.
-- **WMO liquids are not exported,** such as the Undercity's canals and Ironforge's lava, so routes do not know them. The only terrain lava on Azeroth is in tiles 33_44, 33_46, 34_46 and 35_47.
+- **Deep water** is each chunk's `deep` mask, one bit per cell. A liquid chunk without an attribute block, which the exporter writes as the number 0, is deep throughout, so deep water is all the open ocean beyond an edge, not a line. The bits mark fatigue: off Westfall the bar started and refilled within half a second of the compiled edge (checked in game). Map 2991 has none.
+- **Water or hazard.** A liquid type whose `LiquidType` name contains `Magma` or `Lava`, or that has a `SpellID`, is a blocking hazard; every other type is water. No other column tells them apart: lava, the Un'Goro tar pits and Felwood's fel liquids share their sound bank and material, yet the last two are harmless. The only row with a spell is Naxxramas slime, and terrain holds no slime. The compiler prints each type a map uses with its class, so a new type shows in the build log.
+- **WMO liquids** come in a `<wmo>_set<sets>.liquid.json` beside each WMO that has any (see [EXPORTED_ASSETS.md](EXPORTED_ASSETS.md#wmo-liquid-json-liquidjson)): per group a `LiquidType` ID and a grid of tiles with corner heights in the WMO's own frame, placed with the WMO. They hold Stormwind's canals, the Undercity's slime, Ironforge's and Blackrock's magma and the water of caves and dungeons. They are classed by the same rule as terrain liquid; `WMO Slime` has no spell, so it is water. They have no deep mask, so they are never deep. The only terrain lava on Azeroth is in tiles 33_44, 33_46, 34_46 and 35_47.
 
 ### Water in the Data
 
 - **Swim floor.** Water at least 1.52 yd deep becomes a floor at the height of a swimmer's feet, the surface minus the swim depth, and replaces the bed. It meets the bed exactly where swimming starts, so the step, headroom and radius rules hold for a swimmer unchanged, and open water needs no layer. Floors between the bed and the surface are dropped, since water is one flat surface that runs through any building it reaches; those more than a step below the bed, such as a cave under a lake, stay. Where the liquid data leaves a cell out, it holds no water.
+- **WMO liquid** applies the same rules to the floor under it, its bed. Over the terrain, with no walkable collision more than a step above the terrain below its surface, it joins the terrain's liquid, and the higher surface wins where both cover a sample. Over a floor of placed collision, the bed is the highest walkable floor under the surface: deep enough water adds a swim floor there as a layer piece, and floors from a step below the bed up to the swimmer, or up to a hazard's surface, are dropped. A piece is swum when most of its samples are on such a swim floor, on a tie too. A swim floor alone does not make its column count as collision, so open water still seeds the reachable ground.
 - **Classes.** A triangle takes the class most of its walkable samples have. A block of cells wholly of one water class merges whatever its bed.
 - **Gaps and hazards.** Samples where water ends more than step height above its neighbor, as at a waterfall, are masked out, as are samples under a hazard.
 - **Entrances** of the cluster graph join only border portals with the same classes on both sides. Edges are searched at run-to-swim ratios of 0.75, 1.48 and 3.0 and deep water penalties of 1.5, 4 and 10.
@@ -134,7 +137,7 @@ Not solved: smoothing drops waypoints and pulls corners toward a shorter route, 
 
 ### Lava and Slime
 
-Lava is compiled as blocking (decided 2026-12-13). Making it a choice per query would cost nothing in the triangle codes, but the cluster graph is computed under one assumption: it would need a second set of edges and hub masks for the clusters that hold lava. Worth it only if few clusters do.
+Lava is compiled as blocking. Making it a choice per query would cost nothing in the triangle codes, but the cluster graph is computed under one assumption: it would need a second set of edges and hub masks for the clusters that hold lava. Worth it only if few clusters do.
 
 ## Jumps and Drops
 
