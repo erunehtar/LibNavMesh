@@ -41,16 +41,6 @@ Work held for later, one section per item, written so it can be picked up withou
 - **Before starting:** explain the slower routes before changing code. Count pulling tight's tests on corners at entrance crossings against the rest, with `profile.lua`-style counts, to size what this could save.
 - **Done when:** no random set has routes over 1% slower that are not explained, the routes are judged in game, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
 
-### Allocate less per query
-
-- **Area:** runtime, the leaf and portal tables of `SearchContext` in [LibNavMesh.lua](../LibNavMesh.lua).
-- **Goal:** less garbage collection in game, where a query is about 1.85 times slower than on the desktop.
-- **Current behavior:** a query allocates 4.4, 4.4 and 14.3 MiB on the benchmark routes. Each leaf the search touches gets a table, `{ cluster, pace, false, 0 }` from `GetSearchLeaf`, 18,000 to 65,000 per query, and `portalX`, `portalY` and `portalB` take an entry per portal the portal searches see; the cluster search keeps entrance midpoints on the cached cluster blocks, except for links, slides and entrances whose tiles are not both loaded. The heap arrays are made again for each search of a query.
-- **Idea:** pack a leaf into one number in `context.leaves` (first portal, count and pace class; the cluster comes from the key), keep portal midpoints in arrays parallel to `portalList`, and reuse the heap arrays across the searches of one query.
-- **Risks:** the packing must fit Lua 5.1 doubles exactly, and unpacking must stay off C calls on the node search's hot path.
-- **Before starting:** count allocation per structure with `profile.lua` to rank them.
-- **Done when:** routes are byte-identical on `quality.lua`, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after, with whether the in-game to desktop ratio improves.
-
 ### Move where routes enter and leave water
 
 - **Area:** runtime smoothing and pulling tight in [LibNavMesh.lua](../LibNavMesh.lua); possibly the compiler's straightening.
