@@ -357,3 +357,20 @@ A cleanup of table reads outside the node search, which already had none. The se
 - **Search speed is unchanged,** within the rounds' noise: 0.9, 0.0 and 0.2% faster on the desktop, and 0.5 and 1.1% slower and 0.5% faster in game, within the spread between game sessions. The reads removed are few next to a query's work, and the layer-piece walk's seven reads up front on every call do not show as a cost.
 - **Allocation, footprint and disk are unchanged.**
 - **Routes are unchanged:** `compare_libraries.lua` prints byte-identical waypoints before and after on stormwind-blackrock, and the other two routes keep their point counts.
+
+## Lighter Pulling Tight (2026-12-23)
+
+Stage 3 of the work on search speed, second step: [pulling tight](PATH_SEARCH.md#smoothing-and-verification) allocates less and splits corners more coarsely. By `profile.lua`, pulling tight took 39 to 46% of a query's instructions, and splitting corners 14 to 19% of that, although only 2, 6 and 22 of 62, 120 and 314 splits were kept. The places tried while pulling or splitting a corner now reuse their route points instead of allocating new ones, and a split places its two corners to within 0.5 yd instead of 0.05 yd, as the next pass pulls a kept split's corners tight anyway. Settling the first pass to 0.5 yd as well took 14 to 30% more instructions for pulling tight and was dropped (see [Tried and Rejected](PATH_SEARCH_OPTIMIZATION.md#tried-and-rejected)). The data is unchanged. Desktop Lua 5.1; each time is the median of the medians of eight alternating rounds of `measure.lua`, with the range in parentheses. In game, each time is the median of 12 synchronous calls with the [macro](#in-game-reference-2026-12-18), and the footprint is the addon's memory after a fresh load; the figures before are those of [Function-Local Aliases](#function-local-aliases-2026-12-23):
+
+| Axis | Before | Lighter pulling tight | Before in game | Lighter pulling tight in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 64 and 64 points | 167.5 ms (166 to 169), 7.24 MiB | 163.5 ms (162 to 165), 6.38 MiB | 302 ms (slowest 320) | 295 ms (slowest 310) |
+| stratholme-thandol, 165 and 164 points | 204.5 ms (204 to 205), 8.31 MiB | 197 ms (196 to 198), 6.60 MiB | 375 ms (slowest 395) | 366 ms (slowest 379) |
+| plaguelands-stranglethorn, 392 and 390 points | 726.5 ms (721 to 735), 30.96 MiB | 704 ms (699 to 707), 26.74 MiB | 1,317 ms (slowest 1,366) | 1,258 ms (slowest 1,341) |
+| Initial footprint, Azeroth | 83.0 MiB | 83.0 MiB | 178 MiB, all three | 178 MiB, all three |
+| Disk, all data | 73.49 MiB | 73.49 MiB | | |
+
+- **Searches are 2 to 5% faster:** 2.4, 3.7 and 3.1% on the desktop, and 2.3, 2.4 and 4.5% in game. By `profile.lua`, a query takes 2.7 to 3.1% fewer instructions, all from the coarser split; reusing route points saves allocation but not instructions.
+- **Allocation is 12 to 21% lower:** pulling tight allocates 0.13, 0.22 and 0.48 MiB instead of 0.99, 1.92 and 4.69 MiB.
+- **Footprint and disk are unchanged.**
+- **Routes barely change.** Reusing route points alone leaves all 12,770 routes of `quality.lua` byte-identical. With the coarser split, no route is lost or gained, the total travel time is 1.0000 of before on every set, and the worst route is 1.011 of its time before, a 9.7 s random one on Azeroth that takes 0.1 s longer; 0.2 to 0.3% fewer waypoints remain, and small kinks rise by one on 2991 and on the Kalimdor random set. Judged in game, the routes look the same.

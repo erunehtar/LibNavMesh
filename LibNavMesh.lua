@@ -302,6 +302,7 @@ local PATH_PULL = { -- Moving the corners of a route to where it is shortest.
     TOLERANCE = 0.05, -- Yards within which a corner's place is settled.
     LEAST_GAIN = 0.0001, -- Seconds a move must save.
     SPLIT_GAIN = 0.05, -- Seconds splitting a corner in two must save, as it adds a waypoint.
+    SPLIT_TOLERANCE = 0.5, -- Yards within which the two corners of a split are placed; most splits are not kept, and the next pass pulls those that are tight.
     MAX_PASSES = 12, -- Most times the corners of a route are gone through.
 }
 
@@ -2371,6 +2372,9 @@ end
 --- @field segmentEnds table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint>? End of the last walkable segment tested from each route point.
 --- @field segmentCosts table<LibNavMesh.RoutePoint, number>? Cost of that segment, in seconds.
 --- @field groundRuns number[]? Scratch of the mixed segment walk: start and end of each run on the ground, as fractions of the segment.
+--- @field pullCorners LibNavMesh.RoutePoint[]? Scratch of pulling a corner: the corners tried at a place, reused from one place to the next.
+--- @field splitBefores LibNavMesh.RoutePoint[]? Scratch of splitting a corner: the first corners tried, reused likewise.
+--- @field splitAfters LibNavMesh.RoutePoint[]? Scratch of splitting a corner: the second corners tried, reused likewise.
 --- @field crossings table<integer, table> Where a route crosses each portal and the samples on its two sides, by portal key.
 --- @field portalList integer[] Portal keys of every enumerated leaf, each leaf's portals contiguous.
 --- @field portalListSide integer[] Leaf side (1 to 3) holding each portal of portalList.
@@ -4875,25 +4879,33 @@ function Surface.IsNear(a, b)
     return deltaX * deltaX + deltaY * deltaY < PATH_PULL.TOLERANCE * PATH_PULL.TOLERANCE
 end
 
---- List the corners a route could have at a position, one on each surface that holds it.
+--- List the corners a route could have at a position, one on each surface that holds it. The route points already in the list are
+--- reused, so a caller that keeps a corner passes a new list.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param worldX number Position on the vertical-on-map axis.
 --- @param worldY number Position on the horizontal-on-map axis.
---- @return LibNavMesh.RoutePoint[] corners The corners; none where nothing can be walked on.
-function Surface.ListCorners(context, worldX, worldY)
-    local corners = {}
+--- @param corners LibNavMesh.RoutePoint[] List to fill from its start; entries past the count are left over from before.
+--- @return integer count Number of corners; none where nothing can be walked on.
+function Surface.ListCorners(context, worldX, worldY, corners)
     local tile = GetTileAtWorldPosition(context.tiles, worldX, worldY)
     if not tile then
-        return corners
+        return 0
     end
     local x, z = (worldY - tile.originX) / SURFACE.STEP, (worldX - tile.originZ) / SURFACE.STEP
     local tileIndex, cellX, cellZ, sample
     tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(context.tiles, tile.tileY, tile.tileX, x - x % 1, z - z % 1)
     if not tile then
-        return corners
+        return 0
     end
+    local count = 0
     if Surface.GroundHas(tile, cellX, cellZ, sample) then
-        corners[1] = { worldX = worldX, worldY = worldY, inSurface = 0, outSurface = 0 }
+        count = 1
+        local corner = corners[1]
+        if corner then
+            corner.worldX, corner.worldY, corner.inSurface, corner.outSurface = worldX, worldY, 0, 0
+        else
+            corners[1] = { worldX = worldX, worldY = worldY, inSurface = 0, outSurface = 0 }
+        end
     end
     local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
     if layerNumber > 0 then
@@ -4901,11 +4913,17 @@ function Surface.ListCorners(context, worldX, worldY)
         for piece = 0, pieceCount - 1 do
             if Surface.PieceHas(tile, firstPiece + piece, sample) then
                 local surface = Surface.GetNodeLeafKey(tileIndex, cellX, cellZ, SURFACE.NODE_BASE + piece)
-                corners[#corners + 1] = { worldX = worldX, worldY = worldY, inSurface = surface, outSurface = surface }
+                count = count + 1
+                local corner = corners[count]
+                if corner then
+                    corner.worldX, corner.worldY, corner.inSurface, corner.outSurface = worldX, worldY, surface, surface
+                else
+                    corners[count] = { worldX = worldX, worldY = worldY, inSurface = surface, outSurface = surface }
+                end
             end
         end
     end
-    return corners
+    return count
 end
 
 --- Find the fastest corner at a position between two waypoints.
@@ -4919,8 +4937,8 @@ end
 --- @return number cost Cost of the two legs, or the limit.
 function Surface.TryCorner(context, from, to, worldX, worldY, limit)
     local corner, best = nil, limit
-    local corners = Surface.ListCorners(context, worldX, worldY)
-    for index = 1, #corners do
+    local corners = {} -- New, as the corner returned joins the route.
+    for index = 1, Surface.ListCorners(context, worldX, worldY, corners) do
         local walkable, cost = Surface.IsRouteSegmentWalkable(context, from, corners[index])
         if walkable and cost < best then
             local onward, onwardCost = Surface.IsRouteSegmentWalkable(context, corners[index], to)
@@ -4956,6 +4974,8 @@ function Surface.PullCorner(context, from, corner, to, forward, cost, goal, near
     local otherX, otherY = anchor.worldX - startX, anchor.worldY - startY
     local sine = (deltaX * otherY - deltaY * otherX) / (length * sqrt(otherX * otherX + otherY * otherY))
     local tolerance = PATH_PULL.TOLERANCE / (sine < 0 and -sine or sine)
+    local corners = context.pullCorners or {} -- Reused across places tried, as probes allocated most of what pulling tight did.
+    context.pullCorners = corners
     while high - low > tolerance do
         local distance = low + step
         if distance >= high then
@@ -4970,10 +4990,13 @@ function Surface.PullCorner(context, from, corner, to, forward, cost, goal, near
                 pulled, pulledCost, works = moved, movedCost, true
             end
         else
-            -- What blocks the new line is mostly near the corner, so walk it from there.
-            local corners = Surface.ListCorners(context, worldX, worldY)
-            for index = 1, #corners do
-                works = works or Surface.IsRouteSegmentWalkable(context, corners[index], anchor)
+            -- What blocks the new line is mostly near the corner, so walk it from there. A reused corner moves, so the segment cache
+            -- must forget it.
+            for index = 1, Surface.ListCorners(context, worldX, worldY, corners) do
+                if not works then
+                    works = Surface.IsRouteSegmentWalkable(context, corners[index], anchor)
+                    context.segmentEnds[corners[index]] = nil
+                end
             end
         end
         if works then
@@ -5006,18 +5029,29 @@ function Surface.SplitCorner(context, from, corner, to, cost, goal)
     local x, y = corner.worldX, corner.worldY
     local inX, inY, outX, outY = from.worldX - x, from.worldY - y, to.worldX - x, to.worldY - y
     local inLength, outLength = sqrt(inX * inX + inY * inY), sqrt(outX * outX + outY * outY)
-    local first, second
+    -- The corners tried are reused across places, as most cuts are not kept; the best is copied out when found.
+    local befores, afters = context.splitBefores or {}, context.splitAfters or {}
+    context.splitBefores, context.splitAfters = befores, afters
+    local firstX, firstY, firstSurface, secondX, secondY, secondSurface, costCut
     local low, high = 0, inLength < outLength and inLength or outLength
-    while high - low > PATH_PULL.TOLERANCE do
+    while high - low > PATH_PULL.SPLIT_TOLERANCE do
         local distance = (low + high) / 2
         Surface.YieldWhilePulling(context, corner, goal)
-        local befores = Surface.ListCorners(context, x + inX * distance / inLength, y + inY * distance / inLength)
-        local afters = Surface.ListCorners(context, x + outX * distance / outLength, y + outY * distance / outLength)
+        local beforeCount = Surface.ListCorners(context, x + inX * distance / inLength, y + inY * distance / inLength, befores)
+        local afterCount = Surface.ListCorners(context, x + outX * distance / outLength, y + outY * distance / outLength, afters)
         local works = false
-        for beforeIndex = 1, #befores do
-            for afterIndex = 1, #afters do
-                if not works and Surface.IsRouteSegmentWalkable(context, befores[beforeIndex], afters[afterIndex]) then
-                    first, second, works = befores[beforeIndex], afters[afterIndex], true
+        for beforeIndex = 1, beforeCount do
+            local before = befores[beforeIndex]
+            for afterIndex = 1, afterCount do
+                if not works then
+                    local after = afters[afterIndex]
+                    local walkable, cutCost = Surface.IsRouteSegmentWalkable(context, before, after)
+                    context.segmentEnds[before] = nil -- The reused corner moves, so the segment cache must forget it.
+                    if walkable then
+                        firstX, firstY, firstSurface, secondX, secondY, secondSurface = before.worldX, before.worldY, before.outSurface, after.worldX,
+                            after.worldY, after.inSurface
+                        costCut, works = cutCost, true
+                    end
                 end
             end
         end
@@ -5027,13 +5061,15 @@ function Surface.SplitCorner(context, from, corner, to, cost, goal)
             high = distance
         end
     end
-    if not first then
+    if not firstX then
         return nil
     end
+    local first = { worldX = firstX, worldY = firstY, inSurface = firstSurface, outSurface = firstSurface }
+    local second = { worldX = secondX, worldY = secondY, inSurface = secondSurface, outSurface = secondSurface }
     local walkableIn, costIn = Surface.IsRouteSegmentWalkable(context, from, first)
     local walkableOut, costOut = Surface.IsRouteSegmentWalkable(context, second, to)
-    local _, costCut = Surface.IsRouteSegmentWalkable(context, first, second)
     if walkableIn and walkableOut and costIn + costCut + costOut < cost - PATH_PULL.SPLIT_GAIN then
+        context.segmentEnds[first], context.segmentCosts[first] = second, costCut -- The cut was tested walkable, so the next pass need not test it again.
         return first, second
     end
     return nil

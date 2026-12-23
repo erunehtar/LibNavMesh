@@ -82,6 +82,8 @@ tools\lua51\bin\lua51.exe tools\benchmarks\quality.lua compare before.txt after.
 | Dropping the second smoothing pass | 24 to 32% fewer instructions, but 97 random routes on Azeroth over 1% slower, the worst 60%: pulling tight cannot move a route to the other side of an obstacle |
 | Running the second smoothing pass again after pulling tight | Never slower and up to 9% faster on 40 routes, but 28 to 39% more instructions |
 | A second smoothing pass looking 8 waypoints ahead | Some routes up to 29% slower |
+| Pulling tight coarse to fine: the first pass to 0.5 yd, later passes to 0.05 yd | 14 to 30% more instructions for pulling tight: later passes have more corners than the first, and each takes more steps to settle from 0.5 yd |
+| Placing a pulled corner from where its trial line was blocked | No new place to try: the blocked point lies on the line just tested, so the line from the anchor through it is the same line |
 | Moving each entrance crossing to the best point of its entrance (kept for later) | Fixes routes that pass a representative portal, such as one going 25 yd past its goal; total time 0.05% less, but 11 to 23 routes per random set over 1% slower, and the second smoothing pass is still needed |
 
 ## Idea Backlog
