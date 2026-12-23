@@ -86,22 +86,6 @@ tools\lua51\bin\lua51.exe tools\benchmarks\quality.lua compare before.txt after.
 | Placing a pulled corner from where its trial line was blocked | No new place to try: the blocked point lies on the line just tested, so the line from the anchor through it is the same line |
 | Moving each entrance crossing to the best point of its entrance (kept for later) | Fixes routes that pass a representative portal, such as one going 25 yd past its goal; total time 0.05% less, but 11 to 23 routes per random set over 1% slower, and the second smoothing pass is still needed |
 
-## Idea Backlog
+## Ideas
 
-Same routes:
-
-- Allocate less per query; leaf arrays and the `portalX`, `portalY` and `portalB` entries were most of what was left.
-
-Same quality if done carefully:
-
-- A landmark (ALT) heuristic for the cluster search. Landmark distances are admissible lower bounds, so taking the larger of them and the straight-line bound keeps the search optimal with fewer expansions. It is also what [off-mesh links](WORLD_FEATURES.md#step-3-off-mesh-links) need.
-- Precompute the routes of hops whose straight line is blocked, at a disk cost.
-- Move the points where a route enters and leaves water (see [Straightened Lengths](WORLD_FEATURES.md#straightened-lengths)).
-
-Trading quality for speed:
-
-- A second hierarchy level for very long routes; coarser abstraction gives worse coarse paths.
-
-Size:
-
-- Merge more terrain into larger convex regions; fewer fine records shrink `fineTriangles` and speed up portal searches.
+Ideas not yet tried are kept in the [backlog](BACKLOG.md), each with what to measure before starting.
