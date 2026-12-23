@@ -26,6 +26,7 @@ The technical documentation for working on LibNavMesh. The project has two halve
 - [PATH_SEARCH.md](PATH_SEARCH.md): how `FindPath` searches the data, from the portal graph and the cluster hierarchy to smoothing and verification.
 - [PATH_SEARCH_OPTIMIZATION.md](PATH_SEARCH_OPTIMIZATION.md): how to measure, the benchmark routes, and what has been tried.
 - [BENCHMARKS.md](BENCHMARKS.md): dated measurements of speed, memory and data size, oldest first, with what changed between them.
+- [BACKLOG.md](BACKLOG.md): the backlog, with enough detail on each item to pick it up later.
 
 ## Workflow
 
