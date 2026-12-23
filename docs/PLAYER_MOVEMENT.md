@@ -199,6 +199,14 @@ Skyborne have the racial Walk on Air, which acts like a slow fall; its effect on
 
 The caller of a query sets its limit with `maxFallHeight`: 13 yd by default, 30 for a character with Safe Fall or Feline Grace, more to accept damage. A fall must be shorter than the limit, never equal to it, as a margin for rounding. The library does not detect the perks, and does not add up the damage of several falls.
 
+### Falling into Water
+
+A fall that ends in water deep enough to swim in does no damage, whether the player jumped or slid. Water too shallow to swim in gives no protection: the fall counts as one onto land.
+
+How far a player sinks depends on the speed when hitting the water, and can be 0. A higher fall may therefore need deeper water.
+
+The compiler still counts a slide into water as any other fall. Slides end at the waterline, where a yard or two decides between swimming and hitting the ground, and the landing cannot be predicted that closely.
+
 ## Still to Measure
 
 - Jump height, at the Brackwell fence.
@@ -207,4 +215,4 @@ The caller of a query sets its limit with `maxFallHeight`: 13 yd by default, 30 
 - Whether a player jumping on land is also lifted onto ledges higher than the feet rise, as seems to happen from the water (see [Swimming](#swimming)).
 - The effect of Walk on Air on the fall thresholds.
 - The speed of a slide. The search counts it at the ground pace.
-- Whether a slide that ends in water does no damage. The compiler counts it as any other fall.
+- How the water depth a fall needs grows with its height.

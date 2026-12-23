@@ -14,6 +14,17 @@ Work held for later, one section per item, written so it can be picked up withou
 - **Before starting:** bring a plan for keeping the numbering identical before changing code. Count how many tiles enter the restore loop, and how many passes each runs, to size the gain.
 - **Done when:** `2991`, `azeroth` and `kalimdor` compile byte-identical to `data/` (see [NAVMESH_COMPILER.md](NAVMESH_COMPILER.md)), and each map's total compile time is reported before and after.
 
+### Allow slides that end safely in water
+
+- **Area:** compiler, `SlideTracer` in [navmesh_compile.cpp](../tools/compiler/navmesh_compile.cpp).
+- **Goal:** open the few slides that end in water deep enough to cancel the fall. They are rare, but players who know them use them on their routes.
+- **Current behavior:** a slide into water counts as any other fall, so a query refuses it when its drop is not under `maxFallHeight`, and slides of 82 yd or more are not stored (see [Falling into Water](PLAYER_MOVEMENT.md#falling-into-water)).
+- **Idea:** store a drop of 0 for a slide when the water everywhere within 3 yd of all five traced landings is deep enough: the swim depth, 1.52 yd, for falls under 30 yd, and 5 yd for higher ones. Slides of 82 yd or more that pass can be kept too. The data format and the search stay the same.
+- **Risks:** where a slide ends is hard to predict: one ended about 2.6 yd from its traced landing, in water too shallow to swim in, and did damage. Slides end at the shore, where the depth changes within a yard or two, so a margin too small sends players into a harmful or deadly fall.
+- **Size:** checked around the middle landing only, 96 of the stored slides of 13 to 82 yd pass on the three maps, 5 of them of 30 yd or more. Many are on remote islands. Slides of 82 yd or more were not counted.
+- **Before starting:** try several of the slides that pass in game, to check that the 3 yd margin holds.
+- **Done when:** tests cover landings in deep water, in shallow water and near the shore, the opened slides are judged in game, [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#falling-into-water) describes the new rule, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
+
 ## Path search
 
 ### Funnel over stored hop corridors
