@@ -44,15 +44,11 @@ end
 -- Lua local aliases
 local abs = math.abs
 local assert = assert
-local atan = math.atan
 local byte = string.byte
-local char = string.char
 local cocreate = coroutine.create
-local concat = table.concat
 local coresume = coroutine.resume
 local costatus = coroutine.status
 local coyield = coroutine.yield
-local deg = math.deg
 local error = error
 local floor = math.floor
 local format = string.format
@@ -67,13 +63,9 @@ local next = next
 local pairs = pairs
 local pcall = pcall
 local print = print
-local rad = math.rad
-local rep = string.rep
 local setmetatable = setmetatable
 local sort = table.sort
 local sqrt = math.sqrt
-local sub = string.sub
-local tan = math.tan
 local tinsert = table.insert
 local tonumber = tonumber
 local tostring = tostring
@@ -91,7 +83,6 @@ local GetMapPosFromWorldPos = C_Map.GetMapPosFromWorldPos
 local GetPlayerMapPosition = C_Map.GetPlayerMapPosition
 local GetWorldPosFromMapPos = C_Map.GetWorldPosFromMapPos
 local GetUnitSpeed = _G.GetUnitSpeed
-local HookSecureFunc = _G.hooksecurefunc
 local IsSwimming = _G.IsSwimming
 local UnitPosition = _G.UnitPosition
 
@@ -3547,14 +3538,16 @@ function Surface.GetHopPath(context, cluster, from, to, fromCost, toCost)
 
     local clusterX = localCluster % CLUSTERS_PER_AXIS
     local cellX, cellZ = clusterX * CLUSTER_CELLS, (localCluster - clusterX) / CLUSTERS_PER_AXIS * CLUSTER_CELLS
+    local DecodePathSurface = Surface.DecodePathSurface -- A function local; points can carry two surfaces each.
     local startOut, endIn = 0, 0
     if header >= flag then
         header = header - flag
-        startOut = Surface.DecodePathSurface(ReadUInt16(paths, offset), tileIndex, cellX, cellZ)
-        endIn = Surface.DecodePathSurface(ReadUInt16(paths, offset + 2), tileIndex, cellX, cellZ)
+        startOut = DecodePathSurface(ReadUInt16(paths, offset), tileIndex, cellX, cellZ)
+        endIn = DecodePathSurface(ReadUInt16(paths, offset + 2), tileIndex, cellX, cellZ)
         offset = offset + 4
     end
     local samples = SURFACE.SAMPLES_PER_CELL
+    local unitsPerSample, step = SURFACE.PATH_UNITS_PER_SAMPLE, SURFACE.STEP -- Function locals for the per-point reads.
     local points = {} --- @type LibNavMesh.RoutePoint[]
     local mouth ---@type LibNavMesh.RoutePoint?
     for number = 1, header do
@@ -3567,14 +3560,14 @@ function Surface.GetHopPath(context, cluster, from, to, fromCost, toCost)
         local inSurface, outSurface = 0, 0
         if z >= flag then
             z = z - flag
-            inSurface = Surface.DecodePathSurface(ReadUInt16(paths, offset), tileIndex, cellX, cellZ)
-            outSurface = Surface.DecodePathSurface(ReadUInt16(paths, offset + 2), tileIndex, cellX, cellZ)
+            inSurface = DecodePathSurface(ReadUInt16(paths, offset), tileIndex, cellX, cellZ)
+            outSurface = DecodePathSurface(ReadUInt16(paths, offset + 2), tileIndex, cellX, cellZ)
             offset = offset + 4
         end
         -- The same expression as a sample's center, so a position on the sample grid comes out the same.
         local point = {
-            worldX = tile.originZ + (cellZ * samples + z / SURFACE.PATH_UNITS_PER_SAMPLE) * SURFACE.STEP,
-            worldY = tile.originX + (cellX * samples + x / SURFACE.PATH_UNITS_PER_SAMPLE) * SURFACE.STEP,
+            worldX = tile.originZ + (cellZ * samples + z / unitsPerSample) * step,
+            worldY = tile.originX + (cellX * samples + x / unitsPerSample) * step,
             inSurface = inSurface,
             outSurface = outSurface,
         }
@@ -3624,6 +3617,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
         return true, 0
     end
     local travel = context.travel
+    local AddTravel = travel and Surface.AddTravel -- A function local for the per-cell call, read only when travel is recorded.
     local cost = 0 -- Sum of each piece's fraction of the segment * its pace.
 
     local probeStep = PATH_SMOOTH_PROBE_STEP / length
@@ -3839,7 +3833,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             end
             cost = cost + fraction * pace
             if travel then
-                Surface.AddTravel(travel, code, fraction * length)
+                AddTravel(travel, code, fraction * length)
             end
         end
 
@@ -4161,6 +4155,10 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
         context.groundRuns, context.pieceStarts = runs, pieceStarts
     end
 
+    -- Function locals for what the walk reads per sample, cell or piece, saving a table read each; the main chunk has no locals to spare.
+    local LocateSample, FindContact, FindPiece, GetPiece = Surface.LocateSample, Surface.FindContact, Surface.FindPiece, Surface.GetPiece
+    local lookAhead, sampleTriangle, nodeBase = SURFACE.GROUND_LOOK_AHEAD, SURFACE.SAMPLE_TRIANGLE, SURFACE.NODE_BASE
+
     -- State of the cell walked through, read when the walk enters it rather than at every sample.
     local cellSide, lastSample, sampleSteps, bitValues = SURFACE.SAMPLES_PER_CELL, SURFACE.LAST_SAMPLE, SURFACE.SAMPLE_TRIANGLE_STEP, SURFACE.MASK_BIT_VALUES
     local extraBytes, groundMaskBytes = SURFACE.GROUP_EXTRA_BYTES, SURFACE.GROUND_MASK_BYTES
@@ -4174,17 +4172,17 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
     if node then
         local pieceCellX, pieceCellZ, pieceTile = cellX, cellZ, tileIndex
         sampleX, sampleZ, nextX, nextZ = Surface.SeekSample(first, originX, originZ, slopeX, slopeZ)
-        tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
+        tile, tileIndex, cellX, cellZ, sample = LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
         if not tile or cellX ~= pieceCellX or cellZ ~= pieceCellZ or tileIndex ~= pieceTile then
             return false
         end
-        pieceIndex = Surface.FindPiece(tile, cellX, cellZ, node, sample)
+        pieceIndex = FindPiece(tile, cellX, cellZ, node, sample)
         if not pieceIndex then
             return false
         end
         localX = sample % cellSide
         localZ = (sample - localX) / cellSide
-        pieceMask, pieceCode = Surface.GetPiece(tile, pieceIndex)
+        pieceMask, pieceCode = GetPiece(tile, pieceIndex)
         pieceMask, layerMasks = pieceMask or false, tile.layerMasks
         pieceStarts[1], pieceStarts[2], pieceStartCount = 0, pieceCode, 2
     end
@@ -4213,7 +4211,7 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
             end
             local earliest = groundStart > first and groundStart + PATH_SMOOTH_PROBE_STEP / length or first
             sampleX, sampleZ, nextX, nextZ = Surface.SeekSample(from > earliest and from or earliest, originX, originZ, slopeX, slopeZ)
-            tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
+            tile, tileIndex, cellX, cellZ, sample = LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
             if not tile or not Surface.GroundHas(tile, cellX, cellZ, sample) then
                 return false
             end
@@ -4235,7 +4233,7 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
                 side, leavesCell = sideZ, localZ < 0 or localZ > lastSample
             end
             if leavesCell then
-                tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
+                tile, tileIndex, cellX, cellZ, sample = LocateSample(tiles, baseTileY, baseTileX, sampleX, sampleZ)
                 if not tile then
                     return false
                 end
@@ -4277,18 +4275,18 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
                     holds = value % (bit + bit) >= bit
                 end
                 if not holds then
-                    node = Surface.FindContact(fromTile, fromCellX, fromCellZ, SURFACE.SAMPLE_TRIANGLE[fromSample], fromSample, side, leavesCell,
+                    node = FindContact(fromTile, fromCellX, fromCellZ, sampleTriangle[fromSample], fromSample, side, leavesCell,
                         tile, cellX, cellZ, sample)
-                    pieceIndex = node and Surface.FindPiece(tile, cellX, cellZ, node, sample)
+                    pieceIndex = node and FindPiece(tile, cellX, cellZ, node, sample)
                     if not pieceIndex then
                         return false
                     end
-                    pieceMask, pieceCode = Surface.GetPiece(tile, pieceIndex)
+                    pieceMask, pieceCode = GetPiece(tile, pieceIndex)
                     pieceMask, layerMasks = pieceMask or false, tile.layerMasks
                     pieceStarts[pieceStartCount + 1], pieceStarts[pieceStartCount + 2], pieceStartCount = progress, pieceCode, pieceStartCount + 2
                     runs[runCount + 1], runs[runCount + 2], runCount = groundStart, progress, runCount + 2
                     groundStart = nil
-                elseif steps > SURFACE.GROUND_LOOK_AHEAD then
+                elseif steps > lookAhead then
                     return false
                 end
             else
@@ -4300,20 +4298,20 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
                     holds = value % (bit + bit) >= bit
                 end
                 if not holds then
-                    local target = Surface.FindContact(fromTile, fromCellX, fromCellZ, node, fromSample, side, leavesCell, tile, cellX, cellZ, sample)
+                    local target = FindContact(fromTile, fromCellX, fromCellZ, node, fromSample, side, leavesCell, tile, cellX, cellZ, sample)
                     if not target then
                         return false
-                    elseif target < SURFACE.NODE_BASE then
+                    elseif target < nodeBase then
                         node = nil
                         groundStart, switched = progress, true
                         break
                     end
                     node = target
-                    pieceIndex = Surface.FindPiece(tile, cellX, cellZ, node, sample)
+                    pieceIndex = FindPiece(tile, cellX, cellZ, node, sample)
                     if not pieceIndex then
                         return false
                     end
-                    pieceMask, pieceCode = Surface.GetPiece(tile, pieceIndex)
+                    pieceMask, pieceCode = GetPiece(tile, pieceIndex)
                     pieceMask, layerMasks = pieceMask or false, tile.layerMasks
                     pieceStarts[pieceStartCount + 1], pieceStarts[pieceStartCount + 2], pieceStartCount = progress, pieceCode, pieceStartCount + 2
                 end

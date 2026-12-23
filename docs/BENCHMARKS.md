@@ -341,3 +341,19 @@ The compiler keeps only the floors a player can reach, flooded from the flight p
 - **Searches are 3 to 6% faster** than with open-sky culling (5.9, 3.3 and 4.7%), and allocate 2 to 6% less. In game they are 4 to 6% faster than with the open-sky data of [Shorter Look-Ahead](#shorter-look-ahead-2026-12-21): 300, 371 and 1,324 ms instead of 318, 388 and 1,387 ms. The addon takes 178 MiB after a fresh load instead of 255 MiB, 30% less.
 - **stormwind-blackrock is 2.5% slower than with flight points alone,** 167 instead of 163 ms. Its route changed: 2.1 s quicker to travel (781.0 instead of 783.1 s), with one slide instead of two and twice as long on layer pieces (345 instead of 175 validation samples), whose segments cost more to test. The search expands as many nodes, 11,185 instead of 11,215.
 - **Routes.** From open sky to flight points, 401 random routes are lost on Azeroth and 495 on Kalimdor, all with an end on dropped ground, and none is gained; the taxi sets and map 2991 lose none. Routes from the Ironforge flight point take about 98 s longer, rightly: they used to cross the terrain buried under the city, and now walk out through its gates. From flight points alone to the final data, no route is lost or gained over the 12,770 queries. Kalimdor's taxi routes take 1.8% less time in total, those to Feathermoon most, since the ramp up to Darkcloud Pinnacle reaches the ground above again; no route is over 0.8% slower.
+
+## Function-Local Aliases (2026-12-23)
+
+A cleanup of table reads outside the node search, which already had none. The segment walks and the stored hop paths called `Surface` functions and read `SURFACE` constants through their tables each time: the layer-piece walk per cell entered, per surface or piece change and, for the ground look-ahead, per sample; the stored paths per point; the ground walk's travel record per cell. Each function now copies what it uses in its loop to a function local, which costs nothing against the main chunk's 200 locals; the travel record's is read only when travel is recorded. Nine top-level aliases that nothing used are removed. The data is unchanged. Desktop Lua 5.1; each time is the median of the medians of eight alternating rounds of `measure.lua`, with the range in parentheses. In game, each time is the median of 12 synchronous calls with the [macro](#in-game-reference-2026-12-18), and the footprint is the addon's memory after a fresh load; the figures before are those of [Reachability from Flight Points](#reachability-from-flight-points-2026-12-22), from another session:
+
+| Axis | Before | Function locals | Before in game | Function locals in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 64 points | 167.5 ms (165 to 168), 7.24 MiB | 166 ms (165 to 168), 7.24 MiB | 300 ms (slowest 319) | 302 ms (slowest 320) |
+| stratholme-thandol, 165 points | 204 ms (202 to 205), 8.31 MiB | 204 ms (203 to 205), 8.31 MiB | 371 ms (slowest 392) | 375 ms (slowest 395) |
+| plaguelands-stranglethorn, 392 points | 725.5 ms (721 to 729), 30.96 MiB | 724 ms (721 to 728), 30.96 MiB | 1,324 ms (slowest 1,342) | 1,317 ms (slowest 1,366) |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 83.0 / 91.0 / 4.6 MiB | 83.0 / 91.0 / 4.6 MiB | 178 MiB, all three | 178 MiB, all three |
+| Disk, all data | 73.49 MiB | 73.49 MiB | | |
+
+- **Search speed is unchanged,** within the rounds' noise: 0.9, 0.0 and 0.2% faster on the desktop, and 0.5 and 1.1% slower and 0.5% faster in game, within the spread between game sessions. The reads removed are few next to a query's work, and the layer-piece walk's seven reads up front on every call do not show as a cost.
+- **Allocation, footprint and disk are unchanged.**
+- **Routes are unchanged:** `compare_libraries.lua` prints byte-identical waypoints before and after on stormwind-blackrock, and the other two routes keep their point counts.

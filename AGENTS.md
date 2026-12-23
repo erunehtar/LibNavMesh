@@ -16,7 +16,7 @@
 - Indent with spaces, not tabs.
 - Follow the existing Lua style.
 - Put Lua constants in the constants section at the top of the file; debug-only constants may stay with debug code.
-- At the top of each file, alias every Lua standard-library or WoW API function it uses, for performance. Keep unused aliases; they are harmless.
+- At the top of each file, alias every Lua standard-library or WoW API function it uses, for performance. Remove aliases a file no longer uses.
 - In Markdown, put each prose paragraph on one source line with no hard wrapping; keep required structure in lists, tables and code blocks.
 - Wrap Lua lines only past 180 characters; tables and chains of logical or bitwise operators may span lines at any length.
 - Keep `if` and `then` on one line; body and `end` on their own lines.
