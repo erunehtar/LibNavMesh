@@ -14,6 +14,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     fineTriangles = "eNpjYKAMAAAAQAAB",
     clusterGraph = "eNqFwwEGACAQRcF/tCTJSpIkK93/GL0bNEyQFJmYWWisbOwcnFzcdB5e/T07rwTx",
     clusterPaths = "eNpzYGBgcKAAAwCIQAQB",
+    landmarkTimes = "eNrjYKhmcGFgoAgDALKaBMQ=",
     groupExtras = "eNptjUcKwEAMxJTes+nt/w+NT8brZEAwYjBOgBSbjJxCraQiTu28oTXW8Zde2yCM0RaESW0WFne9smnfhcPt5+ff5fyO7DH9BZKgAWA=",
     groundMasks = "eNqdkzFOwzAUhp8VpCyICLowVDVIPQATLAgvHRDiFlyAE+BwAkaOQ5h6jSAu4G6Wavnn2XlJU1o68L4lTp5+//b/gidcgkCWMYKmikoqSBHRY/rIKCG3jRsW9Fc15CgQJsOLeqBhWsYxftLAIeBA7UpftbfeBivfbxSbKemEZnRHLxR3TB51DRXpczO1M+iMyVgG12KwM5ZtsffAUqjRMKdESaNTYZ0ar/hEC2ed8SaYOC9CEXTEP4tdRMPoqNHzNrDMvC/xLXxhJXghMOt8mIQZsRFke+NTj5GKSSZusam0WkcbTNC+8qUrnHL0TBdb0dzvOVrVDU6XCHhZohDUaifcRcpM7ZuoY5pywPahPjwuwBA3z4HNA/yhTMHbVvkC7DxH3UrMEjKHmWn5+ezXHMe+wef7QZqHvkreRP6R8RY/tPO/IA==",
 })

@@ -1,4 +1,4 @@
--- Check the structure of one generated tile: the cell map partition, the fine triangle records, the cluster graph and its paths.
+-- Check the structure of one generated tile: the cell map partition, the fine triangle records, the cluster graph, its paths and its landmark times.
 -- usage: lua tests\validate_tile.lua <generated-tile.lua>
 -- validate_map.lua runs this file on every tile of a map.
 local tile
@@ -8,7 +8,7 @@ LibStub = function()
             tile = value
             assert(tile.encoding == "zlib-base64", "tile has the encoding " .. tostring(tile.encoding))
             for _, field in ipairs({ "cellMap", "fineTriangles", "clusterGraph", "clusterPaths", "groupExtras", "groundMasks", "layerCells", "layerPieces",
-                "layerMasks", "layerLinks", "linkGaps", "slides" }) do
+                "layerMasks", "layerLinks", "linkGaps", "slides", "landmarkTimes" }) do
                 if tile[field] then
                     local compressed = assert(C_EncodingUtil.DecodeBase64(tile[field]), field .. " is not Base64")
                     tile[field] = assert(C_EncodingUtil.DecompressString(compressed, 1), field .. " does not decompress")
@@ -262,6 +262,9 @@ end
 -- A map compile adds the cluster graph: 16 cluster offsets, then per cluster its entrance portal keys, hub masks, and edge lists.
 local entrances, edges = 0, 0
 local edgeCounts = {} -- Edges of each entrance, by cluster, then entrance index from 0.
+local edgeLists = {} -- Source, target and seconds at the default speeds of each edge in turn, by cluster.
+local WALK_PACE, SWIM_PACE = 1 / 7, 1.01 / 4.7222218513489 -- Seconds per yard of the landmark times; must match navmesh_compile.
+local DEEP_PACE = SWIM_PACE * 4
 if tile.clusterGraph then
     local data = tile.clusterGraph
     local function u32(offset)
@@ -332,6 +335,8 @@ if tile.clusterGraph then
         end
         local anyTiered = false
         edgeCounts[cluster] = { n = count }
+        local edgeList = {}
+        edgeLists[cluster] = edgeList
         for source = 0, count - 1 do
             -- Where some edge needs a fall limit above the first, each entrance counts its edges up to each limit.
             local tierCounts = {}
@@ -350,9 +355,15 @@ if tile.clusterGraph then
                 local target = low + middle % 2 * 256
                 local cost = math.floor(middle / 2) + high * 128
                 assert(target < count and target ~= source, "edge target out of range")
+                local seconds = cost / 8 * (mode == 1 and SWIM_PACE or mode == 2 and DEEP_PACE or WALK_PACE)
                 if mode >= 3 then
-                    cost = cost + u16(data, offset + 3) + (mode == 4 and u16(data, offset + 5) or 0)
+                    local swum, deep = u16(data, offset + 3), mode == 4 and u16(data, offset + 5) or 0
+                    cost = cost + swum + deep
+                    seconds = seconds + swum / 8 * SWIM_PACE + deep / 8 * DEEP_PACE
                 end
+                edgeList[#edgeList + 1] = source
+                edgeList[#edgeList + 1] = target
+                edgeList[#edgeList + 1] = seconds
                 assert(cost >= 1, "edge cost out of range")
                 for tier = edgeTier, 3 do
                     assert(contains(reaches[tier][source], reaches[tier][target]), "edge source must reach every hub its target reaches")
@@ -426,7 +437,39 @@ if tile.clusterPaths then
     end
     assert(offset == #data, "cluster paths have trailing bytes")
 end
+
+-- Landmark times: the landmark count, the time unit in milliseconds and 16 cluster offsets, then per cluster and entrance, in the graph's
+-- order, the time from and to each landmark, 65535 without a way. Along an edge they may not differ by more than the edge takes, or the
+-- search's bound could exceed the real time.
+local landmarks = 0
+if tile.landmarkTimes then
+    assert(tile.clusterGraph, "landmark times without a cluster graph")
+    local data = tile.landmarkTimes
+    local unit
+    landmarks, unit = u16(data, 0), u16(data, 2) / 1000
+    assert(landmarks >= 1 and unit > 0, "landmark times without landmarks or a time unit")
+    local offset = 68
+    for cluster = 0, 15 do
+        assert(u16(data, 4 + cluster * 4) + u16(data, 6 + cluster * 4) * 65536 == offset, "landmark time blocks must be contiguous and in order")
+        local count, edgeList = edgeCounts[cluster].n, edgeLists[cluster]
+        for landmark = 0, landmarks - 1 do
+            local from, to = {}, {}
+            for index = 0, count - 1 do
+                local place = offset + (index * landmarks + landmark) * 4
+                from[index], to[index] = u16(data, place), u16(data, place + 2)
+            end
+            for edge = 1, #edgeList, 3 do
+                local source, target = edgeList[edge], edgeList[edge + 1]
+                local most = edgeList[edge + 2] / unit + 1.01 -- Each time is rounded to the nearest unit.
+                assert(from[source] == 65535 or (from[target] ~= 65535 and from[target] - from[source] <= most), "a time from a landmark exceeds a way there")
+                assert(to[target] == 65535 or (to[source] ~= 65535 and to[source] - to[target] <= most), "a time to a landmark exceeds a way there")
+            end
+        end
+        offset = offset + count * landmarks * 4
+    end
+    assert(offset == #data, "landmark times have trailing bytes")
+end
 print("compiler tile test passed: " .. merged .. " merged leaves, " .. records .. " fine records (" .. walkable .. " walkable, "
     .. absent .. " absent triangles), " .. empty .. " empty groups, " .. entrances .. " cluster entrances, "
     .. edges .. " cluster edges, " .. maskedCells .. " masked cells, " .. nextPiece .. " layer pieces, " .. nextLink .. " layer links, "
-    .. slideCount .. " slides, " .. pathPoints .. " path points, " .. missingPaths .. " paths not stored")
+    .. slideCount .. " slides, " .. pathPoints .. " path points, " .. missingPaths .. " paths not stored, " .. landmarks .. " landmarks")

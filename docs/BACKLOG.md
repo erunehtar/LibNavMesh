@@ -45,21 +45,11 @@ Work held for later, one section per item, written so it can be picked up withou
 
 - **Area:** runtime, the leaf and portal tables of `SearchContext` in [LibNavMesh.lua](../LibNavMesh.lua).
 - **Goal:** less garbage collection in game, where a query is about 1.85 times slower than on the desktop.
-- **Current behavior:** a query allocates 5.3, 5.5 and 19.9 MiB on the benchmark routes. Each leaf the search touches gets a table, `{ cluster, pace, false, 0 }` from `GetSearchLeaf`, 18,000 to 65,000 per query, and `portalX`, `portalY` and `portalB` take an entry per portal the portal searches see; the cluster search keeps entrance midpoints on the cached cluster blocks, except for links, slides and entrances whose tiles are not both loaded. The heap arrays are made again for each search of a query.
+- **Current behavior:** a query allocates 4.4, 4.4 and 14.3 MiB on the benchmark routes. Each leaf the search touches gets a table, `{ cluster, pace, false, 0 }` from `GetSearchLeaf`, 18,000 to 65,000 per query, and `portalX`, `portalY` and `portalB` take an entry per portal the portal searches see; the cluster search keeps entrance midpoints on the cached cluster blocks, except for links, slides and entrances whose tiles are not both loaded. The heap arrays are made again for each search of a query.
 - **Idea:** pack a leaf into one number in `context.leaves` (first portal, count and pace class; the cluster comes from the key), keep portal midpoints in arrays parallel to `portalList`, and reuse the heap arrays across the searches of one query.
 - **Risks:** the packing must fit Lua 5.1 doubles exactly, and unpacking must stay off C calls on the node search's hot path.
 - **Before starting:** count allocation per structure with `profile.lua` to rank them.
 - **Done when:** routes are byte-identical on `quality.lua`, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after, with whether the in-game to desktop ratio improves.
-
-### Landmark (ALT) heuristic for the cluster search
-
-- **Area:** compiler, a new per-map field; runtime, `SearchClusterGraph` in [LibNavMesh.lua](../LibNavMesh.lua).
-- **Goal:** fewer expansions in the cluster search, which takes 19 to 36% of a query's instructions; plaguelands-stranglethorn expands 36,000 entrances.
-- **Current behavior:** the cluster search is A\* with a straight-line heuristic, which mountains and water make loose.
-- **Idea:** the compiler picks 8 to 16 landmarks per map and stores yard distances from each to every entrance, over the most permissive fall tier. The forward bound is `fastestPace * (d(L, t) - d(L, v))`, with d(L, t) taken as at most the smallest d(L, e) over the destination cluster's entrances that reach t, and the heuristic is the larger of that and the straight-line bound. It stays admissible for every tier and pace. [Off-mesh links](WORLD_FEATURES.md#step-3-off-mesh-links) need the same kind of bound.
-- **Risks:** footprint and disk grow by the distance tables. Routes should stay the same, except where equal costs break ties differently.
-- **Before starting:** compute the distances in a scratch script, and count the expansions the bound saves on the benchmark routes before changing the compiler.
-- **Done when:** expansions and every axis of [BENCHMARKS.md](BENCHMARKS.md) are reported before and after, and `quality.lua` shows no route lost and no unexplained slower route.
 
 ### Move where routes enter and leave water
 
@@ -74,9 +64,9 @@ Work held for later, one section per item, written so it can be picked up withou
 ### Second hierarchy level for very long routes
 
 - **Area:** compiler, the cluster graph; runtime, `SearchClusterGraph` in [LibNavMesh.lua](../LibNavMesh.lua).
-- **Goal:** faster very long routes; the cluster search is 36% of plaguelands-stranglethorn's instructions.
-- **Current behavior:** one level of clusters, 32 by 32 fine cells (about 133 yd), 16 per tile.
+- **Goal:** faster very long routes; the cluster search is 18% of plaguelands-stranglethorn's instructions.
+- **Current behavior:** one level of clusters, 32 by 32 fine cells (about 133 yd), 16 per tile. [Landmarks](PATH_SEARCH.md#landmarks) already cut the cluster search to 15,391 expansions on plaguelands-stranglethorn, and to 38 to 41% of what the straight-line bound took on the flight point sets.
 - **Idea:** group clusters into larger regions with their own entrances and edges, search the coarse level first and refine it through the cluster level.
 - **Risks:** a coarser abstraction gives worse coarse routes, so this trades quality for speed; it adds data and compile time.
-- **Before starting:** weigh it against the landmark heuristic, which keeps routes optimal, by counting the expansions each would save on the benchmark and taxi routes.
+- **Before starting:** count the expansions it would save on top of the landmarks, on the benchmark and flight point routes; the landmarks keep routes optimal but for rounding, so there may be too little left to gain.
 - **Done when:** `quality.lua` shows the quality cost, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.

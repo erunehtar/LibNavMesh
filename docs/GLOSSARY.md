@@ -59,6 +59,8 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Cluster graph** or **abstract graph**: all entrances and edges of a map. Stored per tile in the `clusterGraph` field; it lets a long route be planned over a few thousand entrances instead of millions of portals.
 - **Hub**: one of the 16 largest groups of entrances on a map that can all reach each other (a strongly connected group), typically a big open region.
 - **Hub mask**: two 16-bit masks per entrance and fall tier, listing the hubs it can reach and the hubs that can reach it. If the origin reaches a hub that reaches the destination, a route is certain before any search.
+- **Landmark**: one of up to 8 entrances per map whose travel times from and to every other entrance are stored, in the `landmarkTimes` field. They bound the time from any entrance to the destination, which keeps the abstract search from exploring the wrong way.
+- **Training route**: a random route the compiler judges landmark candidates on, by how many expansions each would save.
 
 ## Query Phases
 

@@ -14,6 +14,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     fineTriangles = "eNo9izEOwDAIA12p7BmS/3Tp7gH//ys1JKoEwj4bIHSHtKY04bG3PdpjgAbSQJa/yiZYyWtJFvVXM3Sbyc3+PNBqSZsNx77iuRZV7H2AD+tEGcI=",
     clusterGraph = "eNqVzDEKg0AQheE34zG2ziXEYipvkc2NLEXEY3gmEZEQQpCQKn8ZISDO8LH7pnghqUWHHgMmzFiw4o4HnnhhwxsfFCqqa7rELVmZk4z1nz3IHMJ95KvavSFrlDU82nfH+W5CpsSkrP/zBQuDFcc=",
     clusterPaths = "eNpzYGBgSEDDBSRgHyAOAeIYIGZkYFBiqAPTbCAaBHKAOA+KQQAAakIJ+w==",
+    landmarkTimes = "eNrjYOBgcGFgYFiChlkYicf/hzgAABX2wlw=",
     slides = "eNpjYGCEQias8PB1z/9cbNJuO1i52QAmjwQ8",
 })
 if not success then

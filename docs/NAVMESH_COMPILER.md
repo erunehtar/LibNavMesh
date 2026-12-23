@@ -68,6 +68,7 @@ The generated data has schema version 1. Each tile file calls `LibNavMesh.Regist
 | [`slides`](#slides) | 6 bytes per slide | Where a player can slide down steep ground, and how far the fall is |
 | [`clusterGraph`](#cluster-graph-layout) | variable | The tile's part of the map-wide search graph |
 | [`clusterPaths`](#cluster-paths) | variable | The straightened path of every edge of the tile's cluster graph |
+| [`landmarkTimes`](#landmark-times) | 4 bytes per entrance and landmark | Travel times between the tile's cluster entrances and the map's landmarks |
 
 The fields from `groupExtras` to `slides` are left out of a tile that has no records for them. In every layout below, numbers of more than one byte are little-endian, byte offsets count from 0, and bit 0 is the least significant bit.
 
@@ -322,29 +323,47 @@ A point is two uint16, then two more when bit 15 of the second is set:
 
 Without the surfaces, both are the ground. A stored surface is 0 for the ground, else 1 + the piece's cell in the cluster, `(cellZ % 32) * 32 + cellX % 32`, times 64, plus its piece number from 0; a piece number above 62 cannot be stored. Portal midpoints and sample centers fall exactly on the 1/64-sample grid; a crossing on a half-diagonal is rounded to it, within 0.002 yd. A point where the surface changes, other than a slide's two ends, is a link crossing, which lies on both. The compiler marks a path missing when a point lies outside the cluster or a piece cannot be stored.
 
+### Landmark Times
+
+`landmarkTimes` stores the travel time of every cluster entrance from and to each of the map's landmarks, which the abstract search uses to bound the time left (see [Landmarks](PATH_SEARCH.md#landmarks)).
+
+| Bytes | Type | Meaning |
+| --- | --- | --- |
+| 0–1 | uint16 | Number of landmarks, `k`: 8, or fewer on a map with fewer entrances to choose from |
+| 2–3 | uint16 | Time unit in milliseconds, the smallest in which the map's longest time fits |
+| 4–67 | sixteen uint32 | Byte offset from the start of the field to each cluster's block |
+| the rest | | Per cluster, for each entrance in the order of `clusterGraph`, `k` pairs of uint16: the time from the landmark, then the time to it; 65535 where there is no way |
+
+The count and the unit are the same in every tile of a map. An entrance is listed in both its clusters, so its times are stored twice, which lets the search find them from the entrance's index alone.
+
+**Times** follow the edges of every fall tier, with their stored lengths, at 7 yd/s walking and 4.7222218513489 yd/s swimming, with the 1% swimming penalty and 4 times the cost in deep water. These are the runtime's defaults, and `LANDMARK.PACES` in the library must match them.
+
+**Choosing the landmarks.** The compiler spreads 32 candidates over the map's largest hub, links and slides left out, each the entrance farthest by travel time from those before it. It then finds the times of up to 120 training routes, from 40 random entrances to two random ones each and to one 60 to 900 s away, and works out which candidates would save each entrance their searches expand. It keeps 8, one at a time, each the one that saves the largest share on top of those already kept, with every route counting the same. The random seed is fixed, so a map always compiles to the same data.
+
 ### Field Budget
 
 Generated data is loaded in full when the addon loads, so every byte of a tile costs memory for the whole session. Each field has to earn its place by speeding up a search phase or by being needed for correct routes. Decoded bytes per tile, averaged over Azeroth's 736 tiles:
 
 | Field | Bytes per tile | Read by |
 | --- | --- | --- |
-| `clusterPaths` | 69,143 | Hop expansion: replaces the hop portal searches and most of route assembly |
-| `clusterGraph` | 23,112 | Endpoint floods, abstract search |
-| `groundMasks` | 17,818 | Endpoint location, portal searches, route assembly, segment walks |
-| `layerMasks` | 13,510 | Endpoint location, route assembly, segment walks |
-| `layerLinks` | 8,133 | Portal searches, segment walks |
+| `clusterPaths` | 44,863 | Hop expansion: replaces the hop portal searches and most of route assembly |
+| `clusterGraph` | 16,403 | Endpoint floods, abstract search |
+| `groundMasks` | 16,978 | Endpoint location, portal searches, route assembly, segment walks |
+| `layerMasks` | 11,522 | Endpoint location, route assembly, segment walks |
 | `cellMap` | 8,192 | Every phase except the abstract search |
-| `groupExtras` | 5,177 | Every phase that reads a mask or a layer |
-| `layerCells` | 4,572 | Every phase that reads a layer |
-| `fineTriangles` | 3,568 | Endpoint location, leaf walkability in portal searches, segment walks |
-| `slides` | 3,243 | Portal searches, cluster graph endpoints, route assembly |
-| `layerPieces` | 1,204 | Every phase that reads a layer |
-| `linkGaps` | 499 | Segment walks; needed for correct routes, it speeds up nothing |
+| `landmarkTimes` | 7,174 | Abstract search: 58 to 95% fewer instructions in that phase, 17 to 20% fewer per query |
+| `layerLinks` | 6,709 | Portal searches, segment walks |
+| `groupExtras` | 5,032 | Every phase that reads a mask or a layer |
+| `layerCells` | 3,877 | Every phase that reads a layer |
+| `fineTriangles` | 2,448 | Endpoint location, leaf walkability in portal searches, segment walks |
+| `slides` | 1,439 | Portal searches, cluster graph endpoints, route assembly |
+| `layerPieces` | 1,010 | Every phase that reads a layer |
+| `linkGaps` | 142 | Segment walks; needed for correct routes, it speeds up nothing |
 
 | | Azeroth | Kalimdor | 2991 |
 | --- | --- | --- | --- |
-| Memory once loaded | 110.7 MiB | 135.2 MiB | 4.6 MiB |
-| Disk | 45.3 MiB | 55.9 MiB | 1.7 MiB |
+| Memory once loaded | 88.2 MiB | 97.1 MiB | 4.9 MiB |
+| Disk | 37.9 MiB | 42.2 MiB | 1.9 MiB |
 
 A new field, or a field that grows, must state its measured bytes per tile here, the phase it speeds up and by how much, measured on the [benchmark routes](PATH_SEARCH_OPTIMIZATION.md#benchmark-routes). It must be read directly at search time, without decoding into larger tables, and data that can be resolved offline should be folded into existing codes by the compiler rather than shipped for the runtime to evaluate.
 
@@ -367,7 +386,7 @@ Desktop tests and benchmarks use Lua 5.1, the language version of the game clien
 The game client's Lua is compiled with fast floating point (`/fp:fast`), while the desktop interpreter and the compiler use precise floating point. In game, numbers keep the full 53 bits of a double, infinity and subnormals behave normally, but `NaN ~= NaN` is false, so a NaN check must not rely on a value differing from itself. The compiler may also reorder or fuse operations, so the same arithmetic can round differently in game, so a result decided right at a boundary, such as a segment grazing an obstacle or a piece edge, or two costs compared for equality, may come out differently in game than on the desktop or in the compiler. Data and code should not depend on bit-identical floating-point results across the three; decide on the integer sample grid, or leave a margin.
 
 - **`tools\lua51\bin\lua51.exe tests\run.lua`** runs every suite, all at once and each in its own process: `pathfinding.lua` tests walking constraints, slides, holes, seams, endpoint location, options and registration, `adaptive_mesh.lua` tests traversal across resolution and tile boundaries, and `debug_commands.lua` tests the debug `path` commands. Suites and benchmarks share their WoW API stubs, library loading, data loading and tile builders through `tests\support.lua`; its tile builder takes heights and codes them with the compiler's rules, so tests describe terrain by its shape.
-- **`tools\lua51\bin\lua51.exe tests\validate_map.lua <map-data-dir>`** checks every tile of a map: the adaptive partition, the order and codes of the fine records, the surface fields, the slides and the cluster graph. `validate_tile.lua <tile.lua>` checks one.
+- **`tools\lua51\bin\lua51.exe tests\validate_map.lua <map-data-dir>`** checks every tile of a map: the adaptive partition, the order and codes of the fine records, the surface fields, the slides, the cluster graph, and that no landmark time breaks the bound along an edge. `validate_tile.lua <tile.lua>` checks one.
 - **`tools\lua51\bin\lua51.exe tools\benchmarks\sweep.lua`** runs many random queries; see [Measuring](PATH_SEARCH_OPTIMIZATION.md#measuring).
 
 The last two run one process per logical processor through `support.runWorkers`; set the `NUMBER_OF_PROCESSORS` environment variable lower to leave cores free. Each worker takes items from its own list, then from the end of the others', claiming each by creating a file exclusively. Workers return their results through `support.finishWorker` when they end: one that printed as it went would fill its pipe and wait for the workers read before it.

@@ -10,7 +10,7 @@ How `FindPath` turns the compiled tiles into a route at runtime. The data it rea
 
 ## Travel Time
 
-Every cost is in seconds: a length times a pace, in seconds per yard, chosen per query. `Surface.GetPaces` makes three paces, for ground, swum water and deep water, from the speeds in the query's options or the player's current ones, the second and fourth values of `GetUnitSpeed("player")`; the deep one includes the penalty. Both water paces also count 1% more than the real time (`TRAVEL.SWIM_PENALTY`), so that of two routes that nearly tie, the search takes the dry one. A leaf stores the pace of its class when the query first reaches it, a triangle's from its code and a layer piece's from its [record](NAVMESH_COMPILER.md#layerpieces), so the search multiplies by one number per step, and the heuristic is the straight-line distance times the fastest pace, which no route beats. Cluster edges store lengths, which the search converts with the same paces; a cluster with mixed water stores a length per class.
+Every cost is in seconds: a length times a pace, in seconds per yard, chosen per query. `Surface.GetPaces` makes three paces, for ground, swum water and deep water, from the speeds in the query's options or the player's current ones, the second and fourth values of `GetUnitSpeed("player")`; the deep one includes the penalty. Both water paces also count 1% more than the real time (`TRAVEL.SWIM_PENALTY`), so that of two routes that nearly tie, the search takes the dry one. A leaf stores the pace of its class when the query first reaches it, a triangle's from its code and a layer piece's from its [record](NAVMESH_COMPILER.md#layerpieces), so the search multiplies by one number per step, and the heuristic is the straight-line distance times the fastest pace, which no route beats; the cluster search raises it with [landmarks](#landmarks). Cluster edges store lengths, which the search converts with the same paces; a cluster with mixed water stores a length per class.
 
 Ground is usually the fastest, but not always: in an aquatic form water is. Each shortcut is therefore judged by time, not only by whether it can be walked:
 
@@ -29,6 +29,22 @@ For every entrance the compiler runs Dijkstra over the portal graph inside each 
 ## Reachability Hubs
 
 Slides are one-way: steep ground can be descended but not climbed. Reachability between entrances is therefore directed, and an unreachable destination would otherwise make the abstract search exhaust everything the origin can reach, which can be half a continent. The compiler finds the strongly connected groups of entrances (sets that can all reach each other) and takes the 16 largest of each map as hubs. Each entrance records a 16-bit mask of the hubs it can reach and a mask of the hubs that can reach it; an entrance whose two masks share a bit belongs to that hub. More can be reached with higher falls, so hubs and masks are computed for each fall tier.
+
+## Landmarks
+
+Mountains and water make routes much longer than the straight line, so a straight-line heuristic lets the cluster search explore far to the wrong side. The compiler therefore stores the travel time of every entrance from and to 8 landmarks per map, in [`landmarkTimes`](NAVMESH_COMPILER.md#landmark-times). For a landmark L, an entrance v and the destination t, two bounds on the time left follow from the triangle inequality:
+
+- **From the landmark:** `time(L, t) - time(L, v)`, since going from L to t is no slower than going through v.
+- **To the landmark:** `time(v, L) - time(t, L)`, since going from v to L is no slower than going through t.
+
+The destination is no entrance, so its times are the least that its cluster's entrances allow, each with the cost its flood found from there to the destination. The search takes the largest of the straight-line bound and the landmark bounds it kept:
+
+- **Choosing bounds.** Before the search, `Surface.ChooseLandmarkBounds` works out all 16 bounds at the origin's entrances and keeps the 6 that promise the most. The search reads those of an entrance when it first reaches it, straight from the packed field, and remembers the result for the query.
+- **Other speeds.** Stored times are at the default speeds and penalties. They are scaled by the lowest ratio of the query's paces to the default ones, so no option makes a bound too high. The more the ratios differ, the less the landmarks help: with no extra penalty for deep water they save almost nothing.
+- **Fall limits.** The times use the edges of every fall tier, so they hold for any limit.
+- **Rounding.** Times are rounded to the field's unit, 110 ms on Azeroth. Each bound gives up one unit for that, but two neighboring entrances can still disagree by a unit, so a cluster route can cost slightly more than the best one.
+
+Landmarks are used only when every registered tile of the map has them, with the same landmark count and time unit. A tile without them would leave a gap in the bounds, and the search never reopens an entrance it expanded too early.
 
 ## Walkable Surfaces
 
@@ -51,7 +67,7 @@ The limit is for a single fall. The search does not add up the damage of several
 2. **Snap an endpoint that no floor holds.** Square rings of cells around it, crossing into neighboring tiles, are searched up to the query's `snapRadius` (40 yd by default) for the nearest walkable ground, which steep ground is not; the endpoint moves there, slightly inside the triangle. The route starts or ends at the moved point, so verification still holds. That point can lie on the far side of a wall. If nothing is in range, or the radius is 0, the query returns `NO_PATH` with the message "no walkable terrain within 40 yd of the origin" (or destination).
 3. **Join two endpoints in one leaf** by a straight segment, unless the leaf is water and a way around it may be faster.
 4. **Flood the endpoints' clusters** over the portal graph, the origin's forward and the destination's backward, to connect them to their entrances. A destination that no entrance of its cluster reaches has no route from outside, and the query ends there.
-5. **Search the cluster graph** with A\* and a straight-line heuristic. If a hub is reachable from an origin entrance and reaches a destination entrance, a route is certain and the search runs normally. Otherwise every route avoids all hubs, so the search skips hub entrances: it either finds such a route or fails after a few thousand entrances at most.
+5. **Search the cluster graph** with A\*, whose heuristic is the straight line or the best [landmark](#landmarks) bound, whichever is larger. If a hub is reachable from an origin entrance and reaches a destination entrance, a route is certain and the search runs normally. Otherwise every route avoids all hubs, so the search skips hub entrances: it either finds such a route or fails after a few thousand entrances at most.
 6. **Refine each hop.** A hop between two entrances follows the path the compiler stored for the edge the cluster search took, found among the entrance's edges by its target and cost. A hop from the origin or to the destination follows the tree of that endpoint's flood, unless it can be walked in a straight line on the ground, when the segment passes the walkability test used for smoothing and is no slower. A hop without a stored path, or whose stored path fails the segment test, is searched with A\* over portals, limited to its cluster.
 7. **Try the other floors.** If there is no route and other layer pieces lie under an endpoint, the query runs again on them, bottom up, and returns the first route found (see [Overlapping Floors](WORLD_FEATURES.md#overlapping-floors)).
 

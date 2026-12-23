@@ -14,6 +14,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     fineTriangles = "eNoNyLEJADEMALEzxBv8QHHhPoa//VdJOqEwJNM5zkcTzWn38PO61DaXUlDWfuIC8ToJWg==",
     clusterGraph = "eNqVzcEJwkAQheF/dj1EVEIQ0eCKhDSQEmzFFmQhBz3kmh7sJEgqsQ5PEp+5qzjDx/CYwzsAndykl6nBTBaSSiZLWclactnKTvYyaTLqAPFq4t+3BT0oEijl3wx+XJs7d3F+4/gynsFiGNIYnlYHa48n49wXyf1Rys+Mqxjbq48NL2c5JOM=",
     clusterPaths = "eNpzYGBgyELCVSTiADT9TAwM/AysDBIMbFCWHAMbI5hVBpStgGIQAAD87gqu",
+    landmarkTimes = "eNrjYKhmcGFgYDiChFUYScP//28u+/9/dfj//8pB//83OP//v87m///KhP//O0L+/7/j9v//QqD8TKC8IFA+Dyg/ByifDpQvA8qfAsrPBspPBspzAeXTgfJTgfIJQPl8oPxhoPwSoPwcoLwQUL4AKD8XKJ8JlC8Hyp9x2125rfJC6pf0j3GiUX3edn6R9i/tF6d+TjaKrYrhDikO21K5tfJEqnjGqziLqHbvRL8gex6HOUB57di5MSwhU8P2V+6svJz6I/1rnGTURG8nvxj7t/bLUr8lm8XWxfCFlIUBAHrGil0=",
     slides = "eNpjYGADQy4csJxBgmG/bDPbCentugl8e379Yu2WEBF9ququoMD0mVVebwf3X87z/Coc/1lvqz9h/8u6X7CQ7SfnccVElu+cAK0iFmk=",
 })
 if not success then

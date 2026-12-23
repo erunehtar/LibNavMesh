@@ -66,6 +66,7 @@ local print = print
 local setmetatable = setmetatable
 local sort = table.sort
 local sqrt = math.sqrt
+local sub = string.sub
 local tinsert = table.insert
 local tonumber = tonumber
 local tostring = tostring
@@ -107,7 +108,7 @@ local TILE_ENCODING = {
     ZLIB = 1, -- Enum.CompressionMethod.Zlib.
     FIELDS = {
         "cellMap", "fineTriangles", "clusterGraph", "clusterPaths", "groupExtras", "groundMasks", "layerCells", "layerPieces", "layerMasks", "layerLinks", "linkGaps",
-        "slides",
+        "slides", "landmarkTimes",
     },
     DecodeBase64 = C_EncodingUtil and C_EncodingUtil.DecodeBase64,
     DecompressString = C_EncodingUtil and C_EncodingUtil.DecompressString,
@@ -226,6 +227,16 @@ local TRAVEL = {
     SWIM_PENALTY = 1.01, -- Cost of swimming as a multiple of its real time, so that the dry route wins a near tie; reported times leave it out.
     DEEP_WATER_PENALTY = 4, -- Default cost of swimming in deep water, where the player fatigues, as a multiple of swimming elsewhere.
     COST_TOLERANCE = 0.000001, -- Relative difference below which two costs count as equal.
+}
+
+-- Landmarks: entrances with known travel times from and to every other, which bound the time a cluster search still needs (see
+-- docs/NAVMESH_COMPILER.md#landmark-times).
+local LANDMARK = {
+    HEADER_BYTES = 68, -- Bytes before the first time: uint16 landmark count, uint16 milliseconds per time unit and a uint32 offset per cluster.
+    ENTRANCE_BYTES = 4, -- Bytes of an entrance's times per landmark: uint16 time from it, then to it.
+    NO_WAY = 65535, -- Stored time where there is no way.
+    PACES = { 1 / 7, 1.01 / 4.7222218513489, 4 * 1.01 / 4.7222218513489 }, -- Seconds per yard of the stored times, by triangle code; must match navmesh_compile.
+    MAX_BOUNDS = 6, -- Bounds a search keeps, the best at the origin; each costs a byte call per entrance reached, and more hardly save expansions.
 }
 
 -- Terrain sampling and walkability
@@ -375,6 +386,7 @@ LibNavMesh.DEBUG = false
 --- @field layerLinks string? Links of 4 bytes between a cell's nodes and those of the same or a neighboring cell.
 --- @field linkGaps string? Sample pairs of 6 bytes where two linked nodes are a step too high apart, by cell.
 --- @field slides string? Ways down steep ground: the first slide of each cluster, then slides of 6 bytes.
+--- @field landmarkTimes string? Travel times of every cluster entrance from and to the map's landmarks, in the cluster graph's order.
 
 --- Stable registration errors returned for generated data.
 --- @alias LibNavMesh.RegisterTileErrorCode
@@ -393,6 +405,14 @@ local compiledTilesByIndex = {}
 local mapTileCounts = {} --- @type table<integer, integer> Registered tiles per map ID.
 local mapClusterGraphCounts = {} --- @type table<integer, integer> Registered tiles with a cluster graph per map ID.
 local hierarchicalMaps = {} --- @type table<integer, boolean> Maps whose every registered tile has a cluster graph.
+
+--- Landmarks of a map, by the first registered tile with landmark times.
+--- @class LibNavMesh.MapLandmarks
+--- @field header string Landmark count and time unit as stored; tiles compiled together share them.
+--- @field count integer Landmarks of the map.
+--- @field unit number Seconds per unit of a stored time.
+--- @field tiles integer Registered tiles with this header; the times are used only when it counts every tile of the map.
+local mapLandmarks = {} --- @type table<integer, LibNavMesh.MapLandmarks> Landmarks by map ID.
 
 ------------------------------------------------------------------------------------------------------------------------
 -- Data registration
@@ -555,6 +575,7 @@ function LibNavMesh.RegisterTile(tile)
         or (tile.clusterPaths ~= nil and (type(tile.clusterPaths) ~= "string" or #tile.clusterPaths < CLUSTER_GRAPH_HEADER_BYTES or not tile.clusterGraph))
         or (tile.slides ~= nil and (type(tile.slides) ~= "string" or #tile.slides < SLIDE.HEADER_BYTES
             or (#tile.slides - SLIDE.HEADER_BYTES) % SLIDE.BYTES ~= 0))
+        or (tile.landmarkTimes ~= nil and (type(tile.landmarkTimes) ~= "string" or #tile.landmarkTimes < LANDMARK.HEADER_BYTES or not tile.clusterGraph))
     -- The surface fields come together or not at all; their records have fixed sizes.
     local surfaceFields = {
         groupExtras = SURFACE.GROUP_EXTRA_BYTES,
@@ -602,6 +623,7 @@ function LibNavMesh.RegisterTile(tile)
             and existing.layerLinks == tile.layerLinks
             and existing.linkGaps == tile.linkGaps
             and existing.slides == tile.slides
+            and existing.landmarkTimes == tile.landmarkTimes
         if identical then
             return true
         end
@@ -624,6 +646,18 @@ function LibNavMesh.RegisterTile(tile)
     end
     -- A cluster graph is only usable when it was compiled together with every neighboring tile.
     hierarchicalMaps[tile.mapID] = mapClusterGraphCounts[tile.mapID] == mapTileCounts[tile.mapID]
+    if tile.landmarkTimes then
+        local header = sub(tile.landmarkTimes, 1, 4)
+        local landmarks = mapLandmarks[tile.mapID]
+        if not landmarks then
+            local countLow, countHigh, unitLow, unitHigh = byte(header, 1, 4)
+            landmarks = { header = header, count = countLow + countHigh * 256, unit = (unitLow + unitHigh * 256) / 1000, tiles = 0 }
+            mapLandmarks[tile.mapID] = landmarks
+        end
+        if landmarks.header == header then
+            landmarks.tiles = landmarks.tiles + 1
+        end
+    end
     return true
 end
 
@@ -3048,6 +3082,8 @@ end
 --- @field entranceY number[] Each decoded entrance's midpoint on the horizontal-on-map axis.
 --- @field clusterA integer[] Cluster of each decoded entrance's owner leaf.
 --- @field clusterB integer[] Cluster of the leaf across each decoded entrance's owner side.
+--- @field times string? Packed landmark times of the tile.
+--- @field timesOffset integer Zero-based byte offset of the first entrance's landmark times.
 
 -- Decoded cluster graph blocks by tile and local cluster index.
 local clusterBlockCache = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledTile, table<integer, LibNavMesh.ClusterBlock>>
@@ -3103,9 +3139,15 @@ local function GetClusterBlock(tiles, cluster)
             low, high = byte(data, offset - 1, offset) -- The last count holds every edge.
             offset = offset + (low + high * 256) * edgeBytes
         end
+        local times, timesOffset = tile.landmarkTimes, 0
+        if times then
+            byte1, byte2, byte3, byte4 = byte(times, localCluster * 4 + 5, localCluster * 4 + 8)
+            timesOffset = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
+        end
         block = {
             data = data, keys = keys, indexOf = indexOf, rows = rows, countBytes = countBytes, maskOffset = maskOffset, mode = mode, inHub = {},
             entranceX = entranceX, entranceY = entranceY, clusterA = clusterA, clusterB = clusterB,
+            times = times, timesOffset = timesOffset,
         }
         tileBlocks[localCluster] = block
     end
@@ -3295,6 +3337,92 @@ function Surface.LoadIncomingSlides(context, cluster)
     end
 end
 
+--- Choose the landmark bounds of a cluster search: those that promise the most at the origin's entrances.
+--- Each bounds the time from an entrance to the destination by constant + stored time * scale. The way from a landmark to the destination is
+--- no longer than through the entrance, and the way from the entrance to a landmark no longer than through the destination.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param originCluster integer Cluster containing the origin.
+--- @param destinationCluster integer Cluster containing the destination.
+--- @param fromOrigin table<integer, number> Negated costs from the origin to nodes of its cluster.
+--- @param toDestination table<integer, number> Negated costs from nodes of the destination's cluster to the destination.
+--- @return integer count Bounds chosen, best first; 0 when the map has no usable landmark times.
+--- @return integer entranceBytes Bytes of one entrance's times.
+--- @return integer[] offsets Byte offset of each bound's time within an entrance's times.
+--- @return number[] constants Constant of each bound, in seconds.
+--- @return number[] scales Seconds per unit of each bound's time, negative for a time from a landmark.
+function Surface.ChooseLandmarkBounds(context, originCluster, destinationCluster, fromOrigin, toDestination)
+    local offsets, constants, scales, ranks = {}, {}, {}, {}
+    local tiles, mapID = context.tiles, context.destination.mapID
+    local landmarks = mapLandmarks[mapID]
+    local originBlock, destinationBlock = GetClusterBlock(tiles, originCluster), GetClusterBlock(tiles, destinationCluster)
+    -- A tile without times would leave a gap in the bounds, and the search never reopens an entrance it closed too early.
+    if not landmarks or landmarks.tiles ~= mapTileCounts[mapID] or not originBlock or not destinationBlock then
+        return 0, 0, offsets, constants, scales
+    end
+
+    -- No route is faster than its stored time by more than the most any movement class is.
+    local paces, storedPaces = context.paces, LANDMARK.PACES
+    local unit = min(paces[1] / storedPaces[1], paces[2] / storedPaces[2], paces[3] / storedPaces[3]) * landmarks.unit
+    local landmarkBytes, noWay = LANDMARK.ENTRANCE_BYTES, LANDMARK.NO_WAY
+    local entranceBytes = landmarks.count * landmarkBytes
+    local originKeys, originTimes = originBlock.keys, originBlock.times
+    local destinationKeys, destinationTimes = destinationBlock.keys, destinationBlock.times
+    local count = 0
+    for landmarkOffset = 0, entranceBytes - landmarkBytes, landmarkBytes do
+        -- Both times of an entrance come from one byte call: the searches are mostly short, and their share of this setup is large.
+        local fromConstant, toConstant = huge, huge
+        local place = destinationBlock.timesOffset + landmarkOffset
+        for index = 1, #destinationKeys do
+            local rest = toDestination[destinationKeys[index]]
+            if rest then
+                local fromLow, fromHigh, toLow, toHigh = byte(destinationTimes, place + 1, place + 4)
+                local fromTime, toTime = fromLow + fromHigh * 256, toLow + toHigh * 256
+                if fromTime < noWay then
+                    fromConstant = min(fromConstant, fromTime * unit - rest)
+                end
+                -- An entrance that cannot reach the landmark leaves the way there without a bound.
+                toConstant = min(toConstant, toTime < noWay and -rest - toTime * unit or -huge)
+            end
+            place = place + entranceBytes
+        end
+
+        fromConstant, toConstant = fromConstant - unit, toConstant - unit -- Both times are rounded to the nearest unit.
+        local fromRank, toRank = huge, huge
+        place = originBlock.timesOffset + landmarkOffset
+        for index = 1, #originKeys do
+            if fromOrigin[originKeys[index]] then
+                local fromLow, fromHigh, toLow, toHigh = byte(originTimes, place + 1, place + 4)
+                local fromTime, toTime = fromLow + fromHigh * 256, toLow + toHigh * 256
+                if fromTime < noWay then
+                    fromRank = min(fromRank, fromConstant - fromTime * unit)
+                end
+                if toTime < noWay then
+                    toRank = min(toRank, toConstant + toTime * unit)
+                end
+            end
+            place = place + entranceBytes
+        end
+
+        for direction = 0, 1 do
+            local rank = direction == 0 and fromRank or toRank
+            if rank > -huge and rank < huge then
+                local slot = count + 1
+                while slot > 1 and ranks[slot - 1] < rank do
+                    slot = slot - 1
+                end
+                if slot <= LANDMARK.MAX_BOUNDS then
+                    tinsert(ranks, slot, rank)
+                    tinsert(offsets, slot, landmarkOffset + direction * 2)
+                    tinsert(constants, slot, direction == 0 and fromConstant or toConstant)
+                    tinsert(scales, slot, direction == 0 and -unit or unit)
+                    count = min(count + 1, LANDMARK.MAX_BOUNDS)
+                end
+            end
+        end
+    end
+    return count, entranceBytes, offsets, constants, scales
+end
+
 --- Find the sequence of cluster entrances from the origin to the destination over the precomputed cluster graph.
 --- @param context LibNavMesh.SearchContext Query state.
 --- @param originCluster integer Cluster containing the origin.
@@ -3320,6 +3448,10 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     local blocks = {} --- @type table<integer, LibNavMesh.ClusterBlock|false> Blocks by cluster, or false without a cluster graph.
     local heap, scores = {}, {} --- @type integer[], number[]
     local heapSize = PushFindPathHeap(heap, scores, 0, FIND_PATH_ORIGIN, 0)
+    local boundCount, entranceBytes, boundOffsets, boundConstants, boundScales =
+        Surface.ChooseLandmarkBounds(context, originCluster, destinationCluster, fromOrigin, toDestination)
+    local noWay = LANDMARK.NO_WAY -- A function local for the edge loop.
+    local bounds = {} --- @type table<integer, number> Least time from each entrance reached to the destination, in seconds.
 
     --- Return the midpoint of an entrance of a block: from the block, decoding it there on first use, or else from the query's cache.
     --- @param block LibNavMesh.ClusterBlock Block the entrance was reached in.
@@ -3357,8 +3489,18 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
             end
         end
         distance[node], parent[node], parentCluster[node] = cost, current, cluster
-        local deltaX, deltaY = destination.worldX - nodeX, destination.worldY - nodeY
-        heapSize = PushFindPathHeap(heap, scores, heapSize, node, cost + sqrt(deltaX * deltaX + deltaY * deltaY) * fastestPace)
+        local deltaX, deltaY = destinationX - nodeX, destinationY - nodeY
+        local bound = sqrt(deltaX * deltaX + deltaY * deltaY) * fastestPace
+        if block then
+            for number = 1, boundCount do
+                local time = ReadUInt16(block.times, block.timesOffset + (index - 1) * entranceBytes + boundOffsets[number])
+                if time < noWay then
+                    bound = max(bound, boundConstants[number] + time * boundScales[number])
+                end
+            end
+            bounds[node] = bound
+        end
+        heapSize = PushFindPathHeap(heap, scores, heapSize, node, cost + bound)
     end
 
     while true do
@@ -3438,6 +3580,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                         local countOffset = countBytes > 2 and offset + fallTier * 2 or offset
                         local countLow, countHigh = byte(data, countOffset + 1, countOffset + 2)
                         local edgeBytes, edgeScale = CLUSTER_EDGE_BYTES[block.mode], edgeScales[block.mode]
+                        local times, timesOffset = block.times, block.timesOffset
                         offset = offset + countBytes
                         for edgeOffset = offset, offset + (countLow + countHigh * 256) * edgeBytes - 1, edgeBytes do
                             -- The low 9 bits are the target index and the high 15 bits the first length; several edges may share a target.
@@ -3465,8 +3608,26 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                                     end
                                     if nodeX then
                                         distance[node], parent[node], parentCluster[node] = cost, current, cluster
-                                        local deltaX, deltaY = destinationX - nodeX, destinationY - nodeY
-                                        local score = cost + sqrt(deltaX * deltaX + deltaY * deltaY) * fastestPace
+                                        -- Kept per entrance: reading the landmark times again would cost a byte call per bound.
+                                        local bound = known and bounds[node]
+                                        if not bound then
+                                            local deltaX, deltaY = destinationX - nodeX, destinationY - nodeY
+                                            bound = sqrt(deltaX * deltaX + deltaY * deltaY) * fastestPace
+                                            local entranceTimes = timesOffset + (target - 1) * entranceBytes
+                                            for number = 1, boundCount do
+                                                local place = entranceTimes + boundOffsets[number]
+                                                local timeLow, timeHigh = byte(times, place + 1, place + 2)
+                                                local time = timeLow + timeHigh * 256
+                                                if time < noWay then
+                                                    local landmarkBound = boundConstants[number] + time * boundScales[number]
+                                                    if landmarkBound > bound then
+                                                        bound = landmarkBound
+                                                    end
+                                                end
+                                            end
+                                            bounds[node] = bound
+                                        end
+                                        local score = cost + bound
 
                                         -- Push onto the heap, as PushFindPathHeap does: sift up from the new last slot.
                                         heapSize = heapSize + 1

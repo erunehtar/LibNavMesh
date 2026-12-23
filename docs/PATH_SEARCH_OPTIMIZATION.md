@@ -85,6 +85,11 @@ tools\lua51\bin\lua51.exe tools\benchmarks\quality.lua compare before.txt after.
 | Pulling tight coarse to fine: the first pass to 0.5 yd, later passes to 0.05 yd | 14 to 30% more instructions for pulling tight: later passes have more corners than the first, and each takes more steps to settle from 0.5 yd |
 | Placing a pulled corner from where its trial line was blocked | No new place to try: the blocked point lies on the line just tested, so the line from the anchor through it is the same line |
 | Moving each entrance crossing to the best point of its entrance (kept for later) | Fixes routes that pass a representative portal, such as one going 25 yd past its goal; total time 0.05% less, but 11 to 23 routes per random set over 1% slower, and the second smoothing pass is still needed |
+| Landmark bounds from distances in yards instead of travel times | 1 to 15 points more of the expansions left, as water makes a yard take longer |
+| Landmark bounds from one direction only, the times from each landmark | Half the data, but 9 to 16 points more of the expansions left |
+| Landmarks spread evenly by travel time instead of chosen on training routes | Up to 19 points more of the expansions left; the same on 2991 |
+| 16 landmarks instead of 8 | At most 2 points fewer of the expansions left, for twice the data |
+| Reading 4 or 8 landmark bounds per entrance instead of 6 | 4 make plaguelands-stranglethorn's cluster search take a third more instructions; 8 save hardly any expansions and read more |
 
 ## Ideas
 

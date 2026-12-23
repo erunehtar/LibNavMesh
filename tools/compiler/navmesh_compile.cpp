@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -17,8 +19,10 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <queue>
+#include <random>
 #include <set>
 #include <regex>
 #include <unordered_map>
@@ -88,6 +92,8 @@ constexpr std::uint8_t kTriangleSteep = 4; // Steep ground, which a player only 
 // Placed-object collision and player movement. The player's collision radius and height are read per version from the export's DB2 tables
 // (ReadPlayerSize); the values below are not in client data. Sources are recorded in docs/PLAYER_MOVEMENT.md.
 constexpr double kSwimDepth = 1.52; // Yards of water at which a player starts to swim; shallower water is walked through like dry ground.
+constexpr double kRunSpeed = 7.0; // Yards per second of a player running without bonuses; the same in every version of the game.
+constexpr double kSwimSpeed = 4.7222218513489; // Yards per second of a player swimming without bonuses; the same in every version of the game.
 constexpr double kStepHeight = 1.15; // Yards a player walks up without jumping: between the highest rise walked in game (1.134) and the lowest blocked (1.169).
 constexpr int kRasterPerCell = 16; // Raster samples per cell side: kGridStep / 8, about 0.26 yd.
 constexpr int kRasterSide = kCellsPerAxis * kRasterPerCell; // Raster samples per tile side.
@@ -174,7 +180,7 @@ constexpr int kReachabilityHubs = 16; // Largest strongly connected entrance gro
 // With liquids, an edge stores its length in each movement class, and the runtime takes the cheapest at the query's speeds. The
 // compiler searches at these run-to-swim speed ratios, from aquatic form to a fast mount, and at these deep water penalties, and
 // keeps an edge per length split that is needed to stay within the pruning tolerance at every one of them.
-constexpr double kRunSwimRatios[] = {0.75, 1.4823530, 3.0};
+constexpr double kRunSwimRatios[] = {0.75, kRunSpeed / kSwimSpeed, 3.0};
 constexpr double kDeepPenalties[] = {1.5, 4.0, 10.0};
 
 // Cluster graph layout; the runtime must match.
@@ -210,6 +216,21 @@ constexpr unsigned int kPathSurfacesFlag = 1u << 15; // On a point's Z, or on a 
 constexpr unsigned int kPathMissingFlag = 1u << 14; // On a path's header: no path is stored, and the runtime searches the hop.
 constexpr unsigned int kPathMaxPoints = kPathMissingFlag - 1; // Inner points a header can count.
 constexpr int kPathPieceSlots = 64; // A stored surface is 1 + its cell in the cluster * this + its piece number; 0 is the ground.
+
+// Landmarks: entrances whose travel times from and to every other entrance bound the time a search still needs (see
+// docs/NAVMESH_COMPILER.md#landmark-times). Times are at the paces below, the runtime's defaults; the runtime must match.
+constexpr double kLandmarkWalkPace = 1.0 / kRunSpeed; // Seconds per yard.
+constexpr double kLandmarkSwimPace = 1.01 / kSwimSpeed; // With the runtime's TRAVEL.SWIM_PENALTY.
+constexpr std::array<double, kMoveClassCount> kLandmarkPaces = {kLandmarkWalkPace, kLandmarkSwimPace, kLandmarkSwimPace * 4.0}; // By class; 4 is TRAVEL.DEEP_WATER_PENALTY.
+constexpr std::size_t kLandmarkCount = 8; // Landmarks stored per map.
+constexpr std::size_t kLandmarkCandidates = 32; // Entrances they are chosen from, a bit each in a 32-bit mask.
+constexpr std::size_t kLandmarkSources = 40; // Origins of the training routes the candidates are judged on.
+constexpr std::size_t kLandmarkRoutesPerSource = 3; // Two to anywhere, and one of the length below.
+constexpr double kLandmarkShortRoute[] = {60.0, 900.0}; // Seconds a short training route takes, at least and at most.
+constexpr int kLandmarkShortTries = 200; // Random destinations tried for it.
+constexpr unsigned int kLandmarkSeed = 12345; // Fixed, so that a map always compiles to the same data.
+constexpr std::size_t kLandmarkHeaderBytes = 4 + kClustersPerTile * 4;
+constexpr unsigned int kLandmarkNoTime = 65535; // Stored where there is no way.
 
 // Layer pieces are leaves too, keyed above every triangle leaf by tile, cell and node; links are portals, keyed above every
 // triangle portal by the tile and index of the record held by their owner: the piece, or the lower-keyed of two pieces.
@@ -5809,6 +5830,7 @@ struct CompiledTile
     std::vector<std::uint8_t> fineTriangles;
     std::vector<std::uint8_t> clusterGraph;
     std::vector<std::uint8_t> clusterPaths;
+    std::vector<std::uint8_t> landmarkTimes;
 
     // The surface encoding, the terrain inputs kept until tiles are joined, and the packed fields.
     SurfaceEncoding surfaceData;
@@ -6019,6 +6041,10 @@ void WriteLuaFile(const fs::path& outputPath, const Options& options, const Comp
     if (!tile.clusterPaths.empty())
     {
         WriteByteString(output, "clusterPaths", tile.clusterPaths);
+    }
+    if (!tile.landmarkTimes.empty())
+    {
+        WriteByteString(output, "landmarkTimes", tile.landmarkTimes);
     }
     const std::array<std::pair<const char*, const std::vector<std::uint8_t>*>, 8> surfaceFields = {{
         {"groupExtras", &tile.groupExtras},
@@ -7729,6 +7755,25 @@ struct GraphEdge
     std::vector<PathPoint> points;
 };
 
+/// The cluster graph's edges in one direction, as seconds between numbered entrances. Flat, as every landmark search scans all of it.
+struct LandmarkGraph
+{
+    struct Arc
+    {
+        int node;
+        float seconds;
+    };
+    std::vector<std::size_t> start; // First arc of each entrance, and the end.
+    std::vector<Arc> arcs;
+};
+
+/// A route landmark candidates are judged on.
+struct TrainingRoute
+{
+    std::vector<std::uint32_t> savers; // For each entrance the search expands and no chosen landmark saves yet, the candidates that would.
+    std::size_t expanded = 0; // Entrances it expands without landmarks.
+};
+
 /// A path kept between two entrances: its length in each class, its tier and its straightened points.
 struct EdgeVariant
 {
@@ -7804,6 +7849,7 @@ public:
         RunTimedStep("Grouping cluster entrances", [&]() { CollectEntrances(); });
         RunTimedStep("Computing intra-cluster costs", [&]() { ComputeIntraClusterCosts(); });
         RunTimedStep("Computing hub reachability", [&]() { ComputeHubReachability(); });
+        RunTimedStep("Choosing landmarks", [&]() { ChooseLandmarks(); });
         RunTimedStep("Encoding cluster graphs", [&]() { EncodeTiles(); });
     }
 
@@ -10597,6 +10643,320 @@ private:
         {
             bytes.push_back(static_cast<std::uint8_t>((value >> shift) & 0xFF));
         }
+    }
+
+    // Find the travel time from an entrance to every other along a graph's arcs, infinite where there is no way.
+    static void FindLandmarkTimes(const LandmarkGraph& graph, int source, std::vector<double>& times)
+    {
+        thread_local std::vector<std::pair<double, int>> queue; // Kept between searches, so that it grows once per thread.
+        const std::greater<> later;
+        times.assign(graph.start.size() - 1, std::numeric_limits<double>::infinity());
+        times[source] = 0.0;
+        queue.assign(1, {0.0, source});
+        while (!queue.empty())
+        {
+            const auto [seconds, node] = queue.front();
+            std::pop_heap(queue.begin(), queue.end(), later);
+            queue.pop_back();
+            if (seconds > times[node])
+            {
+                continue;
+            }
+            for (std::size_t index = graph.start[node]; index < graph.start[node + 1]; ++index)
+            {
+                const LandmarkGraph::Arc& arc = graph.arcs[index];
+                const double reached = seconds + arc.seconds;
+                if (reached < times[arc.node])
+                {
+                    times[arc.node] = reached;
+                    queue.emplace_back(reached, arc.node);
+                    std::push_heap(queue.begin(), queue.end(), later);
+                }
+            }
+        }
+    }
+
+    // Choose the map's landmarks and store every entrance's travel times from and to them. Candidates are spread over the largest
+    // hub, and those are kept that save the most expansions on random training routes, every route counting the same.
+    void ChooseLandmarks()
+    {
+        std::vector<int> nodeOf(portals_.size(), -1);
+        std::vector<int> entrances; // Portal of each numbered entrance.
+        std::vector<int> pool; // Entrances a landmark may be: any but links and slides in the largest hub at the highest fall tier.
+        for (const auto& [cluster, portals] : clusterEntrances_)
+        {
+            for (const int portal : portals)
+            {
+                if (nodeOf[portal] >= 0)
+                {
+                    continue;
+                }
+                nodeOf[portal] = static_cast<int>(entrances.size());
+                const auto& [reaches, reachedBy] = hubMasks_.at(portal)[kFallTierCount - 1];
+                if (portals_[portal].direction < 0 && portals_[portal].slide < 0 && (reaches & reachedBy & 1) != 0)
+                {
+                    pool.push_back(nodeOf[portal]);
+                }
+                entrances.push_back(portal);
+            }
+        }
+        if (pool.empty())
+        {
+            std::cout << "Landmarks: none, as no entrance can be one\n";
+            return;
+        }
+
+        // Every fall tier's edges, so that the times bound a query of any fall limit.
+        std::array<LandmarkGraph, 2> graphs; // Along the edges, then against them.
+        const auto forEachEdge = [&](const auto& visit)
+        {
+            for (const auto& [cluster, portals] : clusterEntrances_)
+            {
+                const std::vector<std::vector<GraphEdge>>& edges = clusterEdges_.at(cluster);
+                for (std::size_t source = 0; source < portals.size(); ++source)
+                {
+                    for (const GraphEdge& edge : edges[source])
+                    {
+                        visit(nodeOf[portals[source]], nodeOf[portals[edge.target]], edge);
+                    }
+                }
+            }
+        };
+        for (LandmarkGraph& graph : graphs)
+        {
+            graph.start.assign(entrances.size() + 2, 0);
+        }
+        // Counted two places up, so that filling the arcs leaves each start in its place.
+        forEachEdge([&](int from, int to, const GraphEdge&)
+        {
+            ++graphs[0].start[from + 2];
+            ++graphs[1].start[to + 2];
+        });
+        for (LandmarkGraph& graph : graphs)
+        {
+            std::partial_sum(graph.start.begin(), graph.start.end(), graph.start.begin());
+            graph.arcs.resize(graph.start.back());
+        }
+        forEachEdge([&](int from, int to, const GraphEdge& edge)
+        {
+            double seconds = 0.0;
+            for (int kind = 0; kind < kMoveClassCount; ++kind)
+            {
+                seconds += edge.lengths[kind] / kGraphCostScale * kLandmarkPaces[kind];
+            }
+            graphs[0].arcs[graphs[0].start[from + 1]++] = {to, static_cast<float>(seconds)};
+            graphs[1].arcs[graphs[1].start[to + 1]++] = {from, static_cast<float>(seconds)};
+        });
+        for (LandmarkGraph& graph : graphs)
+        {
+            graph.start.pop_back();
+        }
+
+        // Each candidate is the entrance farthest from those before it, so the times from them are found one after another.
+        std::vector<int> candidates;
+        std::array<std::vector<std::vector<double>>, 2> times; // From each candidate, then to it.
+        std::vector<double> nearest;
+        FindLandmarkTimes(graphs[0], pool[0], nearest);
+        while (candidates.size() < std::min(kLandmarkCandidates, pool.size()))
+        {
+            candidates.push_back(*std::max_element(pool.begin(), pool.end(), [&](int left, int right) { return nearest[left] < nearest[right]; }));
+            std::vector<double>& from = times[0].emplace_back();
+            FindLandmarkTimes(graphs[0], candidates.back(), from);
+            for (const int node : pool)
+            {
+                nearest[node] = candidates.size() == 1 ? from[node] : std::min(nearest[node], from[node]);
+            }
+        }
+        times[1].resize(candidates.size());
+        ParallelFor(candidates.size(), [&](std::size_t index) { FindLandmarkTimes(graphs[1], candidates[index], times[1][index]); });
+
+        std::vector<TrainingRoute> routes(kLandmarkSources * kLandmarkRoutesPerSource);
+        ParallelFor(kLandmarkSources, [&](std::size_t source)
+        {
+            // Seeded per source, so that the routes do not depend on which thread takes it. The distributions of <random> may differ by library.
+            std::mt19937 random(kLandmarkSeed + static_cast<unsigned int>(source));
+            const auto pick = [&]() { return pool[random() % pool.size()]; };
+            thread_local std::vector<double> reached;
+            FindLandmarkTimes(graphs[0], pick(), reached);
+            std::array<int, kLandmarkRoutesPerSource> targets = {pick(), pick(), -1};
+            for (int attempt = 0; attempt < kLandmarkShortTries && targets[2] < 0; ++attempt)
+            {
+                const int target = pick();
+                targets[2] = reached[target] >= kLandmarkShortRoute[0] && reached[target] <= kLandmarkShortRoute[1] ? target : -1;
+            }
+            for (std::size_t index = 0; index < targets.size(); ++index)
+            {
+                if (targets[index] >= 0)
+                {
+                    TraceTrainingRoute(entrances, reached, targets[index], times, routes[source * kLandmarkRoutesPerSource + index]);
+                }
+            }
+        });
+
+        double unsaved = 1.0;
+        const std::vector<std::size_t> chosen = PickLandmarks(routes, candidates.size(), unsaved);
+        std::cout << "Landmarks: " << chosen.size() << " of " << candidates.size() << " candidates, which leave " << std::round(unsaved * 1000.0) / 10.0
+            << "% of the training routes' expansions, at world";
+        for (const std::size_t landmark : chosen)
+        {
+            const GraphPortal& portal = portals_[entrances[candidates[landmark]]];
+            std::cout << " (" << std::lround(portal.worldX) << ", " << std::lround(portal.worldY) << ')';
+        }
+        std::cout << '\n';
+        EncodeLandmarkTimes(nodeOf, chosen, times);
+    }
+
+    // Record which candidates would save each entrance that the search of a route expands. A* expands an entrance when its time from the
+    // origin plus the bound on the rest is below the route's time.
+    void TraceTrainingRoute(const std::vector<int>& entrances, const std::vector<double>& reached, int target,
+        const std::array<std::vector<std::vector<double>>, 2>& times, TrainingRoute& route) const
+    {
+        const GraphPortal& end = portals_[entrances[target]];
+        for (std::size_t node = 0; node < entrances.size(); ++node)
+        {
+            const double rest = reached[target] - reached[node];
+            if (rest <= 0.0)
+            {
+                continue;
+            }
+            const GraphPortal& portal = portals_[entrances[node]];
+            if (std::hypot(portal.worldX - end.worldX, portal.worldY - end.worldY) * kLandmarkWalkPace >= rest)
+            {
+                continue;
+            }
+            ++route.expanded;
+            std::uint32_t savers = 0;
+            for (std::size_t candidate = 0; candidate < times[0].size(); ++candidate)
+            {
+                const double to = times[1][candidate][node];
+                if (times[0][candidate][target] - times[0][candidate][node] >= rest
+                    || (to < std::numeric_limits<double>::infinity() && to - times[1][candidate][target] >= rest))
+                {
+                    savers |= 1U << candidate;
+                }
+            }
+            if (savers != 0)
+            {
+                route.savers.push_back(savers);
+            }
+        }
+    }
+
+    // Pick landmarks one at a time, each the candidate that saves the most on top of those before it, as a share of each route's
+    // expansions. Sets unsaved to the mean share left.
+    static std::vector<std::size_t> PickLandmarks(std::vector<TrainingRoute>& routes, std::size_t candidateCount, double& unsaved)
+    {
+        std::vector<std::size_t> chosen;
+        std::vector<std::array<std::uint32_t, kLandmarkCandidates>> saved(routes.size());
+        const auto routeCount = std::count_if(routes.begin(), routes.end(), [](const TrainingRoute& route) { return route.expanded > 0; });
+        std::uint32_t taken = 0;
+        while (chosen.size() < std::min(kLandmarkCount, candidateCount))
+        {
+            ParallelFor(routes.size(), [&](std::size_t index)
+            {
+                saved[index].fill(0);
+                for (const std::uint32_t savers : routes[index].savers)
+                {
+                    for (std::uint32_t rest = savers; rest != 0; rest &= rest - 1)
+                    {
+                        ++saved[index][std::countr_zero(rest)];
+                    }
+                }
+            });
+            // Summed in route order, so that rounding cannot change the choice between runs.
+            std::array<double, kLandmarkCandidates> gains{};
+            for (std::size_t index = 0; index < routes.size(); ++index)
+            {
+                for (std::size_t candidate = 0; candidate < candidateCount && routes[index].expanded > 0; ++candidate)
+                {
+                    gains[candidate] += static_cast<double>(saved[index][candidate]) / static_cast<double>(routes[index].expanded);
+                }
+            }
+            std::size_t best = candidateCount;
+            for (std::size_t candidate = 0; candidate < candidateCount; ++candidate)
+            {
+                if ((taken >> candidate & 1U) == 0 && (best == candidateCount || gains[candidate] > gains[best]))
+                {
+                    best = candidate;
+                }
+            }
+            taken |= 1U << best;
+            chosen.push_back(best);
+            unsaved -= routeCount > 0 ? gains[best] / static_cast<double>(routeCount) : 0.0;
+            for (TrainingRoute& route : routes)
+            {
+                std::erase_if(route.savers, [&](std::uint32_t savers) { return (savers >> best & 1U) != 0; });
+            }
+        }
+        return chosen;
+    }
+
+    // Layout: uint16 landmark count, uint16 time unit in milliseconds, 16 uint32 cluster offsets, then per cluster and entrance, in the
+    // order of the cluster graph, two uint16 per landmark: the time from it and the time to it.
+    void EncodeLandmarkTimes(const std::vector<int>& nodeOf, const std::vector<std::size_t>& chosen, const std::array<std::vector<std::vector<double>>, 2>& times)
+    {
+        double longest = 0.0;
+        for (const std::vector<std::vector<double>>& direction : times)
+        {
+            for (const std::size_t landmark : chosen)
+            {
+                for (const double seconds : direction[landmark])
+                {
+                    longest = seconds < std::numeric_limits<double>::infinity() ? std::max(longest, seconds) : longest;
+                }
+            }
+        }
+        const int unit = std::max(1, static_cast<int>(std::ceil(longest * 1000.0 / (kLandmarkNoTime - 1))));
+        if (unit > 65535)
+        {
+            Fail("a travel time of " + std::to_string(longest) + " s from or to a landmark does not fit the landmark times");
+        }
+
+        std::atomic<std::size_t> byteCount{0};
+        ParallelFor(views_.size(), [&](std::size_t viewIndex)
+        {
+            CompiledTile& tile = *views_[viewIndex].tile;
+            const int firstCluster = (tile.tileY * 64 + tile.tileX) * kClustersPerTile;
+            std::size_t entranceCount = 0;
+            for (int local = 0; local < kClustersPerTile; ++local)
+            {
+                const auto entrances = clusterEntrances_.find(firstCluster + local);
+                entranceCount += entrances != clusterEntrances_.end() ? entrances->second.size() : 0;
+            }
+            std::vector<std::uint8_t>& bytes = tile.landmarkTimes;
+            bytes.reserve(kLandmarkHeaderBytes + entranceCount * chosen.size() * 4);
+            PutU16(bytes, static_cast<unsigned int>(chosen.size()));
+            PutU16(bytes, static_cast<unsigned int>(unit));
+            std::size_t offset = kLandmarkHeaderBytes;
+            for (int local = 0; local < kClustersPerTile; ++local)
+            {
+                PutU32(bytes, static_cast<std::uint32_t>(offset));
+                const auto entrances = clusterEntrances_.find(firstCluster + local);
+                offset += entrances != clusterEntrances_.end() ? entrances->second.size() * chosen.size() * 4 : 0;
+            }
+            for (int local = 0; local < kClustersPerTile; ++local)
+            {
+                const auto entrances = clusterEntrances_.find(firstCluster + local);
+                if (entrances == clusterEntrances_.end())
+                {
+                    continue;
+                }
+                for (const int portal : entrances->second)
+                {
+                    for (const std::size_t landmark : chosen)
+                    {
+                        for (const std::vector<std::vector<double>>& direction : times)
+                        {
+                            const double seconds = direction[landmark][nodeOf[portal]];
+                            PutU16(bytes, seconds < std::numeric_limits<double>::infinity()
+                                ? static_cast<unsigned int>(std::lround(seconds * 1000.0 / unit)) : kLandmarkNoTime);
+                        }
+                    }
+                }
+            }
+            byteCount += bytes.size();
+        });
+        std::cout << "Landmark times: longest " << std::lround(longest) << " s, in units of " << unit << " ms, " << byteCount << " bytes\n";
     }
 
     // The stored form of a surface on a path of a cluster: 0 for the ground, else 1 + the piece's cell in the cluster * kPathPieceSlots

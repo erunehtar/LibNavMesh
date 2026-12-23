@@ -682,6 +682,80 @@ while not asyncTime do
 end
 assert(asyncTime == travel(100, swimmer, 36, 100, 64, 100))
 
+-- Landmark times bound the time left from an entrance, and only on a map whose every tile has them.
+do
+    local surface = upvalue(core, "Surface")
+    local function u16(value)
+        return string.char(value % 256, math.floor(value / 256))
+    end
+    -- A graph without edges: entrance 1 in the first cluster, entrances 2 and 3 in the second. Their times are from the landmark, then to it.
+    local function landmarkTile(mapID, times, milliseconds)
+        local tile = makeTile(mapID, 0, "all")
+        local graphOffsets, graph, timeOffsets, packed = {}, {}, {}, {}
+        local graphSize, timesSize = 64, 68
+        for cluster = 0, 15 do
+            graphOffsets[#graphOffsets + 1], timeOffsets[#timeOffsets + 1] = u16(graphSize) .. u16(0), u16(timesSize) .. u16(0)
+            local keys = cluster == 0 and { 1 } or cluster == 1 and { 2, 3 } or {}
+            local block = u16(#keys)
+            for _, key in ipairs(keys) do
+                block = block .. u16(key) .. u16(0)
+                packed[#packed + 1] = u16(times[key][1]) .. u16(times[key][2])
+                timesSize = timesSize + 4
+            end
+            block = block .. ("\0"):rep(#keys * 18) -- Hub masks and edge counts.
+            graph[#graph + 1], graphSize = block, graphSize + #block
+        end
+        tile.clusterGraph = table.concat(graphOffsets) .. table.concat(graph)
+        tile.landmarkTimes = u16(1) .. u16(milliseconds or 1000) .. table.concat(timeOffsets) .. table.concat(packed)
+        return tile
+    end
+    local walking = { 1 / 7, 1.01 / 4.7222218513489, 4.04 / 4.7222218513489 }
+    local function choose(mapID, toDestination, paces)
+        local firstCluster = (31 * 64 + 31) * 16
+        local context = { tiles = upvalue(library.RegisterTile, "compiledTilesByIndex")[mapID], destination = { mapID = mapID }, paces = paces or walking }
+        return surface.ChooseLandmarkBounds(context, firstCluster, firstCluster + 1, { [1] = -3 }, toDestination)
+    end
+    local function same(value, expected)
+        return math.abs(value - expected) < 1e-9
+    end
+    local times = { { 10, 30 }, { 50, 5 }, { 52, 65535 } }
+
+    assert(library.RegisterTile(landmarkTile(140, times)))
+    assert(library.RegisterTile(landmarkTile(140, times)))
+    -- From the landmark, 50 + 2 s to the destination less one unit; to it, 2 - 5 s less one unit. The first promises 41 s, the second 26 s.
+    local count, entranceBytes, offsets, constants, scales = choose(140, { [2] = -2 })
+    assert(count == 2 and entranceBytes == 4 and offsets[1] == 0 and offsets[2] == 2)
+    assert(same(constants[1], 51) and same(scales[1], -1) and same(constants[2], -4) and same(scales[2], 1))
+    -- An entrance that cannot reach the landmark leaves only the bound from it, by the nearer entrance.
+    count, _, offsets, constants = choose(140, { [2] = -2, [3] = -1 })
+    assert(count == 1 and offsets[1] == 0 and same(constants[1], 51))
+    -- At twice every speed the stored times count half.
+    count, _, _, constants, scales = choose(140, { [2] = -2 }, { walking[1] / 2, walking[2] / 2, walking[3] / 2 })
+    assert(count == 2 and same(constants[1], 26.5) and same(scales[1], -0.5))
+    -- Without an entrance that reaches the destination there is nothing to bound.
+    assert(choose(140, {}) == 0)
+
+    for mapID, second in pairs({ [141] = false, [142] = 500 }) do
+        assert(library.RegisterTile(landmarkTile(mapID, times)))
+        assert(choose(mapID, { [2] = -2 }) == 2)
+        local neighbor = landmarkTile(mapID, times, second or nil)
+        neighbor.tileX = 30
+        neighbor.landmarkTimes = second and neighbor.landmarkTimes or nil
+        assert(library.RegisterTile(neighbor))
+        assert(choose(mapID, { [2] = -2 }) == 0, "landmarks used although a tile has none or others")
+    end
+
+    local short, graphless, number = landmarkTile(143, times), landmarkTile(143, times), landmarkTile(143, times)
+    short.landmarkTimes, graphless.clusterGraph, number.landmarkTimes = short.landmarkTimes:sub(1, 67), nil, 1
+    for _, malformed in ipairs({ short, graphless, number }) do
+        local result, resultCode = library.RegisterTile(malformed)
+        assert(result == nil and resultCode == "INVALID_ARGUMENT")
+    end
+    local changed = landmarkTile(140, { { 11, 30 }, { 50, 5 }, { 52, 65535 } })
+    local result, resultCode = library.RegisterTile(changed)
+    assert(result == nil and resultCode == "DUPLICATE_TILE")
+end
+
 -- The player's current speeds are the default: the second and fourth values of GetUnitSpeed.
 GetUnitSpeed = function() return 0, 14, 7, 9 end
 local mounted = support.loadLibrary()

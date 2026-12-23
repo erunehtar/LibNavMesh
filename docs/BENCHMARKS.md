@@ -391,3 +391,24 @@ Stage 4 of the work on search speed, first step: the cluster search reads each e
 - **Allocation is 17 to 26% lower:** the cluster search allocates 1.65, 1.69 and 12.13 MiB instead of 2.75, 2.78 and 20.26 MiB.
 - **Footprint and disk are unchanged,** but the cluster block cache, which fills as searches reach new clusters and is never freed, grows: after the three benchmark routes, its 3,879 blocks and 98,383 entrances take 22.6 MiB instead of 12.0 MiB.
 - **Routes are unchanged:** all 12,770 routes of `quality.lua` are byte-identical.
+
+## Landmark Bounds (2026-12-23)
+
+Stage 4 of the work on search speed, second step: the cluster search bounds the time left with [landmarks](PATH_SEARCH.md#landmarks) as well as with the straight line. The compiler picks 8 entrances per map and stores the travel time of every entrance from and to each, in the new field [`landmarkTimes`](NAVMESH_COMPILER.md#landmark-times). The maps are recompiled for it; the same compile also takes the default run-to-swim ratio it prunes edges at from the two speeds, instead of from a rounded literal, which changes some tiles slightly. Desktop Lua 5.1; each time is the median of the medians of three alternating rounds of `measure.lua`, with the range in parentheses. In game, each time is the median of 12 synchronous calls with the [macro](#in-game-reference-2026-12-18), and the footprint is the addon's memory after a fresh load; the figures before are those of [Entrance Midpoints on Cluster Blocks](#entrance-midpoints-on-cluster-blocks-2026-12-23), from another session:
+
+| Axis | Before | Landmark bounds | Before in game | Landmark bounds in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 64 points | 157 ms (156 to 159), 5.29 MiB | 121 ms (121 to 122), 4.41 MiB | 286 ms (slowest 313) | 223 ms (slowest 234) |
+| stratholme-thandol, 164 points | 192 ms (190 to 193), 5.51 MiB | 152 ms (152 to 153), 4.37 MiB | 351 ms (slowest 373) | 282 ms (slowest 303) |
+| plaguelands-stranglethorn, 390 points | 670 ms (669 to 687), 19.87 MiB | 500 ms (498 to 501), 14.30 MiB | 1,213 ms (slowest 1,317) | 917 ms (slowest 970) |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 83.0 / 91.0 / 4.7 MiB | 88.2 / 97.1 / 4.9 MiB | 178 MiB, all three | 190 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 34.1 / 37.7 / 1.7 MiB | 37.9 / 42.2 / 1.9 MiB | | |
+| Disk, all data | 73.5 MiB | 82.1 MiB | | |
+
+- **Searches are 21 to 25% faster:** 22.9, 20.8 and 25.4% on the desktop, and 22, 20 and 24% in game. By `profile.lua`, a query takes 19, 17 and 20% fewer instructions, and the cluster search 70, 95 and 58% fewer: it expands 1,806, 175 and 15,391 entrances instead of 6,863, 5,873 and 36,324.
+- **Allocation is 17 to 28% lower,** all in the cluster search.
+- **Footprint and disk get worse:** 11.5 MiB more in memory (6%) and 8.5 MiB more on disk (12%) for the three maps. This is the price of the change: `landmarkTimes` takes 7,174 decoded bytes per tile on Azeroth.
+- **Compile time grows by about 1 s per large map:** choosing the landmarks takes 0.7 s on Azeroth and 1.0 s on Kalimdor.
+- **Over the 12,770 queries,** the cluster search expands 41 and 38% of the entrances it did on the flight point sets of Azeroth and Kalimdor, 54 and 60% on their random sets and 46% on 2991. No query expands more than before.
+- **Other speeds gain less.** On samples of the query sets, a mount leaves 38 to 53% of the expansions, swimming as fast as running 68 to 95%, and no extra penalty for deep water 99 to 100%.
+- **Routes barely change.** No route is lost or gained, and the total travel time is 0.9999 to 1.0000 of before on every set. Rounding makes some cluster routes costlier, by 0.24 s at most. Three random routes on Azeroth are 1.0 to 1.9% slower, by 0.8 to 1.3 s: two of them follow a cheaper cluster route than before that smooths into a slower one, and the third a cluster route 0.09 s costlier. The best route is 0.826 of its time before, a random one on Kalimdor. Judged in game, the routes are right.

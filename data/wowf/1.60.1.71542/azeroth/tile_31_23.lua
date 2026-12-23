@@ -14,6 +14,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     fineTriangles = "eNoDAAAAAAE=",
     clusterGraph = "eNpzYGBg2AfEB4D4EBAfAeJjQHwCiE8B8RkgPgfEF4D4EhBfAeJrQHwDiG8BMYsCI0OcHCNDtDwjQzwQx8kzcnAHczJ+3+bItP8tI8P/v6TymRkYJ4kzTRJnDlNkZmAAMoE0kAdiMsKYYYoQNQx4AQBvDi24",
     clusterPaths = "eNpzYGBgyKAABwBxGBDHAHESA24AAAAWB70=",
+    landmarkTimes = "eNrjYMhjcGFgYDhCAU68pXi3lLuU26Rbu9tu5qbZf5cbrd51qvHs70ymgj3he8IV7j94CFTG8KX/df/fuYUL9qz5uL7yvMOl3Xl+JdUx1TFvzq25aCJgIrC/flv9yV7bCR1z9s533c9zqC2uN8Uw2TB5/s3yOzDza2dwzLZZ3rHq58nrZ+6n38z4kP4hHQBOQU8G",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))
