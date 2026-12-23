@@ -45,7 +45,7 @@ Work held for later, one section per item, written so it can be picked up withou
 
 - **Area:** runtime, the leaf and portal tables of `SearchContext` in [LibNavMesh.lua](../LibNavMesh.lua).
 - **Goal:** less garbage collection in game, where a query is about 1.85 times slower than on the desktop.
-- **Current behavior:** a query allocates 6.4, 6.7 and 26.9 MiB on the benchmark routes. Each leaf the search touches gets a table, `{ cluster, pace, false, 0 }` from `GetSearchLeaf`, 18,000 to 65,000 per query, and `portalX`, `portalY`, `portalB`, `entranceClusterA` and `entranceClusterB` take an entry per portal seen. The heap arrays are made again for each search of a query.
+- **Current behavior:** a query allocates 5.3, 5.5 and 19.9 MiB on the benchmark routes. Each leaf the search touches gets a table, `{ cluster, pace, false, 0 }` from `GetSearchLeaf`, 18,000 to 65,000 per query, and `portalX`, `portalY` and `portalB` take an entry per portal the portal searches see; the cluster search keeps entrance midpoints on the cached cluster blocks, except for links, slides and entrances whose tiles are not both loaded. The heap arrays are made again for each search of a query.
 - **Idea:** pack a leaf into one number in `context.leaves` (first portal, count and pace class; the cluster comes from the key), keep portal midpoints in arrays parallel to `portalList`, and reuse the heap arrays across the searches of one query.
 - **Risks:** the packing must fit Lua 5.1 doubles exactly, and unpacking must stay off C calls on the node search's hot path.
 - **Before starting:** count allocation per structure with `profile.lua` to rank them.

@@ -374,3 +374,20 @@ Stage 3 of the work on search speed, second step: [pulling tight](PATH_SEARCH.md
 - **Allocation is 12 to 21% lower:** pulling tight allocates 0.13, 0.22 and 0.48 MiB instead of 0.99, 1.92 and 4.69 MiB.
 - **Footprint and disk are unchanged.**
 - **Routes barely change.** Reusing route points alone leaves all 12,770 routes of `quality.lua` byte-identical. With the coarser split, no route is lost or gained, the total travel time is 1.0000 of before on every set, and the worst route is 1.011 of its time before, a 9.7 s random one on Azeroth that takes 0.1 s longer; 0.2 to 0.3% fewer waypoints remain, and small kinks rise by one on 2991 and on the Kalimdor random set. Judged in game, the routes look the same.
+
+## Entrance Midpoints on Cluster Blocks (2026-12-23)
+
+Stage 4 of the work on search speed, first step: the cluster search reads each entrance's midpoint and two clusters from the cached cluster block instead of decoding them per query. By `profile.lua`, decoding them took about a fifth of the cluster search's instructions, and its four context tables, `portalX`, `portalY`, `entranceClusterA` and `entranceClusterB`, took 1.7, 1.7 and 12.4 MiB of what a query allocates. A block now holds four arrays, filled the first time a search reaches each entrance and kept for every later query; links, slides and entrances whose two tiles are not both loaded are still decoded per query. The data is unchanged. Desktop Lua 5.1; each time is the median of the medians of three alternating rounds of `measure.lua`, with the range in parentheses. In game, each time is the median of 12 synchronous calls with the [macro](#in-game-reference-2026-12-18), and the footprint is the addon's memory after a fresh load; the figures before are those of [Lighter Pulling Tight](#lighter-pulling-tight-2026-12-23):
+
+| Axis | Before | Entrance midpoints | Before in game | Entrance midpoints in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 64 points | 170 ms (162 to 171), 6.38 MiB | 164 ms (163 to 165), 5.29 MiB | 295 ms (slowest 310) | 286 ms (slowest 313) |
+| stratholme-thandol, 164 points | 208 ms (197 to 210), 6.60 MiB | 200 ms (199 to 203), 5.51 MiB | 366 ms (slowest 379) | 351 ms (slowest 373) |
+| plaguelands-stranglethorn, 390 points | 736 ms (731 to 738), 26.74 MiB | 715 ms (694 to 722), 19.87 MiB | 1,258 ms (slowest 1,341) | 1,213 ms (slowest 1,317) |
+| Initial footprint, Azeroth | 83.0 MiB | 83.0 MiB | 178 MiB, all three | 178 MiB, all three |
+| Disk, all data | 73.49 MiB | 73.49 MiB | | |
+
+- **Searches are 3 to 4% faster:** 3.5, 3.8 and 2.9% on the desktop, within a few percent of the rounds' noise, and 3.1, 4.1 and 3.6% in game. By `profile.lua`, a query takes 2.6, 2.0 and 3.4% fewer instructions, and the cluster search 9.7, 10.8 and 9.2% fewer.
+- **Allocation is 17 to 26% lower:** the cluster search allocates 1.65, 1.69 and 12.13 MiB instead of 2.75, 2.78 and 20.26 MiB.
+- **Footprint and disk are unchanged,** but the cluster block cache, which fills as searches reach new clusters and is never freed, grows: after the three benchmark routes, its 3,879 blocks and 98,383 entrances take 22.6 MiB instead of 12.0 MiB.
+- **Routes are unchanged:** all 12,770 routes of `quality.lua` are byte-identical.

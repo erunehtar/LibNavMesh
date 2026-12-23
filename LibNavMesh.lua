@@ -2727,31 +2727,14 @@ local function EnsureSearchPortal(context, portalKey)
     return context.portalB[portalKey] ~= nil
 end
 
---- Return the midpoint and both clusters of a portal from its key alone, without enumerating leaves. For a slide, that is its landing.
---- @param context LibNavMesh.SearchContext Query state.
---- @param portalKey integer Portal key: owner leaf key * 4 + owner side.
+--- Return the midpoint and both clusters of a triangle portal from its key alone, without enumerating leaves.
+--- @param tiles table<integer, LibNavMesh.CompiledTile> Map tiles by tile index.
+--- @param portalKey integer Triangle portal key: owner leaf key * 4 + owner side.
 --- @return number? worldX Midpoint on the vertical-on-map axis, or nil if the owner's tile is not loaded.
 --- @return number? worldY Midpoint on the horizontal-on-map axis.
 --- @return integer? clusterA Cluster of the owner leaf.
 --- @return integer? clusterB Cluster of the leaf across the owner's side, or nil if its tile is not loaded.
-local function GetEntranceInfo(context, portalKey)
-    local cachedClusterA = context.entranceClusterA[portalKey]
-    if cachedClusterA then
-        return context.portalX[portalKey], context.portalY[portalKey], cachedClusterA, context.entranceClusterB[portalKey] or nil
-    end
-
-    -- A link or a slide is registered whole from its record; its clusters are those of its two leaves.
-    if portalKey >= SURFACE.LINK_PORTAL_BASE then
-        if not EnsureSearchPortal(context, portalKey) then
-            return nil
-        end
-        local clusterA = Surface.GetLeafCluster(context.portalA[portalKey])
-        local clusterB = Surface.GetLeafCluster(context.portalB[portalKey] / PORTAL_SIDE_SLOTS)
-        context.entranceClusterA[portalKey], context.entranceClusterB[portalKey] = clusterA, clusterB
-        return context.portalX[portalKey], context.portalY[portalKey], clusterA, clusterB
-    end
-
-    local tiles = context.tiles
+local function DecodeEntrance(tiles, portalKey)
     local side = portalKey % PORTAL_SIDE_SLOTS
     local ownerKey = (portalKey - side) / PORTAL_SIDE_SLOTS
     local triangleID = ownerKey % TILE_TRIANGLE_SLOTS
@@ -2802,6 +2785,37 @@ local function GetEntranceInfo(context, portalKey)
         else
             clusterB = nil
         end
+    end
+    return worldX, worldY, clusterA, clusterB
+end
+
+--- Return the midpoint and both clusters of a portal, cached for the query. For a slide, that is its landing.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param portalKey integer Portal key: owner leaf key * 4 + owner side.
+--- @return number? worldX Midpoint on the vertical-on-map axis, or nil if the owner's tile is not loaded.
+--- @return number? worldY Midpoint on the horizontal-on-map axis.
+--- @return integer? clusterA Cluster of the owner leaf.
+--- @return integer? clusterB Cluster of the leaf across the owner's side, or nil if its tile is not loaded.
+local function GetEntranceInfo(context, portalKey)
+    local cachedClusterA = context.entranceClusterA[portalKey]
+    if cachedClusterA then
+        return context.portalX[portalKey], context.portalY[portalKey], cachedClusterA, context.entranceClusterB[portalKey] or nil
+    end
+
+    -- A link or a slide is registered whole from its record; its clusters are those of its two leaves.
+    if portalKey >= SURFACE.LINK_PORTAL_BASE then
+        if not EnsureSearchPortal(context, portalKey) then
+            return nil
+        end
+        local clusterA = Surface.GetLeafCluster(context.portalA[portalKey])
+        local clusterB = Surface.GetLeafCluster(context.portalB[portalKey] / PORTAL_SIDE_SLOTS)
+        context.entranceClusterA[portalKey], context.entranceClusterB[portalKey] = clusterA, clusterB
+        return context.portalX[portalKey], context.portalY[portalKey], clusterA, clusterB
+    end
+
+    local worldX, worldY, clusterA, clusterB = DecodeEntrance(context.tiles, portalKey)
+    if not worldX then
+        return nil
     end
     -- The same expression as the portal search's, so a portal registered either way has one midpoint.
     context.portalX[portalKey], context.portalY[portalKey] = worldX, worldY
@@ -3029,6 +3043,11 @@ end
 --- @field maskOffset integer Zero-based byte offset of the entrances' hub mask pairs.
 --- @field mode integer Edge mode: 0 all walked, 1 all swum, 2 all deep, 3 walked and swum, 4 any mix with deep water.
 --- @field inHub table<integer, boolean[]> Whether each entrance belongs to a hub, by fall tier, decoded on first use.
+--- @field entranceX (number|boolean)[] Each entrance's midpoint on the vertical-on-map axis, decoded on first use: true until then,
+--- false for a link, a slide or a portal whose tiles are not both loaded, which each query decodes itself.
+--- @field entranceY number[] Each decoded entrance's midpoint on the horizontal-on-map axis.
+--- @field clusterA integer[] Cluster of each decoded entrance's owner leaf.
+--- @field clusterB integer[] Cluster of the leaf across each decoded entrance's owner side.
 
 -- Decoded cluster graph blocks by tile and local cluster index.
 local clusterBlockCache = setmetatable({}, { __mode = "k" }) --- @type table<LibNavMesh.CompiledTile, table<integer, LibNavMesh.ClusterBlock>>
@@ -3067,10 +3086,13 @@ local function GetClusterBlock(tiles, cluster)
         local edgeBytes = CLUSTER_EDGE_BYTES[mode]
         offset = offset + 2
         local keys, indexOf, rows = {}, {}, {}
+        -- Placeholders fill the entrance arrays densely, so they stay in the tables' array parts.
+        local entranceX, entranceY, clusterA, clusterB = {}, {}, {}, {}
         for index = 1, count do
             byte1, byte2, byte3, byte4 = byte(data, offset + 1, offset + 4)
             local key = byte1 + byte2 * 256 + byte3 * 65536 + byte4 * 16777216
             keys[index], indexOf[key] = key, index
+            entranceX[index], entranceY[index], clusterA[index], clusterB[index] = true, 0, 0, 0
             offset = offset + 4
         end
         local maskOffset = offset
@@ -3081,10 +3103,33 @@ local function GetClusterBlock(tiles, cluster)
             low, high = byte(data, offset - 1, offset) -- The last count holds every edge.
             offset = offset + (low + high * 256) * edgeBytes
         end
-        block = { data = data, keys = keys, indexOf = indexOf, rows = rows, countBytes = countBytes, maskOffset = maskOffset, mode = mode, inHub = {} }
+        block = {
+            data = data, keys = keys, indexOf = indexOf, rows = rows, countBytes = countBytes, maskOffset = maskOffset, mode = mode, inHub = {},
+            entranceX = entranceX, entranceY = entranceY, clusterA = clusterA, clusterB = clusterB,
+        }
         tileBlocks[localCluster] = block
     end
     return block
+end
+
+--- Decode one entrance of a cluster block into its arrays, or mark it for each query to decode.
+--- @param tiles table<integer, LibNavMesh.CompiledTile> Map tiles by tile index.
+--- @param block LibNavMesh.ClusterBlock Decoded cluster block.
+--- @param index integer Entrance index in the block.
+--- @return number? worldX Midpoint on the vertical-on-map axis, or nil when each query must decode it.
+--- @return number? worldY Midpoint on the horizontal-on-map axis.
+local function DecodeBlockEntrance(tiles, block, index)
+    local portalKey = block.keys[index]
+    if portalKey < SURFACE.LINK_PORTAL_BASE then
+        -- Cached only once both tiles are loaded: tiles are never unregistered, so the result cannot change after that.
+        local worldX, worldY, clusterA, clusterB = DecodeEntrance(tiles, portalKey)
+        if worldX and clusterB then
+            block.entranceX[index], block.entranceY[index], block.clusterA[index], block.clusterB[index] = worldX, worldY, clusterA, clusterB
+            return worldX, worldY
+        end
+    end
+    block.entranceX[index] = false
+    return nil
 end
 
 --- Return the hub masks of one entrance of a cluster block.
@@ -3276,18 +3321,37 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     local heap, scores = {}, {} --- @type integer[], number[]
     local heapSize = PushFindPathHeap(heap, scores, 0, FIND_PATH_ORIGIN, 0)
 
+    --- Return the midpoint of an entrance of a block: from the block, decoding it there on first use, or else from the query's cache.
+    --- @param block LibNavMesh.ClusterBlock Block the entrance was reached in.
+    --- @param index integer Entrance index in the block.
+    --- @param node integer Entrance portal key.
+    --- @return number? worldX Midpoint on the vertical-on-map axis, or nil if the owner's tile is not loaded.
+    --- @return number? worldY Midpoint on the horizontal-on-map axis.
+    local function ResolveEntrance(block, index, node)
+        local nodeX = block.entranceX[index]
+        if nodeX == true then
+            local worldX, worldY = DecodeBlockEntrance(tiles, block, index)
+            if worldX then
+                return worldX, worldY
+            end
+        elseif nodeX then
+            return nodeX, block.entranceY[index]
+        end
+        local worldX, worldY = GetEntranceInfo(context, node)
+        return worldX, worldY
+    end
+
     local current
-    -- Relax one node; the edge loop below inlines this for intra-cluster edges.
-    local function Relax(node, cost, cluster)
+    -- Relax one node, an entrance of a block or the destination; the edge loop below inlines this for intra-cluster edges.
+    -- The cluster's block must stay in blocks: an expansion finds the node's clusters through it.
+    local function Relax(node, cost, cluster, block, index)
         local known = distance[node]
         if known and cost >= known then
             return
         end
-        local nodeX, nodeY
-        if node == FIND_PATH_DESTINATION then
-            nodeX, nodeY = destination.worldX, destination.worldY
-        else
-            nodeX, nodeY = GetEntranceInfo(context, node)
+        local nodeX, nodeY = destinationX, destinationY
+        if block then
+            nodeX, nodeY = ResolveEntrance(block, index, node)
             if not nodeX then
                 return
             end
@@ -3325,12 +3389,13 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
 
             if current == FIND_PATH_ORIGIN then
                 local block = GetClusterBlock(tiles, originCluster)
+                blocks[originCluster] = block or false
                 if block then
                     local inHub = avoidHubs and GetClusterBlockInHub(block, fallTier)
                     for index = 1, #block.keys do
                         local cost = fromOrigin[block.keys[index]]
                         if cost and not (inHub and inHub[index]) then
-                            Relax(block.keys[index], -cost, originCluster)
+                            Relax(block.keys[index], -cost, originCluster, block, index)
                         end
                     end
                 end
@@ -3344,9 +3409,16 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                     end
                 end
             else
-                -- Every expanded entrance was relaxed first, which cached its clusters.
+                -- Every expanded entrance was relaxed in its parent cluster's block, which decoded its clusters, or else the query's cache did.
                 -- An entrance borders two clusters: follow its edges in each, skipping a cluster that is missing or repeated.
-                local clusterA, clusterB = entranceClusterA[current], entranceClusterB[current]
+                local ownBlock = blocks[parentCluster[current]] --[[@as LibNavMesh.ClusterBlock]]
+                local ownIndex = ownBlock.indexOf[current]
+                local clusterA, clusterB --- @type integer?, integer|false|nil
+                if ownBlock.entranceX[ownIndex] then
+                    clusterA, clusterB = ownBlock.clusterA[ownIndex], ownBlock.clusterB[ownIndex]
+                else
+                    clusterA, clusterB = entranceClusterA[current], entranceClusterB[current]
+                end
                 for which = 1, 2 do
                     local cluster = which == 1 and clusterA or clusterB
                     local block = nil --- @type LibNavMesh.ClusterBlock|false|nil
@@ -3359,7 +3431,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                     end
                     local index = block and block.indexOf[current]
                     if block and index then
-                        local data, keys = block.data, block.keys
+                        local data, keys, entranceX, entranceY = block.data, block.keys, block.entranceX, block.entranceY
                         local inHub = avoidHubs and GetClusterBlockInHub(block, fallTier)
                         local offset = block.rows[index]
                         local countBytes = block.countBytes
@@ -3384,12 +3456,12 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                                     end
                                 end
                                 if not known or cost < known then
-                                    -- A portal search may have set the midpoint without the clusters, which the expansion needs.
-                                    local nodeX, nodeY --- @type number?, number?
-                                    if entranceClusterA[node] then
-                                        nodeX, nodeY = portalX[node], portalY[node]
+                                    -- Read from the block: decoding a midpoint per query cost a call and four table writes per entrance.
+                                    local nodeX, nodeY = entranceX[target], nil --- @type number|boolean|nil, number?
+                                    if nodeX == true or nodeX == false then
+                                        nodeX, nodeY = ResolveEntrance(block, target, node)
                                     else
-                                        nodeX, nodeY = GetEntranceInfo(context, node)
+                                        nodeY = entranceY[target]
                                     end
                                     if nodeX then
                                         distance[node], parent[node], parentCluster[node] = cost, current, cluster
@@ -3427,10 +3499,16 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
     if current ~= FIND_PATH_DESTINATION then
         return nil
     end
+    -- The hop portal searches read their ends' midpoints from the query, which only the entrances decoded per query are in.
     local hops = {}
     local node = FIND_PATH_DESTINATION
     while node do
         hops[#hops + 1] = node
+        if node ~= FIND_PATH_DESTINATION and node ~= FIND_PATH_ORIGIN and not portalX[node] then
+            local block = blocks[parentCluster[node]] --[[@as LibNavMesh.ClusterBlock]]
+            local index = block.indexOf[node]
+            portalX[node], portalY[node] = block.entranceX[index], block.entranceY[index]
+        end
         node = parent[node]
     end
     -- Reverse into origin-to-destination order.
