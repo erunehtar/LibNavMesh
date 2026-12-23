@@ -39,6 +39,7 @@
   - addon memory footprint with all data loaded, before any search (MB);
   - total generated data size on disk (MB).
 - Use the desktop Lua 5.1 tools in [docs/PATH_SEARCH_OPTIMIZATION.md](docs/PATH_SEARCH_OPTIMIZATION.md#measuring), plus in-game figures when available. If any axis gets worse, say so and why.
+- In `tools/compiler`, keep allocations and needless copies out of hot loops, and if a map's total compile time grows, say so.
 
 ## Coordinates and assets
 

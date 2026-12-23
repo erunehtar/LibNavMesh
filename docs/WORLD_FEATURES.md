@@ -50,7 +50,7 @@ The terrain runs on under placed models and whole cities, and much of a map is s
 
 Compared with seeding from open sky, this drops about 9.3 million yd² more on Azeroth and 14.0 million on Kalimdor, two thirds of it in regions under 10,000 yd². The large regions were checked in game: on Azeroth the ocean, Gilneas, the range between Tirisfal and Silverpine and other mountain ranges; on Kalimdor the land around Razorfen Kraul, the range between Orgrimmar and Azshara, the Azshara bowl and other mountains. All of them are unreachable.
 
-A roofed pocket that a player could only drop into is dropped too, since no walk leads out. The compiler counts those beside a kept floor with room to fall: 17,692 on Azeroth, 33,906 on Kalimdor, 798 on map 2991. Routes into them wait for [Jumps and Drops](#jumps-and-drops).
+A roofed pocket that a player could only drop into is dropped too, since no walk leads out. With `--report`, the compiler counts those beside a kept floor with room to fall: 17,692 on Azeroth, 33,906 on Kalimdor, 798 on map 2991. Routes into them wait for [Jumps and Drops](#jumps-and-drops).
 
 ### Slides
 

@@ -19,8 +19,8 @@ cmake --build $build --config Release
 ### Compiler Forms
 
 ```powershell
-navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id> --source-product <product> --source-build <build> [--debug <dir>]
-navmesh_compile --input <tile.obj> --debug <dir>
+navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id> --source-product <product> --source-build <build> [--debug <dir>] [--report]
+navmesh_compile --input <tile.obj> --debug <dir> [--report]
 ```
 
 - **The map form** compiles every `adt_<Y>_<X>.obj` in the directory on all cores, joins the tiles and traces the slides between them, floods [reachability](WORLD_FEATURES.md#unreachable-ground) over the map, culls what it leaves unreached and adds the cluster graph.
@@ -358,7 +358,7 @@ A new field, or a field that grows, must state its measured bytes per tile here,
 
 **Surfaces.** Each tile is sampled on a 2,048 by 2,048 raster, 16 samples per cell side (0.26 yd), which becomes the column heightfield of [Walkable Surfaces](WORLD_FEATURES.md#step-1-walkable-surfaces).
 
-**Reports.** The compiler prints the placement counts, the WMO liquid types with their class and tiles, the floors per column, the flight points seeding reachability and any without a floor within step height, the components the flood reaches, the culled pockets a player could drop into, the water classes and areas, where WMO liquid lies over the terrain or over placed collision, the steep triangles under floors, the floors dropped and kept for clearance, the bytes of each field, and the endpoint snap report: for every carved triangle, the horizontal distance from its centroid to the nearest present triangle, with the farthest sites in world coordinates. The [snap radius](PATH_SEARCH.md#query) is judged against that distance. On map 2991 its median is 4 yd and its 99th percentile 75 yd. On Azeroth and Kalimdor the median is 88 and 115 yd and the 99th percentile 444 and 629 yd, far beyond the default radius of 40 yd, because whole mountain ranges and the ocean floor are [unreachable](WORLD_FEATURES.md#unreachable-ground).
+**Reports.** The compiler prints the placement counts, the WMO liquid types with their class and tiles, the floors per column, the flight points seeding reachability and any without a floor within step height, the components the flood reaches, the water classes and areas, where WMO liquid lies over the terrain or over placed collision, the steep triangles under floors, the floors dropped and kept for clearance and the bytes of each field. These counts come from work the compile does anyway. `--report` adds two that need work of their own, which nothing in the data uses: the culled pockets a player could drop into, and in the map form the endpoint snap report, which gives, for every carved triangle, the horizontal distance from its centroid to the nearest present triangle, with the farthest sites in world coordinates. Since culling carves whole [unreachable](WORLD_FEATURES.md#unreachable-ground) mountain ranges and the ocean floor, that distance mostly measures culled areas, not the [snap radius](PATH_SEARCH.md#query) an endpoint inside a tree or a wall needs.
 
 ## Testing Compiled Tiles
 

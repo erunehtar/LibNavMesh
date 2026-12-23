@@ -32,6 +32,14 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4559) // Its operator new adds __declspec(restrict) to the CRT's declaration, which is harmless.
+#endif
+#include <mimalloc-new-delete.h> // Every new and delete goes to mimalloc: its per-thread heaps reuse freed blocks without a lock.
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 #include <zlib.h>
 
 namespace {
@@ -85,6 +93,7 @@ constexpr int kRasterSide = kCellsPerAxis * kRasterPerCell; // Raster samples pe
 constexpr double kRasterStep = kTileSize / kRasterSide; // Yards between raster samples.
 constexpr double kPlacementOffset = 17066.666666666666; // Placement PositionX and PositionZ are this minus terrain X and Z.
 constexpr double kSnapSearchLimit = 512.0; // Yards searched for a present triangle when reporting the endpoint snap radius.
+constexpr int kSnapBlockCells = 16; // Cells per side of the blocks the endpoint snap report skips while they hold no present triangle.
 constexpr int kSnapWorstSites = 10; // Farthest carved triangles listed by the snap report.
 const char* const kPlayerRaceFlags = "0x600000"; // ChrRaces.Flags bits set exactly on the playable races (see ReadPlayerSize).
 constexpr unsigned long kPlayerRaceFlagMask = 0x600000;
@@ -288,6 +297,7 @@ struct Options
     int mapID = -1;
     std::string sourceProduct;
     std::string sourceBuild;
+    bool report = false; // Whether to gather and print the statistics nothing in the data needs.
 };
 
 const std::array<Pattern, kTriangleTypeCount> kPatterns = {{
@@ -320,8 +330,8 @@ std::string Usage()
     return
         "Usage:\n"
         "  navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id>\n"
-        "                  --source-product <product> --source-build <build> [--debug <dir>]\n"
-        "  navmesh_compile --input <tile.obj> --debug <dir>\n"
+        "                  --source-product <product> --source-build <build> [--debug <dir>] [--report]\n"
+        "  navmesh_compile --input <tile.obj> --debug <dir> [--report]\n"
         "\n"
         "The map form compiles every adt_<Y>_<X>.obj in the directory with its search graph.\n"
         "Every tile records the source product and build it was compiled from.\n"
@@ -329,6 +339,9 @@ std::string Usage()
         "only debug output.\n"
         "--debug writes each tile's terrain-level blocked bitmap, and in the tile form also\n"
         "an OBJ of its walkable floors and a floor dump.\n"
+        "--report also gathers the statistics nothing in the data needs, at the cost of compile\n"
+        "time: the culled pockets a player could drop into, and in the map form the endpoint\n"
+        "snap report.\n"
         "The player's collision size and the liquid types are read from the DB2 CSVs at the\n"
         "version root, two folders above the map directory.\n";
 }
@@ -343,6 +356,11 @@ Options ParseArguments(int argc, char** argv)
         {
             std::cout << Usage();
             std::exit(0);
+        }
+        if (argument == "--report")
+        {
+            options.report = true;
+            continue;
         }
         if (i + 1 >= argc)
         {
@@ -1495,6 +1513,7 @@ public:
     PlayerSize player;
     fs::path debugDirectory; // Where to write debug output, if anywhere.
     bool debugFloors = false; // Whether the debug output includes the floor dump and OBJ.
+    bool report = false; // Whether to gather the statistics nothing in the data needs.
     std::vector<PlacedInstance> instances;
     std::unordered_map<int, std::vector<std::uint32_t>> tileInstances; // tileY * 64 + tileX to instance indices.
     std::vector<WmoLiquidFile> liquidFiles; // Liquid files of the placed WMOs, read by LoadWmoLiquids.
@@ -1764,6 +1783,7 @@ std::unique_ptr<ObstacleSet> LoadObstacles(const Options& options, const fs::pat
 {
     auto obstacles = std::make_unique<ObstacleSet>();
     obstacles->debugDirectory = options.debug;
+    obstacles->report = options.report;
     obstacles->player = ReadPlayerSize(VersionRootOfMap(mapDirectory));
     std::cout << "Step height " << kStepHeight << " yd, raster step " << kRasterStep << " yd\n";
     obstacles->Load(placementFiles);
@@ -3510,9 +3530,32 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
     {
         return SurfaceState::CellOf(column);
     };
+    // Each touched column's floors, kept once culling is done: the margin and encoding passes ask for the same columns many times
+    // over, and FloorsOf walks a column's spans and tests each against the liquids every time. A column is forgotten when its
+    // floors change (see dropMargin). The buffers are reused by each thread from tile to tile: allocating them per tile on every
+    // thread at once costs more than the cache saves.
+    constexpr std::uint32_t kFloorsUnknown = std::numeric_limits<std::uint32_t>::max();
+    bool keepFloors = false;
+    thread_local std::vector<std::uint32_t> keptStart;
+    thread_local std::vector<std::uint16_t> keptCount;
+    thread_local std::vector<SurfaceFloor> keptFloors;
     const auto floorsOf = [&](std::size_t column, std::vector<SurfaceFloor>& floors)
     {
-        state.FloorsOf(column, floors);
+        if (!keepFloors || !touched[column]) // An untouched column's one floor costs nothing to read.
+        {
+            state.FloorsOf(column, floors);
+            return;
+        }
+        if (keptStart[column] == kFloorsUnknown)
+        {
+            state.FloorsOf(column, floors);
+            keptStart[column] = static_cast<std::uint32_t>(keptFloors.size());
+            keptCount[column] = static_cast<std::uint16_t>(floors.size());
+            keptFloors.insert(keptFloors.end(), floors.begin(), floors.end());
+            return;
+        }
+        const auto first = keptFloors.begin() + keptStart[column];
+        floors.assign(first, first + keptCount[column]);
     };
     const auto atTerrainLevel = [&](std::size_t column, float height)
     {
@@ -3534,7 +3577,8 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
     {
         return rootFlags[root] != 0 && cull != nullptr && std::binary_search(cull->begin(), cull->end(), componentNumber[root]);
     };
-    std::vector<std::int32_t> culledRoot(columnCount, -1);
+    // Culled ground of each sample, for the report; only with --report, as it costs 16 MB per tile at every cull.
+    std::vector<std::int32_t> culledRoot(obstacles.report ? columnCount : 0, -1);
     for (std::size_t column = 0; column < columnCount; ++column)
     {
         if (!groundWalk[column])
@@ -3557,7 +3601,10 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
                     touchedCells[cellOf(column)] = 1; // Its cell needs a ground mask to drop the sample.
                 }
                 groundWalk[column] = 0;
-                culledRoot[column] = root;
+                if (obstacles.report)
+                {
+                    culledRoot[column] = root;
+                }
                 bits[column / 8] |= static_cast<std::uint8_t>(1u << (column % 8));
                 ++result.blockedSamples;
                 ++result.culledSamples;
@@ -3650,63 +3697,67 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
 
     // Find the culled pockets a player could drop into: a kept floor beside a culled sample, more than step height above its
     // ground, with nothing in the culled column from step height over its ground to the player's height over that floor.
-    // The runtime's rules do not model such falls, so these pockets are culled; they are counted to know how many there are.
-    std::unordered_map<std::int32_t, std::size_t> pocketOf;
-    std::vector<DropPocket> pockets;
-    for (std::size_t column = 0; column < columnCount; ++column)
+    // The runtime's rules do not model such falls, so these pockets are culled; they are counted for the report, and only with
+    // --report, since nothing in the data needs them.
+    if (obstacles.report)
     {
-        const std::int32_t root = culledRoot[column];
-        if (root < 0)
+        std::unordered_map<std::int32_t, std::size_t> pocketOf;
+        std::vector<DropPocket> pockets;
+        for (std::size_t column = 0; column < columnCount; ++column)
         {
-            continue;
-        }
-        const int sampleX = static_cast<int>(column % kRasterSide);
-        const int sampleZ = static_cast<int>(column / kRasterSide);
-        const auto inserted = pocketOf.emplace(root, pockets.size());
-        if (inserted.second)
-        {
-            DropPocket pocket;
-            pocket.worldX = originZ + (sampleZ + 0.5) * kRasterStep;
-            pocket.worldY = originX + (sampleX + 0.5) * kRasterStep;
-            pockets.push_back(pocket);
-        }
-        DropPocket& pocket = pockets[inserted.first->second];
-        ++pocket.samples;
-        bool entry = false;
-        for (int side = 0; side < 4 && !entry; ++side)
-        {
-            const int x = sampleX + kSideX[side];
-            const int z = sampleZ + kSideZ[side];
-            if (x < 0 || x >= kRasterSide || z < 0 || z >= kRasterSide)
+            const std::int32_t root = culledRoot[column];
+            if (root < 0)
             {
                 continue;
             }
-            floorsOf(static_cast<std::size_t>(z) * kRasterSide + x, there);
-            for (const SurfaceFloor& floor : there)
+            const int sampleX = static_cast<int>(column % kRasterSide);
+            const int sampleZ = static_cast<int>(column / kRasterSide);
+            const auto inserted = pocketOf.emplace(root, pockets.size());
+            if (inserted.second)
             {
-                if (floor.height <= base[column] + step || culled(findRoot(floor.id)))
+                DropPocket pocket;
+                pocket.worldX = originZ + (sampleZ + 0.5) * kRasterStep;
+                pocket.worldY = originX + (sampleX + 0.5) * kRasterStep;
+                pockets.push_back(pocket);
+            }
+            DropPocket& pocket = pockets[inserted.first->second];
+            ++pocket.samples;
+            bool entry = false;
+            for (int side = 0; side < 4 && !entry; ++side)
+            {
+                const int x = sampleX + kSideX[side];
+                const int z = sampleZ + kSideZ[side];
+                if (x < 0 || x >= kRasterSide || z < 0 || z >= kRasterSide)
                 {
                     continue;
                 }
-                bool clear = true;
-                for (std::int32_t index = head[column]; index != -1 && clear; index = spans[index].next)
+                floorsOf(static_cast<std::size_t>(z) * kRasterSide + x, there);
+                for (const SurfaceFloor& floor : there)
                 {
-                    clear = !(spans[index].top > base[column] + step && spans[index].bottom < floor.height + headroom);
-                }
-                if (clear)
-                {
-                    entry = true;
-                    break;
+                    if (floor.height <= base[column] + step || culled(findRoot(floor.id)))
+                    {
+                        continue;
+                    }
+                    bool clear = true;
+                    for (std::int32_t index = head[column]; index != -1 && clear; index = spans[index].next)
+                    {
+                        clear = !(spans[index].top > base[column] + step && spans[index].bottom < floor.height + headroom);
+                    }
+                    if (clear)
+                    {
+                        entry = true;
+                        break;
+                    }
                 }
             }
+            pocket.entries += entry ? 1 : 0;
         }
-        pocket.entries += entry ? 1 : 0;
-    }
-    for (const DropPocket& pocket : pockets)
-    {
-        if (pocket.entries > 0)
+        for (const DropPocket& pocket : pockets)
         {
-            result.dropPockets.push_back(pocket);
+            if (pocket.entries > 0)
+            {
+                result.dropPockets.push_back(pocket);
+            }
         }
     }
     for (std::size_t root = 0; root < rootFlags.size(); ++root)
@@ -3723,6 +3774,11 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
     {
         return state.IsSlide(column, height);
     };
+    // Culling is done: from here on only dropMargin changes floors.
+    keepFloors = true;
+    keptStart.assign(columnCount, kFloorsUnknown);
+    keptCount.resize(columnCount);
+    keptFloors.clear();
 
     // Keep routes clear of collision and ledges where there is room. Of the floors within the clearance of collision, or beside
     // a ledge of placed collision, peel off from the outside in those that do not connect the floors around them. Where a passage is
@@ -3920,6 +3976,7 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
             const bool level = atTerrainLevel(floor.column, spans[floor.span].top);
             spans[floor.span].flags = static_cast<std::uint8_t>(blocked ? spans[floor.span].flags | kSpanBlockedTop
                 : spans[floor.span].flags & ~kSpanBlockedTop);
+            keptStart[floor.column] = kFloorsUnknown; // Its floors changed.
             if (level)
             {
                 groundWalk[floor.column] = blocked ? 0 : 1;
@@ -4079,21 +4136,24 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
             {
                 std::array<int, kCellSamples> piece{};
                 piece.fill(-1);
-                std::vector<int> sizes;
+                // On the stack: a cell holds at most kCellSamples pieces, and each sample is pushed once, so no flood allocates.
+                std::array<int, kCellSamples> sizes;
+                int pieceCount = 0;
+                std::array<int, kCellSamples> stack;
                 for (int start = 0; start < kCellSamples; ++start)
                 {
                     if (sampleTriangle[start] != type || !MaskBit(mask, start) || piece[start] >= 0)
                     {
                         continue;
                     }
-                    const int number = static_cast<int>(sizes.size());
-                    sizes.push_back(0);
-                    std::vector<int> stack{start};
+                    const int number = pieceCount++;
+                    sizes[number] = 0;
+                    int stackSize = 0;
+                    stack[stackSize++] = start;
                     piece[start] = number;
-                    while (!stack.empty())
+                    while (stackSize > 0)
                     {
-                        const int sample = stack.back();
-                        stack.pop_back();
+                        const int sample = stack[--stackSize];
                         ++sizes[number];
                         for (int side = 0; side < 4; ++side)
                         {
@@ -4104,17 +4164,17 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
                                 && MaskBit(mask, next) && piece[next] < 0)
                             {
                                 piece[next] = number;
-                                stack.push_back(next);
+                                stack[stackSize++] = next;
                             }
                         }
                     }
                 }
-                if (sizes.empty())
+                if (pieceCount == 0)
                 {
                     continue;
                 }
-                const int largest = static_cast<int>(std::max_element(sizes.begin(), sizes.end()) - sizes.begin());
-                if (sizes.size() > 1)
+                const int largest = static_cast<int>(std::max_element(sizes.begin(), sizes.begin() + pieceCount) - sizes.begin());
+                if (pieceCount > 1)
                 {
                     ++result.splitTriangles;
                     result.minorSamples += static_cast<std::size_t>(walkable[type] - sizes[largest]);
@@ -4331,6 +4391,7 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
         std::array<std::vector<SurfaceFloor>, kCellSamples> cellFloors;
         std::vector<std::pair<int, int>> entries; // Sample and floor index of each floor away from terrain level.
         std::vector<int> entryParent;
+        std::vector<std::int32_t> pieceOfRoot; // Indexed by entry: a map per layered cell cost several allocations per cell.
         std::array<std::vector<int>, kCellSamples> entryOf;
         for (int cell = 0; cell < kTrianglesPerType; ++cell)
         {
@@ -4391,26 +4452,27 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
                     }
                 }
             }
-            std::unordered_map<int, std::size_t> pieceOfRoot;
+            pieceOfRoot.assign(entries.size(), -1);
             for (std::size_t index = 0; index < entries.size(); ++index)
             {
                 const int sample = entries[index].first;
                 const SurfaceFloor& floor = cellFloors[sample][entries[index].second];
-                const auto inserted = pieceOfRoot.emplace(entryRoot(static_cast<int>(index)), out.pieces.size());
-                if (inserted.second)
+                std::int32_t& number = pieceOfRoot[entryRoot(static_cast<int>(index))];
+                if (number < 0)
                 {
-                    LayerPiece piece;
-                    piece.cell = cell;
-                    piece.low = floor.height;
-                    piece.component = componentNumber[findRoot(floor.id)];
-                    out.pieces.push_back(piece);
+                    number = static_cast<std::int32_t>(out.pieces.size());
+                    LayerPiece added;
+                    added.cell = cell;
+                    added.low = floor.height;
+                    added.component = componentNumber[findRoot(floor.id)];
+                    out.pieces.push_back(added);
                 }
-                LayerPiece& piece = out.pieces[inserted.first->second];
+                LayerPiece& piece = out.pieces[number];
                 SetMaskBit(piece.mask, sample);
                 piece.low = std::min(piece.low, floor.height);
                 ++piece.samples;
                 piece.swimSamples += (spans[floor.id - static_cast<std::int32_t>(columnCount)].flags & kSpanSwimTop) != 0 ? 1 : 0;
-                pieceOfSpan[floor.id - static_cast<std::int32_t>(columnCount)] = static_cast<std::int32_t>(inserted.first->second);
+                pieceOfSpan[floor.id - static_cast<std::int32_t>(columnCount)] = number;
             }
         }
         result.pieces = out.pieces.size();
@@ -4498,19 +4560,42 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
             return atTerrainLevel(column, floor.height) ? static_cast<std::uint32_t>(sampleTriangle[sample])
                 : static_cast<std::uint32_t>(kLayerNodeBase + pieceOfSpan[floor.id - static_cast<std::int32_t>(columnCount)]);
         };
-        const auto addGap = [&](std::size_t column, const SurfaceFloor& floor, std::size_t neighbor, const SurfaceFloor& other, int side)
+        // Each cell's run of the sorted links. A gap needs the link between its nodes, so each floor looks up its node's few links
+        // once, instead of searching all the tile's links for every pair of floors: hundreds of millions of searches on stacked tiles.
+        std::vector<std::size_t> linkStart(kTrianglesPerType + 1, 0);
+        for (const LayerLink& link : out.links)
         {
-            const int cell = static_cast<int>(cellOf(column));
-            LayerLink gap{cell, heldNode(column, floor), static_cast<std::uint8_t>(cell == static_cast<int>(cellOf(neighbor)) ? 0 : side + 1), false,
-                heldNode(neighbor, other), static_cast<std::uint8_t>(column / kRasterSide % kRasterPerCell * kRasterPerCell + column % kRasterPerCell)};
-            const auto found = std::lower_bound(out.links.begin(), out.links.end(), gap,
-                [&](const LayerLink& a, const LayerLink& b) { return linkKey(a) < linkKey(b); });
-            if (found != out.links.end() && linkKey(*found) == linkKey(gap))
-            {
-                gap.direction = static_cast<std::uint8_t>(side + 1);
-                out.linkGaps.push_back(gap);
-            }
+            ++linkStart[link.cell + 1];
+        }
+        for (int cell = 0; cell < kTrianglesPerType; ++cell)
+        {
+            linkStart[cell + 1] += linkStart[cell];
+        }
+        // The links of a cell from a node in a direction, as a range of out.links.
+        const auto linksFrom = [&](int cell, std::uint32_t source, std::uint8_t direction)
+        {
+            const auto begin = out.links.begin() + static_cast<std::ptrdiff_t>(linkStart[cell]);
+            const auto end = out.links.begin() + static_cast<std::ptrdiff_t>(linkStart[cell + 1]);
+            const LayerLink probe{cell, source, direction};
+            const auto range = std::equal_range(begin, end, probe,
+                [](const LayerLink& a, const LayerLink& b) { return std::tie(a.source, a.direction) < std::tie(b.source, b.direction); });
+            return std::make_pair(static_cast<std::size_t>(range.first - out.links.begin()), static_cast<std::size_t>(range.second - out.links.begin()));
         };
+        const auto linksTo = [&](const std::pair<std::size_t, std::size_t>& range, std::uint32_t target)
+        {
+            for (std::size_t index = range.first; index < range.second; ++index)
+            {
+                if (out.links[index].target == target)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::vector<std::uint32_t> heldHere;
+        std::vector<std::uint32_t> heldThere;
+        std::vector<std::pair<std::size_t, std::size_t>> linksHere;
+        std::vector<std::pair<std::size_t, std::size_t>> linksThere;
         for (std::size_t column = 0; column < columnCount; ++column)
         {
             for (int side = 0; side < 2; ++side)
@@ -4526,14 +4611,48 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
                 }
                 floorsOf(column, here);
                 floorsOf(neighbor, there);
+                const int cell = static_cast<int>(cellOf(column));
+                const int neighborCell = static_cast<int>(cellOf(neighbor));
+                const auto forward = static_cast<std::uint8_t>(cell == neighborCell ? 0 : side + 1);
+                const auto backward = static_cast<std::uint8_t>(cell == neighborCell ? 0 : side + 3);
+                const auto sample = static_cast<std::uint8_t>(column / kRasterSide % kRasterPerCell * kRasterPerCell + column % kRasterPerCell);
+                const auto neighborSample = static_cast<std::uint8_t>(neighbor / kRasterSide % kRasterPerCell * kRasterPerCell + neighbor % kRasterPerCell);
+                heldHere.clear();
+                linksHere.clear();
+                bool linked = false; // Without a link from either side, no pair of floors can make a gap: skip comparing them.
                 for (const SurfaceFloor& floor : here)
                 {
-                    for (const SurfaceFloor& other : there)
+                    heldHere.push_back(heldNode(column, floor));
+                    linksHere.push_back(linksFrom(cell, heldHere.back(), forward));
+                    linked = linked || linksHere.back().first < linksHere.back().second;
+                }
+                heldThere.clear();
+                linksThere.clear();
+                for (const SurfaceFloor& other : there)
+                {
+                    heldThere.push_back(heldNode(neighbor, other));
+                    linksThere.push_back(linksFrom(neighborCell, heldThere.back(), backward));
+                    linked = linked || linksThere.back().first < linksThere.back().second;
+                }
+                if (!linked)
+                {
+                    continue;
+                }
+                for (std::size_t floor = 0; floor < here.size(); ++floor)
+                {
+                    for (std::size_t other = 0; other < there.size(); ++other)
                     {
-                        if (std::abs(floor.height - other.height) > step)
+                        if (std::abs(here[floor].height - there[other].height) <= step)
                         {
-                            addGap(column, floor, neighbor, other, side);
-                            addGap(neighbor, other, column, floor, side + 2);
+                            continue;
+                        }
+                        if (linksTo(linksHere[floor], heldThere[other]))
+                        {
+                            out.linkGaps.push_back({cell, heldHere[floor], static_cast<std::uint8_t>(side + 1), false, heldThere[other], sample});
+                        }
+                        if (linksTo(linksThere[other], heldHere[floor]))
+                        {
+                            out.linkGaps.push_back({neighborCell, heldThere[other], static_cast<std::uint8_t>(side + 3), false, heldHere[floor], neighborSample});
                         }
                     }
                 }
@@ -4656,21 +4775,42 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
         }
         std::vector<std::uint8_t> restoredCells(kTrianglesPerType, 0);
         std::vector<int> hops;
+        std::vector<std::uint32_t> remainFirst;
+        std::vector<std::uint32_t> remainNext;
+        std::vector<std::int32_t> remainItems;
+        std::vector<std::uint8_t> seen;
         while (true)
         {
             dropMargin(true);
             encode();
             const NodeGraph narrow = connect();
 
-            // Where each node of the wide graph remains: its slot, or the pieces its piece was cut into.
-            std::vector<std::vector<std::int32_t>> remains(wide.present.size() - kTriangleSlotCount);
-            std::vector<std::uint8_t> seen(out.pieces.size(), 0);
+            // Where each node of the wide graph remains: its slot, or the pieces its piece was cut into, in span order. Flat, as
+            // the pieces of wide piece p at remainItems[remainFirst[p]] up to remainFirst[p + 1]: a list per piece cost an
+            // allocation per piece on every pass.
+            remainFirst.assign(wide.present.size() - kTriangleSlotCount + 1, 0);
+            seen.assign(out.pieces.size(), 0);
             for (std::size_t span = 0; span < pieceOfSpan.size(); ++span)
             {
                 if (pieceOfSpan[span] >= 0 && !seen[pieceOfSpan[span]])
                 {
                     seen[pieceOfSpan[span]] = 1;
-                    remains[widePieceOfSpan[span]].push_back(kTriangleSlotCount + pieceOfSpan[span]);
+                    ++remainFirst[widePieceOfSpan[span] + 1];
+                }
+            }
+            for (std::size_t piece = 1; piece < remainFirst.size(); ++piece)
+            {
+                remainFirst[piece] += remainFirst[piece - 1];
+            }
+            remainItems.resize(remainFirst.back());
+            remainNext.assign(remainFirst.begin(), remainFirst.end() - 1);
+            seen.assign(out.pieces.size(), 0);
+            for (std::size_t span = 0; span < pieceOfSpan.size(); ++span)
+            {
+                if (pieceOfSpan[span] >= 0 && !seen[pieceOfSpan[span]])
+                {
+                    seen[pieceOfSpan[span]] = 1;
+                    remainItems[remainNext[widePieceOfSpan[span]]++] = kTriangleSlotCount + pieceOfSpan[span];
                 }
             }
             const auto remainOf = [&](std::int32_t node)
@@ -4679,8 +4819,8 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
                 {
                     return narrow.present[node] ? node : std::int32_t{-1};
                 }
-                const std::vector<std::int32_t>& left = remains[node - kTriangleSlotCount];
-                return left.empty() ? std::int32_t{-1} : left.front();
+                const std::int32_t piece = node - kTriangleSlotCount;
+                return remainFirst[piece] == remainFirst[piece + 1] ? std::int32_t{-1} : remainItems[remainFirst[piece]];
             };
 
             // Every node of the wide graph that is gone belongs to the nearest one that remains.
@@ -4750,10 +4890,10 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
                 }
                 if (node >= kTriangleSlotCount)
                 {
-                    const std::vector<std::int32_t>& left = remains[node - kTriangleSlotCount];
-                    for (std::size_t index = 1; index < left.size(); ++index)
+                    const std::int32_t piece = node - kTriangleSlotCount;
+                    for (std::uint32_t index = remainFirst[piece] + 1; index < remainFirst[piece + 1]; ++index)
                     {
-                        broken[cellOfNode[node]] |= isNear(left[0], left[index], kClearanceDetour) ? 0 : 1;
+                        broken[cellOfNode[node]] |= isNear(remainItems[remainFirst[piece]], remainItems[index], kClearanceDetour) ? 0 : 1;
                     }
                 }
                 for (std::int32_t edge = wide.first[node]; edge < wide.first[node + 1]; ++edge)
@@ -5659,7 +5799,8 @@ struct CompiledTile
     std::size_t walkableCount = 0; // Fine triangles coded walkable.
     std::size_t incompleteCount = 0; // Present fine triangles coded absent for a missing height.
     std::size_t carvedCount = 0; // Present fine triangles coded absent because placed collision blocks them.
-    std::vector<int> carvedTriangles; // Slots of the carved triangles.
+    bool report = false; // Whether to gather the statistics nothing in the data needs.
+    std::vector<int> carvedTriangles; // Slots of the carved triangles, gathered for the report.
     TileLiquids liquids; // Liquid statistics.
     TileSurfaces surfaces; // Walkable-surfaces statistics.
     TileSurfaces cullPointSurfaces; // The statistics at the cull point, where ResumeTile starts.
@@ -5799,7 +5940,10 @@ void BuildFineData(CompiledTile& tile, const std::vector<bool>& occupiedSlots, c
                         else if (carvedSlots[triangle])
                         {
                             ++tile.carvedCount;
-                            tile.carvedTriangles.push_back(triangle);
+                            if (tile.report) // Only the snap report reads them: millions of slots on a large map.
+                            {
+                                tile.carvedTriangles.push_back(triangle);
+                            }
                         }
                         else if (tile.MoveClass(triangle) > 0)
                         {
@@ -6710,19 +6854,20 @@ private:
         pieceOf.fill(-1);
         int best = -1;
         std::size_t bestSize = 0;
+        std::array<int, kCellSamples> stack; // On the stack: each sample is pushed once, so the flood never allocates.
         for (int start = 0; start < kCellSamples; ++start)
         {
             if (pieceOf[start] >= 0 || !held(start))
             {
                 continue;
             }
-            std::vector<int> stack{start};
+            int stackSize = 0;
+            stack[stackSize++] = start;
             pieceOf[start] = start;
             std::size_t size = 0;
-            while (!stack.empty())
+            while (stackSize > 0)
             {
-                const int sample = stack.back();
-                stack.pop_back();
+                const int sample = stack[--stackSize];
                 ++size;
                 for (int side = 0; side < 4; ++side)
                 {
@@ -6732,7 +6877,7 @@ private:
                     if (x >= 0 && x < kRasterPerCell && z >= 0 && z < kRasterPerCell && pieceOf[next] < 0 && held(next))
                     {
                         pieceOf[next] = start;
-                        stack.push_back(next);
+                        stack[stackSize++] = next;
                     }
                 }
             }
@@ -7098,6 +7243,7 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles
     const std::vector<FlightSeed>& seeds, const fs::path* cacheFile = nullptr)
 {
     CompiledTile tile;
+    tile.report = obstacles.report;
     tile.source = inputPath;
     tile.tileY = ParseTileCoordinate(inputPath, true);
     tile.tileX = ParseTileCoordinate(inputPath, false);
@@ -7447,6 +7593,99 @@ struct LeafPortal
     int side;
 };
 
+/// A hash map from int keys to values, open addressed, that keeps its memory when cleared: a std::unordered_map allocates a node per
+/// key, and the searches that use this one insert millions of keys. Clearing visits only the slots in use.
+template <typename Value>
+class FlatIntMap
+{
+public:
+    void Clear()
+    {
+        for (const std::uint32_t slot : used_)
+        {
+            filled_[slot] = 0;
+        }
+        used_.clear();
+    }
+
+    Value* Find(int key)
+    {
+        if (used_.empty())
+        {
+            return nullptr;
+        }
+        for (std::uint32_t slot = Home(key);; slot = (slot + 1) & mask_)
+        {
+            if (!filled_[slot])
+            {
+                return nullptr;
+            }
+            if (keys_[slot] == key)
+            {
+                return &values_[slot];
+            }
+        }
+    }
+
+    const Value* Find(int key) const
+    {
+        return const_cast<FlatIntMap*>(this)->Find(key);
+    }
+
+    // The value of a key and whether it was inserted, as std::unordered_map::emplace; the pointer lasts until the next insertion.
+    std::pair<Value*, bool> Emplace(int key, const Value& value)
+    {
+        if ((used_.size() + 1) * 2 > keys_.size())
+        {
+            Grow();
+        }
+        for (std::uint32_t slot = Home(key);; slot = (slot + 1) & mask_)
+        {
+            if (!filled_[slot])
+            {
+                filled_[slot] = 1;
+                keys_[slot] = key;
+                values_[slot] = value;
+                used_.push_back(slot);
+                return {&values_[slot], true};
+            }
+            if (keys_[slot] == key)
+            {
+                return {&values_[slot], false};
+            }
+        }
+    }
+
+private:
+    std::uint32_t Home(int key) const
+    {
+        return static_cast<std::uint32_t>((static_cast<std::uint64_t>(static_cast<std::uint32_t>(key)) * 0x9E3779B97F4A7C15ull) >> 32) & mask_;
+    }
+
+    void Grow()
+    {
+        std::vector<int> keys = std::move(keys_);
+        std::vector<Value> values = std::move(values_);
+        std::vector<std::uint32_t> used = std::move(used_);
+        const std::size_t size = std::max<std::size_t>(64, keys.size() * 2);
+        keys_.assign(size, 0);
+        values_.assign(size, Value{});
+        filled_.assign(size, 0);
+        used_.clear();
+        mask_ = static_cast<std::uint32_t>(size - 1);
+        for (const std::uint32_t slot : used)
+        {
+            Emplace(keys[slot], values[slot]);
+        }
+    }
+
+    std::vector<int> keys_;
+    std::vector<Value> values_;
+    std::vector<std::uint8_t> filled_;
+    std::vector<std::uint32_t> used_;
+    std::uint32_t mask_ = 0;
+};
+
 struct GraphTileView
 {
     CompiledTile* tile = nullptr;
@@ -7457,9 +7696,9 @@ struct GraphTileView
     std::unordered_map<int, int> pieceLeaves; // Leaf index of each layer piece, by cell * 256 + node.
 };
 
-// Run one step of the map graph build, reporting how long it took.
+// Run one step of the compile, reporting how long it took.
 template <typename Step>
-void RunGraphStep(const char* name, Step step)
+void RunTimedStep(const char* name, Step step)
 {
     const auto start = std::chrono::steady_clock::now();
     std::cout << name << "...\n" << std::flush;
@@ -7561,13 +7800,13 @@ public:
 
     void Build()
     {
-        RunGraphStep("Collecting leaves", [&]() { CollectLeaves(); });
-        RunGraphStep("Collecting portals", [&]() { CollectPortals(); });
-        RunGraphStep("Choosing slides", [&]() { ChooseSlides(); });
-        RunGraphStep("Grouping cluster entrances", [&]() { CollectEntrances(); });
-        RunGraphStep("Computing intra-cluster costs", [&]() { ComputeIntraClusterCosts(); });
-        RunGraphStep("Computing hub reachability", [&]() { ComputeHubReachability(); });
-        RunGraphStep("Encoding cluster graphs", [&]() { EncodeTiles(); });
+        RunTimedStep("Collecting leaves", [&]() { CollectLeaves(); });
+        RunTimedStep("Collecting portals", [&]() { CollectPortals(); });
+        RunTimedStep("Choosing slides", [&]() { ChooseSlides(); });
+        RunTimedStep("Grouping cluster entrances", [&]() { CollectEntrances(); });
+        RunTimedStep("Computing intra-cluster costs", [&]() { ComputeIntraClusterCosts(); });
+        RunTimedStep("Computing hub reachability", [&]() { ComputeHubReachability(); });
+        RunTimedStep("Encoding cluster graphs", [&]() { EncodeTiles(); });
     }
 
 private:
@@ -7580,7 +7819,9 @@ private:
     std::map<int, std::vector<int>> clusterLeaves_;
     std::map<int, std::vector<int>> clusterEntrances_;
     std::map<int, std::vector<std::vector<GraphEdge>>> clusterEdges_;
-    std::vector<std::vector<LeafPortal>> portalLists_; // Each leaf's portals until they are packed into leafPortals_.
+    // Each leaf's portals, as leaf and portal in the order found, until they are packed into leafPortals_. Flat: a list per leaf cost an
+    // allocation or more for each of millions of leaves.
+    std::vector<std::pair<int, LeafPortal>> portalEntries_;
     std::vector<GraphSlide> slides_;
     // Entrance portal: hubs it reaches and hubs reaching it, for each fall tier.
     std::unordered_map<int, std::array<std::pair<std::uint16_t, std::uint16_t>, kFallTierCount>> hubMasks_;
@@ -7839,8 +8080,7 @@ private:
 
     void CollectPortals()
     {
-        std::vector<std::vector<LeafPortal>>& lists = portalLists_;
-        lists.assign(leaves_.size(), {});
+        portalEntries_.clear();
         for (int index = 0; index < static_cast<int>(leaves_.size()); ++index)
         {
             const GraphLeaf& leaf = leaves_[index];
@@ -7872,34 +8112,38 @@ private:
                     portal.worldY = view.tile->originX + (leaf.leafX * 4 + entry[3] * leaf.size) * kRuntimeGridStep / 2;
                     const int portalIndex = static_cast<int>(portals_.size());
                     portals_.push_back(portal);
-                    lists[index].push_back({portalIndex, side});
-                    lists[neighborIndex].push_back({portalIndex, neighborSide});
+                    portalEntries_.push_back({index, {portalIndex, side}});
+                    portalEntries_.push_back({neighborIndex, {portalIndex, neighborSide}});
                 });
             }
         }
-        CollectLinkPortals(lists);
+        CollectLinkPortals();
         PackPortalLists();
     }
 
+    // Group portalEntries_ by leaf, keeping each leaf's portals in the order found.
     void PackPortalLists()
     {
-        const std::vector<std::vector<LeafPortal>>& lists = portalLists_;
-        leafPortals_.clear();
         leafPortalStart_.assign(leaves_.size() + 1, 0);
+        for (const auto& [leaf, portal] : portalEntries_)
+        {
+            ++leafPortalStart_[leaf + 1];
+        }
         for (std::size_t index = 0; index < leaves_.size(); ++index)
         {
-            leafPortalStart_[index + 1] = leafPortalStart_[index] + lists[index].size();
+            leafPortalStart_[index + 1] += leafPortalStart_[index];
         }
-        leafPortals_.reserve(leafPortalStart_.back());
-        for (const std::vector<LeafPortal>& list : lists)
+        leafPortals_.resize(portalEntries_.size());
+        std::vector<std::size_t> next(leafPortalStart_.begin(), leafPortalStart_.end() - 1);
+        for (const auto& [leaf, portal] : portalEntries_)
         {
-            leafPortals_.insert(leafPortals_.end(), list.begin(), list.end());
+            leafPortals_[next[leaf]++] = portal;
         }
     }
 
     // Add a portal for every link, from the record its owner holds, located between the two samples where it crosses, as
     // the runtime's GetLinkPortal does.
-    void CollectLinkPortals(std::vector<std::vector<LeafPortal>>& lists)
+    void CollectLinkPortals()
     {
         std::size_t missing = 0;
         for (const GraphTileView& view : views_)
@@ -7990,8 +8234,8 @@ private:
                     portal.direction = direction;
                     const int portalIndex = static_cast<int>(portals_.size());
                     portals_.push_back(portal);
-                    lists[sourceLeaf].push_back({portalIndex, kLinkPortalSide});
-                    lists[targetLeaf].push_back({portalIndex, kLinkPortalSide});
+                    portalEntries_.push_back({sourceLeaf, {portalIndex, kLinkPortalSide}});
+                    portalEntries_.push_back({targetLeaf, {portalIndex, kLinkPortalSide}});
                 }
             }
         }
@@ -8046,12 +8290,31 @@ private:
 
     // The shortest way from a slide's mouth to its landing without it, over ground and the slides already kept, if it is at most
     // limit yards; infinity otherwise. keptFrom lists the kept slides by the leaf they start on.
-    double DetourLength(const GraphSlide& slide, double limit, const std::unordered_map<int, std::vector<int>>& keptFrom,
-        std::unordered_map<int, double>& distance) const
+    /// The slides kept so far in a cluster, by the leaf of their mouth, each leaf's in the order kept; and the buffers of DetourLength.
+    /// Reused from slide to slide and cluster to cluster.
+    struct DetourScratch
     {
         using QueueEntry = std::pair<double, int>;
-        std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> queue;
-        distance.clear();
+        FlatIntMap<std::pair<int, int>> keptFrom; // Leaf to its first and last entry in keptSlide.
+        std::vector<int> keptSlide;
+        std::vector<int> keptNext; // The next entry of the same leaf, or -1.
+        FlatIntMap<double> distance;
+        std::vector<QueueEntry> queue; // A heap, as std::priority_queue keeps it.
+        std::vector<int> order;
+    };
+
+    double DetourLength(const GraphSlide& slide, double limit, DetourScratch& scratch) const
+    {
+        using QueueEntry = DetourScratch::QueueEntry;
+        std::vector<QueueEntry>& queue = scratch.queue;
+        FlatIntMap<double>& distance = scratch.distance;
+        const auto push = [&](double cost, int node)
+        {
+            queue.push_back({cost, node});
+            std::push_heap(queue.begin(), queue.end(), std::greater<QueueEntry>());
+        };
+        queue.clear();
+        distance.Clear();
         double best = std::numeric_limits<double>::infinity();
         const auto enter = [&](auto& self, int leafIndex, int enteredSide, double worldX, double worldY, double cost) -> void
         {
@@ -8072,27 +8335,28 @@ private:
                 {
                     continue;
                 }
-                const auto [known, inserted] = distance.emplace(next.portal, candidate);
-                if (inserted || candidate < known->second)
+                const auto [known, inserted] = distance.Emplace(next.portal, candidate);
+                if (inserted || candidate < *known)
                 {
-                    known->second = candidate;
-                    queue.push({candidate, next.portal});
+                    *known = candidate;
+                    push(candidate, next.portal);
                 }
             }
-            const auto found = keptFrom.find(leafIndex);
-            for (std::size_t index = 0; found != keptFrom.end() && index < found->second.size(); ++index)
+            const std::pair<int, int>* found = scratch.keptFrom.Find(leafIndex);
+            for (int entry = found == nullptr ? -1 : found->first; entry >= 0; entry = scratch.keptNext[entry])
             {
-                const GraphSlide& other = slides_[found->second[index]];
+                const int kept = scratch.keptSlide[entry];
+                const GraphSlide& other = slides_[kept];
                 const double candidate = cost + std::hypot(other.mouthX - worldX, other.mouthY - worldY) + other.length;
                 if (candidate + std::hypot(slide.landingX - other.landingX, slide.landingY - other.landingY) > limit)
                 {
                     continue;
                 }
-                const int node = -1 - found->second[index];
-                const auto [known, inserted] = distance.emplace(node, candidate);
-                if (inserted || candidate < known->second)
+                const int node = -1 - kept;
+                const auto [known, inserted] = distance.Emplace(node, candidate);
+                if (inserted || candidate < *known)
                 {
-                    known->second = candidate;
+                    *known = candidate;
                     self(self, other.leafB, kSlideInSide, other.landingX, other.landingY, candidate);
                 }
             }
@@ -8100,13 +8364,14 @@ private:
         enter(enter, slide.leafA, kSlideInSide, slide.mouthX, slide.mouthY, 0.0);
         while (!queue.empty())
         {
-            const auto [cost, current] = queue.top();
-            queue.pop();
+            std::pop_heap(queue.begin(), queue.end(), std::greater<QueueEntry>());
+            const auto [cost, current] = queue.back();
+            queue.pop_back();
             if (cost >= best)
             {
                 break;
             }
-            if (cost > distance[current])
+            if (cost > *distance.Find(current))
             {
                 continue;
             }
@@ -8177,21 +8442,32 @@ private:
         std::vector<char> keep(slides_.size(), 0);
         ParallelFor(clusters.size(), [&](std::size_t index)
         {
-            std::vector<int> order = *clusters[index].second;
+            thread_local DetourScratch scratch; // Reused by each thread: a map has thousands of clusters and hundreds of thousands of slides.
+            std::vector<int>& order = scratch.order;
+            order.assign(clusters[index].second->begin(), clusters[index].second->end());
             std::stable_sort(order.begin(), order.end(), [&](int a, int b)
             {
                 return std::tie(slides_[a].tier, slides_[a].length) < std::tie(slides_[b].tier, slides_[b].length);
             });
-            std::unordered_map<int, std::vector<int>> keptFrom;
-            std::unordered_map<int, double> distance;
+            scratch.keptFrom.Clear();
+            scratch.keptSlide.clear();
+            scratch.keptNext.clear();
             for (const int member : order)
             {
                 const GraphSlide& slide = slides_[member];
                 const double limit = slide.length * kSlideDetourFactor + kSlideDetourAllowance;
-                if (DetourLength(slide, limit, keptFrom, distance) > limit)
+                if (DetourLength(slide, limit, scratch) > limit)
                 {
                     keep[member] = 1;
-                    keptFrom[slide.leafA].push_back(member);
+                    const int entry = static_cast<int>(scratch.keptSlide.size());
+                    scratch.keptSlide.push_back(member);
+                    scratch.keptNext.push_back(-1);
+                    const auto [ends, inserted] = scratch.keptFrom.Emplace(slide.leafA, {entry, entry});
+                    if (!inserted)
+                    {
+                        scratch.keptNext[ends->second] = entry;
+                        ends->second = entry;
+                    }
                 }
             }
         });
@@ -8250,8 +8526,8 @@ private:
                     portal.slide = index;
                     const int portalIndex = static_cast<int>(portals_.size());
                     portals_.push_back(portal);
-                    portalLists_[slide.leafA].push_back({portalIndex, kSlideOutSide});
-                    portalLists_[slide.leafB].push_back({portalIndex, kSlideInSide});
+                    portalEntries_.push_back({slide.leafA, {portalIndex, kSlideOutSide}});
+                    portalEntries_.push_back({slide.leafB, {portalIndex, kSlideInSide}});
                 }
             }
             if (!records.empty())
@@ -8262,7 +8538,7 @@ private:
             }
         }
         PackPortalLists();
-        portalLists_ = {};
+        portalEntries_ = {};
         std::cout << "Slides by fall:";
         for (int tier = 0; tier < kFallTierCount; ++tier)
         {
@@ -8461,9 +8737,9 @@ private:
             << " slides between clusters\n";
     }
 
-    static GraphEdge EncodeEdge(int cluster, int target, const MoveLengths& lengths, int tier, const std::vector<PathPoint>& points)
+    static GraphEdge EncodeEdge(int cluster, int target, const MoveLengths& lengths, int tier, std::vector<PathPoint> points)
     {
-        GraphEdge edge{target, {}, tier, points};
+        GraphEdge edge{target, {}, tier, std::move(points)}; // Moved: the path was built for this edge alone.
         for (int kind = 0; kind < kMoveClassCount; ++kind)
         {
             const double scaled = std::round(lengths[kind] * kGraphCostScale);
@@ -9156,7 +9432,10 @@ private:
         int node = surface == kGroundSurface ? -1 : leaves_[surface].node;
         double groundStart = 0.0;
         double layerShare = 1.0; // Fraction of the segment off those runs.
-        std::vector<std::pair<double, double>> runs; // Start and end of each run on the ground, as fractions of the segment.
+        // Start and end of each run on the ground, as fractions of the segment. Reused by each thread: every path check runs this
+        // many times, and the function never calls itself.
+        thread_local std::vector<std::pair<double, double>> runs;
+        runs.clear();
         while (true)
         {
             double from = skip;
@@ -9319,7 +9598,7 @@ private:
         };
         std::array<int, kCellSamples> pieceOf;
         pieceOf.fill(-1);
-        std::vector<int> stack;
+        std::array<int, kCellSamples> stack; // On the stack: each sample is pushed once, so the flood never allocates.
         int best = -1;
         int bestSize = 0;
         for (int start = 0; start < kCellSamples; ++start)
@@ -9329,12 +9608,12 @@ private:
                 continue;
             }
             pieceOf[start] = start;
-            stack.assign(1, start);
+            int stackSize = 0;
+            stack[stackSize++] = start;
             int size = 0;
-            while (!stack.empty())
+            while (stackSize > 0)
             {
-                const int sample = stack.back();
-                stack.pop_back();
+                const int sample = stack[--stackSize];
                 ++size;
                 for (int direction = 0; direction < 4; ++direction)
                 {
@@ -9344,7 +9623,7 @@ private:
                     if (x >= 0 && x < kRasterPerCell && z >= 0 && z < kRasterPerCell && pieceOf[next] < 0 && holds(next))
                     {
                         pieceOf[next] = start;
-                        stack.push_back(next);
+                        stack[stackSize++] = next;
                     }
                 }
             }
@@ -9553,23 +9832,32 @@ private:
         const std::array<bool, kCellSamples> starts = collectLinked(startSample, true);
         const std::array<bool, kCellSamples> ends = collectLinked(endSample, false);
 
-        // A step between sample centers that fails the segment check is banned, and the walk sought again.
-        std::set<int> banned;
+        // A step between sample centers that fails the segment check is banned, and the walk sought again. Everything here is on the
+        // stack: a step joins a sample to one of its 9 neighborhood places, and a walk holds each of the cell's samples at most once.
+        const auto stepOf = [](int sample, int next)
+        {
+            return sample * 9 + (next / kRasterPerCell - sample / kRasterPerCell + 1) * 3 + next % kRasterPerCell - sample % kRasterPerCell + 1;
+        };
+        std::array<bool, kCellSamples * 9> banned{};
+        std::array<int, kCellSamples> queue;
+        std::array<int, kCellSamples> samples;
+        std::array<PathPoint, kCellSamples + 2> points;
+        std::array<MoveLengths, kCellSamples + 1> lengths;
         while (true)
         {
             std::array<int, kCellSamples> parent;
             parent.fill(-2); // -2 unreached, -1 a start.
-            std::vector<int> queue;
+            int queueSize = 0;
             for (int sample = 0; sample < kCellSamples; ++sample)
             {
                 if (starts[sample] && held[sample])
                 {
                     parent[sample] = -1;
-                    queue.push_back(sample);
+                    queue[queueSize++] = sample;
                 }
             }
             int reached = -1;
-            for (std::size_t head = 0; head < queue.size() && reached < 0; ++head)
+            for (int head = 0; head < queueSize && reached < 0; ++head)
             {
                 const int sample = queue[head];
                 if (ends[sample])
@@ -9589,10 +9877,10 @@ private:
                         if ((deltaX != 0 || deltaZ != 0) && x >= 0 && x < kRasterPerCell && z >= 0 && z < kRasterPerCell && held[next]
                             && parent[next] == -2
                             && (deltaX == 0 || deltaZ == 0 || (held[sampleZ * kRasterPerCell + x] && held[z * kRasterPerCell + sampleX]))
-                            && banned.count(sample * 256 + next) == 0)
+                            && !banned[stepOf(sample, next)])
                         {
                             parent[next] = sample;
-                            queue.push_back(next);
+                            queue[queueSize++] = next;
                         }
                     }
                 }
@@ -9601,38 +9889,39 @@ private:
             {
                 return false;
             }
-            std::vector<int> samples;
+            int sampleCount = 0;
             for (int sample = reached; sample >= 0; sample = parent[sample])
             {
-                samples.push_back(sample);
+                samples[sampleCount++] = sample;
             }
-            std::reverse(samples.begin(), samples.end());
+            std::reverse(samples.begin(), samples.begin() + sampleCount);
 
-            std::vector<PathPoint> points{from};
-            for (const int sample : samples)
+            int pointCount = 0;
+            points[pointCount++] = from;
+            for (int index = 0; index < sampleCount; ++index)
             {
-                points.push_back(pointOf(sample));
+                points[pointCount++] = pointOf(samples[index]);
             }
-            points.push_back(to);
-            std::vector<MoveLengths> lengths(points.size() - 1);
+            points[pointCount++] = to;
+            std::fill(lengths.begin(), lengths.begin() + pointCount - 1, MoveLengths{});
             bool failed = false;
-            for (std::size_t index = 1; index < points.size() && !failed; ++index)
+            for (int index = 1; index < pointCount && !failed; ++index)
             {
                 if (!IsPathSegmentWalkable(points[index - 1], points[index], lengths[index - 1]))
                 {
                     // The ends were linked straight, so only a step between sample centers can fail.
-                    if (index == 1 || index + 1 == points.size())
+                    if (index == 1 || index + 1 == pointCount)
                     {
                         return false;
                     }
-                    banned.insert(samples[index - 2] * 256 + samples[index - 1]);
+                    banned[stepOf(samples[index - 2], samples[index - 1])] = true;
                     failed = true;
                 }
             }
             if (!failed)
             {
-                walk.insert(walk.end(), points.begin() + 1, points.end() - 1);
-                walkHops.insert(walkHops.end(), lengths.begin(), lengths.end());
+                walk.insert(walk.end(), points.begin() + 1, points.begin() + pointCount - 1);
+                walkHops.insert(walkHops.end(), lengths.begin(), lengths.begin() + pointCount - 1);
                 return true;
             }
         }
@@ -9645,14 +9934,44 @@ private:
         return leaf == portal.leafA ? place.sampleA : leaf == portal.leafB ? place.sampleB : -1;
     }
 
+    /// The buffers of the entrance edge searches, owned by each worker and reused from path to path and cluster to cluster: a map's
+    /// searches walk and straighten millions of paths, and allocating them per path cost hundreds of millions of allocations.
+    struct EdgeSearchScratch
+    {
+        using QueueEntry = std::pair<double, int>;
+        std::vector<MoveLengths> weights; // Per cluster.
+        std::vector<PortalPlace> crossings;
+        std::vector<std::vector<EdgeVariant>> kept;
+        std::vector<double> costs; // Per search.
+        std::vector<MoveLengths> paths;
+        std::vector<std::pair<std::size_t, std::size_t>> pathSpans; // Each pair's stored path, as a range of pathPool.
+        std::vector<PathPoint> pathPool;
+        std::vector<double> distance;
+        std::vector<std::pair<int, std::size_t>> parents;
+        std::vector<char> closed;
+        std::vector<QueueEntry> queue; // A heap, as std::priority_queue keeps it.
+        std::vector<PathPoint> points; // Per path.
+        std::vector<MoveLengths> hops;
+        std::vector<int> stepLeaves;
+        std::vector<std::pair<int, int>> stepSamples;
+        std::vector<PathPoint> walked;
+        std::vector<MoveLengths> walkedHops;
+        std::vector<double> before;
+        std::vector<std::size_t> nextAnchor;
+        std::vector<PathPoint> keptPoints;
+        std::vector<MoveLengths> keptHops;
+    };
+
     // Replace each step of a path that a straight segment cannot walk by a walk over the samples of the leaf it crosses, as the
     // runtime's BuildRoute walks such a hop, so that every step of the path is walkable as the runtime tests it. stepLeaves holds the
     // leaf of each step, or -1 for a slide, and stepSamples the samples of that leaf next to its ends. False when a step cannot be walked.
     bool WalkPathSteps(std::vector<PathPoint>& points, std::vector<MoveLengths>& hops, const std::vector<int>& stepLeaves,
-        const std::vector<std::pair<int, int>>& stepSamples) const
+        const std::vector<std::pair<int, int>>& stepSamples, EdgeSearchScratch& scratch) const
     {
-        std::vector<PathPoint> walked{points[0]};
-        std::vector<MoveLengths> walkedHops;
+        std::vector<PathPoint>& walked = scratch.walked;
+        std::vector<MoveLengths>& walkedHops = scratch.walkedHops;
+        walked.assign(1, points[0]);
+        walkedHops.clear();
         for (std::size_t index = 0; index + 1 < points.size(); ++index)
         {
             MoveLengths unused{};
@@ -9673,16 +9992,17 @@ private:
 
     // Shorten a path between two entrances as the runtime's SmoothPath shortens a route: replace points by a straight segment
     // where one is walkable and costs no more than the path it replaces. hops holds the stored lengths between its points.
-    MoveLengths StraightenPath(std::vector<PathPoint>& points, std::vector<MoveLengths>& hops, const MoveLengths& weight) const
+    MoveLengths StraightenPath(std::vector<PathPoint>& points, std::vector<MoveLengths>& hops, const MoveLengths& weight,
+        EdgeSearchScratch& scratch) const
     {
         const auto cost = [&](const MoveLengths& lengths)
         {
             return lengths[0] * weight[0] + lengths[1] * weight[1] + lengths[2] * weight[2];
         };
-        std::vector<double> before;
-        std::vector<std::size_t> nextAnchor; // The next mouth or landing after each point, or the last point.
-        std::vector<PathPoint> kept;
-        std::vector<MoveLengths> keptHops;
+        std::vector<double>& before = scratch.before;
+        std::vector<std::size_t>& nextAnchor = scratch.nextAnchor; // The next mouth or landing after each point, or the last point.
+        std::vector<PathPoint>& kept = scratch.keptPoints;
+        std::vector<MoveLengths>& keptHops = scratch.keptHops;
         for (const bool exhaustive : {false, true})
         {
             const std::size_t count = points.size();
@@ -9772,36 +10092,44 @@ private:
     // through other entrances matches. Only slides up to the fall tier are taken.
     void SearchEntranceEdges(const std::vector<int>& entrances, const std::vector<int>& local, const std::vector<std::size_t>& arcStart,
         const std::vector<GraphArc>& arcs, const std::vector<PortalPlace>& crossings, const MoveLengths& weight,
-        int tier, std::vector<std::vector<EdgeVariant>>& kept) const
+        int tier, std::vector<std::vector<EdgeVariant>>& kept, EdgeSearchScratch& scratch) const
     {
-        using QueueEntry = std::pair<double, int>;
+        using QueueEntry = EdgeSearchScratch::QueueEntry;
         const std::size_t count = entrances.size();
         const auto toLocal = [&](int portal)
         {
             return LocalIndex(local, portal);
         };
-        std::vector<double> costs(count * count, std::numeric_limits<double>::infinity());
-        std::vector<MoveLengths> paths(count * count);
-        std::vector<std::vector<PathPoint>> pathPoints(count * count);
-        std::vector<double> distance;
-        std::vector<std::pair<int, std::size_t>> parents(local.size()); // The portal and arc each portal was reached by.
-        std::vector<PathPoint> points;
-        std::vector<MoveLengths> hops;
-        std::vector<int> stepLeaves; // The leaf each step of points crosses, or -1 for a slide.
-        std::vector<std::pair<int, int>> stepSamples; // The samples of that leaf next to each step's start and end, or -1.
-        std::vector<char> closed;
+        std::vector<double>& costs = scratch.costs;
+        std::vector<MoveLengths>& paths = scratch.paths;
+        std::vector<std::pair<std::size_t, std::size_t>>& pathSpans = scratch.pathSpans;
+        std::vector<PathPoint>& pathPool = scratch.pathPool;
+        std::vector<double>& distance = scratch.distance;
+        std::vector<std::pair<int, std::size_t>>& parents = scratch.parents; // The portal and arc each portal was reached by.
+        std::vector<PathPoint>& points = scratch.points;
+        std::vector<MoveLengths>& hops = scratch.hops;
+        std::vector<int>& stepLeaves = scratch.stepLeaves; // The leaf each step of points crosses, or -1 for a slide.
+        std::vector<std::pair<int, int>>& stepSamples = scratch.stepSamples; // The samples of that leaf next to each step's start and end, or -1.
+        std::vector<char>& closed = scratch.closed;
+        std::vector<QueueEntry>& queue = scratch.queue;
+        costs.assign(count * count, std::numeric_limits<double>::infinity());
+        paths.assign(count * count, MoveLengths{});
+        pathSpans.assign(count * count, {0, 0});
+        pathPool.clear();
+        parents.resize(local.size());
         for (std::size_t source = 0; source < count; ++source)
         {
             distance.assign(local.size(), std::numeric_limits<double>::infinity());
             closed.assign(local.size(), 0);
-            std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> queue;
+            queue.clear();
             const int start = toLocal(entrances[source]);
             distance[start] = 0.0;
-            queue.push({0.0, start});
+            queue.push_back({0.0, start});
             while (!queue.empty())
             {
-                const auto [cost, current] = queue.top();
-                queue.pop();
+                std::pop_heap(queue.begin(), queue.end(), std::greater<QueueEntry>());
+                const auto [cost, current] = queue.back();
+                queue.pop_back();
                 if (closed[current])
                 {
                     continue;
@@ -9819,7 +10147,8 @@ private:
                     {
                         distance[arc.target] = candidate;
                         parents[arc.target] = {current, index};
-                        queue.push({candidate, arc.target});
+                        queue.push_back({candidate, arc.target});
+                        std::push_heap(queue.begin(), queue.end(), std::greater<QueueEntry>());
                     }
                 }
             }
@@ -9867,17 +10196,15 @@ private:
                 std::reverse(stepLeaves.begin(), stepLeaves.end());
                 std::reverse(stepSamples.begin(), stepSamples.end());
                 // A path with a step that no walk crosses is priced as searched but not stored; the runtime searches that hop.
-                const bool walked = WalkPathSteps(points, hops, stepLeaves, stepSamples);
-                const MoveLengths straight = StraightenPath(points, hops, weight);
+                const bool walked = WalkPathSteps(points, hops, stepLeaves, stepSamples, scratch);
+                const MoveLengths straight = StraightenPath(points, hops, weight, scratch);
                 costs[source * count + target] = straight[0] * weight[0] + straight[1] * weight[1] + straight[2] * weight[2];
                 paths[source * count + target] = straight;
                 if (walked)
                 {
-                    pathPoints[source * count + target] = points;
-                }
-                else
-                {
-                    pathPoints[source * count + target].clear();
+                    // Pooled: an edge gets its own copy only if it is kept, and most are not.
+                    pathSpans[source * count + target] = {pathPool.size(), points.size()};
+                    pathPool.insert(pathPool.end(), points.begin(), points.end());
                 }
             }
         }
@@ -9914,7 +10241,9 @@ private:
                 }
                 if (!redundant)
                 {
-                    variants.push_back({paths[source * count + target], tier, std::move(pathPoints[source * count + target])});
+                    const auto [first, size] = pathSpans[source * count + target];
+                    variants.push_back({paths[source * count + target], tier,
+                        std::vector<PathPoint>(pathPool.begin() + static_cast<std::ptrdiff_t>(first), pathPool.begin() + static_cast<std::ptrdiff_t>(first + size))});
                 }
             }
         }
@@ -9928,6 +10257,9 @@ private:
             clusters.push_back(entry.first);
             clusterEdges_[entry.first].resize(entry.second.size());
         }
+        // Search the clusters with the most entrances first, so that no large cluster is left running alone at the end.
+        std::stable_sort(clusters.begin(), clusters.end(),
+            [&](int a, int b) { return clusterEntrances_.at(a).size() > clusterEntrances_.at(b).size(); });
 
         std::atomic<std::size_t> nextCluster{0};
         Progress progress("  Clusters", clusters.size());
@@ -9939,6 +10271,7 @@ private:
             std::vector<int> local;
             std::vector<std::size_t> arcStart;
             std::vector<GraphArc> arcs;
+            EdgeSearchScratch scratch;
             try
             {
                 for (std::size_t item = nextCluster++; item < clusters.size(); item = nextCluster++)
@@ -9994,7 +10327,8 @@ private:
                     }
 
                     // The weights of each class to search with: one set where a single class makes the weight irrelevant.
-                    std::vector<MoveLengths> weights;
+                    std::vector<MoveLengths>& weights = scratch.weights;
+                    weights.clear();
                     for (const double ratio : kRunSwimRatios)
                     {
                         for (const double penalty : kDeepPenalties)
@@ -10012,20 +10346,28 @@ private:
                         }
                     }
 
-                    std::vector<PortalPlace> crossings;
-                    crossings.reserve(local.size());
+                    std::vector<PortalPlace>& crossings = scratch.crossings;
+                    crossings.clear();
                     for (const int portal : local)
                     {
                         crossings.push_back(PortalCrossing(portals_[portal]));
                     }
-                    std::vector<std::vector<EdgeVariant>> kept(count * count);
+                    std::vector<std::vector<EdgeVariant>>& kept = scratch.kept;
+                    if (kept.size() < count * count)
+                    {
+                        kept.resize(count * count);
+                    }
+                    for (std::size_t pair = 0; pair < count * count; ++pair)
+                    {
+                        kept[pair].clear();
+                    }
                     for (int tier = 0; tier < kFallTierCount; ++tier)
                     {
                         for (const MoveLengths& weight : weights)
                         {
                             if (tiers[tier])
                             {
-                                SearchEntranceEdges(entrances, local, arcStart, arcs, crossings, weight, tier, kept);
+                                SearchEntranceEdges(entrances, local, arcStart, arcs, crossings, weight, tier, kept, scratch);
                             }
                         }
                     }
@@ -10033,9 +10375,9 @@ private:
                     {
                         for (std::size_t target = 0; target < count; ++target)
                         {
-                            for (const EdgeVariant& variant : kept[source * count + target])
+                            for (EdgeVariant& variant : kept[source * count + target])
                             {
-                                edges[source].push_back(EncodeEdge(cluster, static_cast<int>(target), variant.lengths, variant.tier, variant.points));
+                                edges[source].push_back(EncodeEdge(cluster, static_cast<int>(target), variant.lengths, variant.tier, std::move(variant.points)));
                             }
                         }
                         std::stable_sort(edges[source].begin(), edges[source].end(),
@@ -10520,7 +10862,7 @@ double Percentile(std::vector<double> values, double fraction)
 }
 
 // Print the walkable-surfaces totals.
-void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
+void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles, bool report)
 {
     TileSurfaces total;
     std::size_t tilesWithLayers = 0;
@@ -10570,21 +10912,24 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
         << " as steep ground touching only culled ground\n";
     std::cout << "Surfaces: " << total.marginFloors << " floors dropped for clearance from collision and ledges, " << total.narrowFloors
         << " kept without it; " << total.restoredCells << " cells kept theirs to stay connected once encoded\n";
-    std::size_t dropSamples = 0;
-    std::size_t dropEntries = 0;
-    for (const DropPocket& pocket : total.dropPockets)
+    if (report)
     {
-        dropSamples += pocket.samples;
-        dropEntries += pocket.entries;
-    }
-    std::cout << "Surfaces: " << total.dropPockets.size() << " culled pockets within tiles a player could drop into, " << dropSamples
-        << " samples, " << dropEntries << " of them below a drop; largest:\n";
-    std::vector<DropPocket> largest = total.dropPockets;
-    std::sort(largest.begin(), largest.end(), [](const DropPocket& a, const DropPocket& b) { return a.samples > b.samples; });
-    for (std::size_t index = 0; index < std::min<std::size_t>(largest.size(), 15); ++index)
-    {
-        std::cout << "  " << largest[index].samples << " samples, " << largest[index].entries << " below a drop, near worldX "
-            << FormatNumber(largest[index].worldX) << ", worldY " << FormatNumber(largest[index].worldY) << '\n';
+        std::size_t dropSamples = 0;
+        std::size_t dropEntries = 0;
+        for (const DropPocket& pocket : total.dropPockets)
+        {
+            dropSamples += pocket.samples;
+            dropEntries += pocket.entries;
+        }
+        std::cout << "Surfaces: " << total.dropPockets.size() << " culled pockets within tiles a player could drop into, " << dropSamples
+            << " samples, " << dropEntries << " of them below a drop; largest:\n";
+        std::vector<DropPocket> largest = total.dropPockets;
+        std::sort(largest.begin(), largest.end(), [](const DropPocket& a, const DropPocket& b) { return a.samples > b.samples; });
+        for (std::size_t index = 0; index < std::min<std::size_t>(largest.size(), 15); ++index)
+        {
+            std::cout << "  " << largest[index].samples << " samples, " << largest[index].entries << " below a drop, near worldX "
+                << FormatNumber(largest[index].worldX) << ", worldY " << FormatNumber(largest[index].worldY) << '\n';
+        }
     }
 
     TileSurfaces swim;
@@ -10708,7 +11053,7 @@ void PrintSurfaceSummary(const std::vector<CompiledTile>& tiles)
 // snap radius. Distances are horizontal, to the closest point of the present triangle.
 void PrintSnapReport(const Options& options, const std::vector<CompiledTile>& tiles)
 {
-    std::unordered_map<int, const CompiledTile*> byTile;
+    std::vector<const CompiledTile*> byTile(64 * 64, nullptr); // A flat table, not a hash map: it is read for every cell visited.
     std::vector<std::pair<const CompiledTile*, int>> carved;
     for (const CompiledTile& tile : tiles)
     {
@@ -10728,12 +11073,11 @@ void PrintSnapReport(const Options& options, const std::vector<CompiledTile>& ti
     {
         const int tileY = 31 - (globalX >= 0 ? globalX / kCellsPerAxis : -((-globalX - 1) / kCellsPerAxis) - 1);
         const int tileX = 31 - (globalZ >= 0 ? globalZ / kCellsPerAxis : -((-globalZ - 1) / kCellsPerAxis) - 1);
-        const auto found = byTile.find(tileY * 64 + tileX);
-        if (tileY < 0 || tileY >= 64 || tileX < 0 || tileX >= 64 || found == byTile.end())
+        if (tileY < 0 || tileY >= 64 || tileX < 0 || tileX >= 64 || byTile[tileY * 64 + tileX] == nullptr)
         {
             return false;
         }
-        const CompiledTile& tile = *found->second;
+        const CompiledTile& tile = *byTile[tileY * 64 + tileX];
         cellX = globalX - (31 - tileY) * kCellsPerAxis;
         cellZ = globalZ - (31 - tileX) * kCellsPerAxis;
         originX = tile.originX;
@@ -10744,6 +11088,42 @@ void PrintSnapReport(const Options& options, const std::vector<CompiledTile>& ti
     };
     const double cellSize = kGridStep * 2.0;
     const int maximumRing = static_cast<int>(std::ceil(kSnapSearchLimit / cellSize));
+
+    // Blocks of cells holding a present triangle. Global cells span -32 to 31 tiles, so they are offset by 32 tiles here.
+    constexpr int kGlobalOffset = 32 * kCellsPerAxis;
+    constexpr int kBlocksPerAxis = 64 * kCellsPerAxis / kSnapBlockCells;
+    std::vector<std::uint8_t> blockPresent(static_cast<std::size_t>(kBlocksPerAxis) * kBlocksPerAxis, 0);
+    for (const CompiledTile& tile : tiles)
+    {
+        for (int cellZ = 0; cellZ < kCellsPerAxis; ++cellZ)
+        {
+            for (int cellX = 0; cellX < kCellsPerAxis; ++cellX)
+            {
+                const int globalX = (31 - tile.tileY) * kCellsPerAxis + cellX;
+                const int globalZ = (31 - tile.tileX) * kCellsPerAxis + cellZ;
+                double originX = 0.0;
+                double originZ = 0.0;
+                int x = 0;
+                int z = 0;
+                for (int type = 0; type < kTriangleTypeCount; ++type)
+                {
+                    if (present(globalX, globalZ, type, originX, originZ, x, z))
+                    {
+                        blockPresent[static_cast<std::size_t>((globalZ + kGlobalOffset) / kSnapBlockCells) * kBlocksPerAxis
+                            + (globalX + kGlobalOffset) / kSnapBlockCells] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const auto blockHolds = [&](int blockX, int blockZ)
+    {
+        return blockX >= 0 && blockX < kBlocksPerAxis && blockZ >= 0 && blockZ < kBlocksPerAxis
+            && blockPresent[static_cast<std::size_t>(blockZ) * kBlocksPerAxis + blockX] != 0;
+    };
+    // A cell within ring r of a triangle lies within block ring (r + kSnapBlockCells - 1) / kSnapBlockCells of its block.
+    const int maximumBlockRing = (maximumRing + kSnapBlockCells - 1) / kSnapBlockCells;
     std::vector<double> distances(carved.size());
     std::atomic<std::size_t> next{0};
     const auto worker = [&]()
@@ -10767,35 +11147,65 @@ void PrintSnapReport(const Options& options, const std::vector<CompiledTile>& ti
             const int globalX = (31 - tile.tileY) * kCellsPerAxis + cellX;
             const int globalZ = (31 - tile.tileX) * kCellsPerAxis + cellZ;
             double best = std::numeric_limits<double>::infinity();
-            for (int ring = 0; ring <= maximumRing && !(best <= (ring - 1) * cellSize); ++ring)
+            const auto visit = [&](int dx, int dz)
             {
-                for (int dz = -ring; dz <= ring; ++dz)
+                for (int neighborType = 0; neighborType < kTriangleTypeCount; ++neighborType)
                 {
-                    for (int dx = -ring; dx <= ring; ++dx)
+                    double originX = 0.0;
+                    double originZ = 0.0;
+                    int neighborX = 0;
+                    int neighborZ = 0;
+                    if (!present(globalX + dx, globalZ + dz, neighborType, originX, originZ, neighborX, neighborZ))
                     {
-                        if (std::max(std::abs(dx), std::abs(dz)) != ring)
-                        {
-                            continue;
-                        }
-                        for (int neighborType = 0; neighborType < kTriangleTypeCount; ++neighborType)
-                        {
-                            double originX = 0.0;
-                            double originZ = 0.0;
-                            int neighborX = 0;
-                            int neighborZ = 0;
-                            if (!present(globalX + dx, globalZ + dz, neighborType, originX, originZ, neighborX, neighborZ))
-                            {
-                                continue;
-                            }
-                            std::array<Vec3, 3> points{};
-                            for (int vertex = 0; vertex < 3; ++vertex)
-                            {
-                                points[vertex] = {originX + (neighborX * 2 + kRuntimePatterns[neighborType][vertex][0]) * kGridStep, 0.0,
-                                    originZ + (neighborZ * 2 + kRuntimePatterns[neighborType][vertex][1]) * kGridStep};
-                            }
-                            best = std::min(best, std::sqrt(PointTriangleDistanceSquared(centerX, centerZ, points[0], points[1], points[2])));
-                        }
+                        continue;
                     }
+                    std::array<Vec3, 3> points{};
+                    for (int vertex = 0; vertex < 3; ++vertex)
+                    {
+                        points[vertex] = {originX + (neighborX * 2 + kRuntimePatterns[neighborType][vertex][0]) * kGridStep, 0.0,
+                            originZ + (neighborZ * 2 + kRuntimePatterns[neighborType][vertex][1]) * kGridStep};
+                    }
+                    best = std::min(best, std::sqrt(PointTriangleDistanceSquared(centerX, centerZ, points[0], points[1], points[2])));
+                }
+            };
+
+            // The nearest block holding a present triangle: every cell in a nearer block ring is empty, so the rings of
+            // cells those blocks hold are skipped, and without such a block the triangle has none within the search limit.
+            // This keeps triangles far from walkable ground from scanning every ring up to the limit.
+            const int blockX = (globalX + kGlobalOffset) / kSnapBlockCells;
+            const int blockZ = (globalZ + kGlobalOffset) / kSnapBlockCells;
+            int blockRing = 0;
+            for (; blockRing <= maximumBlockRing; ++blockRing)
+            {
+                bool found = false;
+                for (int d = -blockRing; d <= blockRing && !found; ++d)
+                {
+                    found = blockHolds(blockX + d, blockZ - blockRing) || blockHolds(blockX + d, blockZ + blockRing)
+                        || blockHolds(blockX - blockRing, blockZ + d) || blockHolds(blockX + blockRing, blockZ + d);
+                }
+                if (found)
+                {
+                    break;
+                }
+            }
+            const int firstRing = blockRing > maximumBlockRing ? maximumRing + 1 : std::max(0, (blockRing - 1) * kSnapBlockCells);
+            for (int ring = firstRing; ring <= maximumRing && !(best <= (ring - 1) * cellSize); ++ring)
+            {
+                if (ring == 0)
+                {
+                    visit(0, 0);
+                    continue;
+                }
+                // Visit only the ring's outer edge; its inside was visited by the rings before.
+                for (int d = -ring; d <= ring; ++d)
+                {
+                    visit(d, -ring);
+                    visit(d, ring);
+                }
+                for (int d = -ring + 1; d < ring; ++d)
+                {
+                    visit(-ring, d);
+                    visit(ring, d);
                 }
             }
             distances[index] = best;
@@ -10918,7 +11328,7 @@ void CompileSingleTile(const Options& options)
     FinishJoinedTiles(tiles, nullptr);
     ReleaseSurfaceData(tiles);
     PrintTileReport(tiles[0]);
-    PrintSurfaceSummary(tiles);
+    PrintSurfaceSummary(tiles, options.report);
     PrintLiquidSummary(tiles, liquids);
 }
 
@@ -10969,19 +11379,41 @@ void CompileMap(const Options& options)
     {
         return cacheDirectory / (input.stem().string() + ".bin");
     };
+    // Start the tiles with the most placed collision first, so that no slow tile is left running alone at the end.
+    std::vector<std::size_t> inputOrder(inputs.size());
+    std::vector<std::size_t> inputTriangles(inputs.size(), 0);
+    for (std::size_t index = 0; index < inputs.size(); ++index)
+    {
+        inputOrder[index] = index;
+        const auto found = obstacles->tileInstances.find(ParseTileCoordinate(inputs[index], true) * 64 + ParseTileCoordinate(inputs[index], false));
+        if (found == obstacles->tileInstances.end())
+        {
+            continue;
+        }
+        for (const std::uint32_t instance : found->second)
+        {
+            inputTriangles[index] += obstacles->instances[instance].mesh->faces.size();
+        }
+    }
+    std::stable_sort(inputOrder.begin(), inputOrder.end(),
+        [&](std::size_t a, std::size_t b) { return inputTriangles[a] > inputTriangles[b]; });
     std::vector<CompiledTile> tiles(inputs.size());
+    std::vector<double> tileSeconds(inputs.size(), 0.0);
     std::vector<std::string> errors(inputs.size());
     std::vector<char> empty(inputs.size(), 0);
     std::atomic<std::size_t> nextInput{0};
     Progress progress("Compiling tiles", inputs.size());
     const auto worker = [&]()
     {
-        for (std::size_t index = nextInput++; index < inputs.size(); index = nextInput++)
+        for (std::size_t item = nextInput++; item < inputs.size(); item = nextInput++)
         {
+            const std::size_t index = inputOrder[item];
             try
             {
                 const fs::path cacheFile = cacheFileOf(inputs[index]);
+                const auto tileStart = std::chrono::steady_clock::now();
                 tiles[index] = CompileTile(inputs[index], *obstacles, liquids, seeds, &cacheFile);
+                tileSeconds[index] = std::chrono::duration<double>(std::chrono::steady_clock::now() - tileStart).count();
                 progress.Advance();
             }
             catch (const std::exception& exception)
@@ -11018,6 +11450,7 @@ void CompileMap(const Options& options)
     }
 
     std::vector<CompiledTile> compiled;
+    std::vector<double> compiledSeconds;
     for (std::size_t index = 0; index < inputs.size(); ++index)
     {
         if (empty[index])
@@ -11027,16 +11460,18 @@ void CompileMap(const Options& options)
         else
         {
             compiled.push_back(std::move(tiles[index]));
+            compiledSeconds.push_back(tileSeconds[index]);
         }
     }
 
     // Encode every tile once and trace its slides, which the map pass follows from the seeds; then cull what it leaves
     // unreached, resuming each tile with ground to cull from its cache, and finish again the tiles that changed and their
     // neighbors, whose links across seams change with them.
-    JoinSurfaceTiles(compiled, nullptr);
-    FinishJoinedTiles(compiled, nullptr);
+    RunTimedStep("Joining tiles", [&]() { JoinSurfaceTiles(compiled, nullptr); });
+    RunTimedStep("Finishing tiles", [&]() { FinishJoinedTiles(compiled, nullptr); });
     SlideTracer(compiled).TraceAll();
-    const std::vector<std::vector<std::uint8_t>> reached = FloodMap(compiled);
+    std::vector<std::vector<std::uint8_t>> reached;
+    RunTimedStep("Flooding from flight points", [&]() { reached = FloodMap(compiled); });
     std::vector<std::vector<std::int32_t>> unreached(compiled.size());
     std::vector<std::uint8_t> changed(compiled.size(), 0);
     std::vector<std::size_t> again;
@@ -11066,6 +11501,8 @@ void CompileMap(const Options& options)
         }
     }
     std::cout << "Surfaces: " << components << " unreached components hold ground; culling them in " << again.size() << " tiles\n";
+    // Resume the tiles that took longest to compile first, so that no slow tile is left running alone at the end.
+    std::stable_sort(again.begin(), again.end(), [&](std::size_t a, std::size_t b) { return compiledSeconds[a] > compiledSeconds[b]; });
     std::atomic<std::size_t> nextAgain{0};
     Progress againProgress("Culling unreached ground", again.size());
     const auto againWorker = [&]()
@@ -11122,12 +11559,16 @@ void CompileMap(const Options& options)
         }
     }
     std::cout << "Surfaces: finishing " << std::count(refinish.begin(), refinish.end(), std::uint8_t{1}) << " tiles again\n";
-    JoinSurfaceTiles(compiled, &reached);
-    FinishJoinedTiles(compiled, &refinish);
-    DropUnreachedSlides(compiled, reached);
+    RunTimedStep("Joining tiles", [&]() { JoinSurfaceTiles(compiled, &reached); });
+    RunTimedStep("Finishing tiles", [&]() { FinishJoinedTiles(compiled, &refinish); });
+    RunTimedStep("Dropping unreached slides", [&]() { DropUnreachedSlides(compiled, reached); });
     ReleaseSurfaceData(compiled);
-    PrintSnapReport(options, compiled);
-    PrintSurfaceSummary(compiled);
+    // Only with --report: nothing in the data needs it, and it searches around millions of carved triangles.
+    if (options.report)
+    {
+        RunTimedStep("Measuring the endpoint snap", [&]() { PrintSnapReport(options, compiled); });
+    }
+    PrintSurfaceSummary(compiled, options.report);
     PrintLiquidSummary(compiled, liquids);
     MapGraphBuilder(compiled).Build();
     WriteMapTiles(options, compiled);
