@@ -2406,6 +2406,7 @@ end
 --- @field segmentEnds table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint>? End of the last walkable segment tested from each route point.
 --- @field segmentCosts table<LibNavMesh.RoutePoint, number>? Cost of that segment, in seconds.
 --- @field groundRuns number[]? Scratch of the mixed segment walk: start and end of each run on the ground, as fractions of the segment.
+--- @field pieceStarts number[]? Scratch of the mixed segment walk: where each piece walked on starts, as a fraction of the segment, and its code.
 --- @field pullCorners LibNavMesh.RoutePoint[]? Scratch of pulling a corner: the corners tried at a place, reused from one place to the next.
 --- @field splitBefores LibNavMesh.RoutePoint[]? Scratch of splitting a corner: the first corners tried, reused likewise.
 --- @field splitAfters LibNavMesh.RoutePoint[]? Scratch of splitting a corner: the second corners tried, reused likewise.
@@ -3330,7 +3331,7 @@ end
 function Surface.LoadIncomingSlides(context, cluster)
     Surface.LoadSlides(context, cluster)
     local block = GetClusterBlock(context.tiles, cluster)
-    for index = 1, block and #block.keys or 0 do
+    for index = 1, block and #block.keys or 0 do --- @cast block -nil
         if block.keys[index] >= SLIDE.PORTAL_BASE then
             Surface.RegisterSlide(context, block.keys[index])
         end
@@ -3365,8 +3366,8 @@ function Surface.ChooseLandmarkBounds(context, originCluster, destinationCluster
     local unit = min(paces[1] / storedPaces[1], paces[2] / storedPaces[2], paces[3] / storedPaces[3]) * landmarks.unit
     local landmarkBytes, noWay = LANDMARK.ENTRANCE_BYTES, LANDMARK.NO_WAY
     local entranceBytes = landmarks.count * landmarkBytes
-    local originKeys, originTimes = originBlock.keys, originBlock.times
-    local destinationKeys, destinationTimes = destinationBlock.keys, destinationBlock.times
+    local originKeys, originTimes = originBlock.keys, originBlock.times --[[@as string]]
+    local destinationKeys, destinationTimes = destinationBlock.keys, destinationBlock.times --[[@as string]]
     local count = 0
     for landmarkOffset = 0, entranceBytes - landmarkBytes, landmarkBytes do
         -- Both times of an entrance come from one byte call: the searches are mostly short, and their share of this setup is large.
@@ -3467,7 +3468,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                 return worldX, worldY
             end
         elseif nodeX then
-            return nodeX, block.entranceY[index]
+            return nodeX --[[@as number]], block.entranceY[index]
         end
         local worldX, worldY = GetEntranceInfo(context, node)
         return worldX, worldY
@@ -3481,12 +3482,12 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
         if known and cost >= known then
             return
         end
-        local nodeX, nodeY = destinationX, destinationY
+        local nodeX, nodeY = destinationX, destinationY --- @type number?, number?
         if block then
             nodeX, nodeY = ResolveEntrance(block, index, node)
             if not nodeX then
                 return
-            end
+            end --- @cast nodeY -nil
         end
         distance[node], parent[node], parentCluster[node] = cost, current, cluster
         local deltaX, deltaY = destinationX - nodeX, destinationY - nodeY
@@ -3580,7 +3581,7 @@ local function SearchClusterGraph(context, originCluster, destinationCluster, fr
                         local countOffset = countBytes > 2 and offset + fallTier * 2 or offset
                         local countLow, countHigh = byte(data, countOffset + 1, countOffset + 2)
                         local edgeBytes, edgeScale = CLUSTER_EDGE_BYTES[block.mode], edgeScales[block.mode]
-                        local times, timesOffset = block.times, block.timesOffset
+                        local times, timesOffset = block.times --[[@as string]], block.timesOffset
                         offset = offset + countBytes
                         for edgeOffset = offset, offset + (countLow + countHigh * 256) * edgeBytes - 1, edgeBytes do
                             -- The low 9 bits are the target index and the high 15 bits the first length; several edges may share a target.
@@ -3721,6 +3722,8 @@ function Surface.GetHopPath(context, cluster, from, to, fromCost, toCost)
     if not index or not targetIndex then
         return nil
     end
+    --- @cast block -nil
+    --- @cast paths -nil
 
     -- Find the edge by its target and cost, which the cluster search added with this same expression.
     local data, paces = block.data, context.paces
@@ -4075,7 +4078,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                 return false
             end
             cost = cost + fraction * pace
-            if travel then
+            if travel then --- @cast AddTravel -nil
                 AddTravel(travel, code, fraction * length)
             end
         end
@@ -4083,7 +4086,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
         -- In a masked cell, every raster sample the piece passes through must be walkable; this inlines a walk of the cell's samples.
         if record >= 0 and record * groupExtraBytes < extrasLength then
             local extraOffset = record * groupExtraBytes + (leafZ % 2 * 2 + leafX % 2) * 2
-            local maskLow, maskHigh = byte(groupExtras, extraOffset + 1, extraOffset + 2)
+            local maskLow, maskHigh = byte(groupExtras --[[@as string]], extraOffset + 1, extraOffset + 2)
             local from, to = progress + crossingTolerance - probe, pieceEnd - crossingTolerance - probe
             if maskLow + maskHigh > 0 and to > from then
                 local maskOffset = (maskLow + maskHigh * 256 - 1) * groundMaskBytes
@@ -4107,7 +4110,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                     nextZ, stepZ, spanZ = from + (sampleZ - z) / runSlopeZ, -1, -1 / runSlopeZ
                 end
                 while true do
-                    local value = byte(groundMasks, maskOffset + sampleZ * 2 + (sampleX - sampleX % 8) / 8 + 1)
+                    local value = byte(groundMasks --[[@as string]], maskOffset + sampleZ * 2 + (sampleX - sampleX % 8) / 8 + 1)
                     local bit = bitValues[sampleX % 8]
                     if value % (bit + bit) < bit then
                         context.blockedAt = progress
@@ -4396,7 +4399,7 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
     if not runs then
         runs, pieceStarts = {}, {}
         context.groundRuns, context.pieceStarts = runs, pieceStarts
-    end
+    end --- @cast pieceStarts -nil
 
     -- Function locals for what the walk reads per sample, cell or piece, saving a table read each; the main chunk has no locals to spare.
     local LocateSample, FindContact, FindPiece, GetPiece = Surface.LocateSample, Surface.FindContact, Surface.FindPiece, Surface.GetPiece
@@ -4408,8 +4411,8 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
     local sideX, sideZ = stepX > 0 and 1 or 3, stepZ > 0 and 2 or 4
     local localX, localZ -- The sample's coordinates within its cell.
     local codes = nil --- @type integer? Ground triangle codes of the cell as a fine record byte, 255 merged or 0 empty; nil until read.
-    local groundMask, groundMasks = false, nil -- Byte offset of the cell's ground mask, or false without one, and the tile's masks.
-    local pieceMask, layerMasks = false, nil -- Byte offset of the walked piece's mask, or false when it holds its whole cell, and the tile's masks.
+    local groundMask, groundMasks = false, nil --- @type integer|false, string? Byte offset of the cell's ground mask, or false without one, and the tile's masks.
+    local pieceMask, layerMasks = false, nil --- @type integer|false|nil, string? Byte offset of the walked piece's mask, or false when it fills its cell, and the tile's masks.
 
     local groundStart = not node and 0 or nil --- @type number?
     if node then
@@ -4514,7 +4517,7 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
                 local holds = codes % (step * 4) >= step
                 if holds and groundMask then
                     local bit = bitValues[localX % 8]
-                    local value = byte(groundMasks, groundMask + localZ * 2 + (localX - localX % 8) / 8 + 1)
+                    local value = byte(groundMasks --[[@as string]], groundMask + localZ * 2 + (localX - localX % 8) / 8 + 1)
                     holds = value % (bit + bit) >= bit
                 end
                 if not holds then
@@ -4537,11 +4540,11 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
                 local holds = not leavesCell
                 if holds and pieceMask then
                     local bit = bitValues[localX % 8]
-                    local value = byte(layerMasks, pieceMask + localZ * 2 + (localX - localX % 8) / 8 + 1)
+                    local value = byte(layerMasks --[[@as string]], pieceMask + localZ * 2 + (localX - localX % 8) / 8 + 1)
                     holds = value % (bit + bit) >= bit
                 end
                 if not holds then
-                    local target = FindContact(fromTile, fromCellX, fromCellZ, node, fromSample, side, leavesCell, tile, cellX, cellZ, sample)
+                    local target = FindContact(fromTile, fromCellX, fromCellZ, node --[[@as integer]], fromSample, side, leavesCell, tile, cellX, cellZ, sample)
                     if not target then
                         return false
                     elseif target < nodeBase then
@@ -4851,7 +4854,7 @@ function Surface.ExpandHop(context, from, to, cluster, hopCosts, originParent, d
     end
     -- Stored positions are rounded, and the entrances' surfaces are chosen here, so the whole path is tested now, between the entrances'
     -- points with the surfaces Surface.BuildRoute gives them, and assembly takes it as it is.
-    local path = not endpoints[from] and not endpoints[to] and Surface.GetHopPath(context, cluster, from, to, -hopCosts[from], -hopCosts[to])
+    local path = not endpoints[from] and not endpoints[to] and Surface.GetHopPath(context, cluster, from, to, -hopCosts[from], -hopCosts[to]) --- @type LibNavMesh.HopPath|false|nil
     if path then
         local fromX, fromY = Surface.GetNodePoint(context, from)
         local last = { worldX = fromX, worldY = fromY, inSurface = 0, outSurface = path.startOut } --- @type LibNavMesh.RoutePoint
