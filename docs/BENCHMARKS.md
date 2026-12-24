@@ -485,3 +485,26 @@ Routes that ride, each with its own faction:
 - **A query without a route costs 24% less in game with flights,** 30 ms instead of 39 ms, and 35 to 36 ms with the transports of one faction. Ruling out one walk per solving of the small graph took 95 to 107 ms with them, since they grow that graph from 34 to 83 or 88 nodes. On 360 random queries with transports, within and between the three maps, checking the walks at once changed no route.
 - **Footprint and disk grow slightly:** by at most 0.1 MiB per map in memory and by 10 KiB on disk in total. All 1,754 tiles are byte-identical.
 - **Compile time** of the three maps is 6:03 instead of 6:04, from one run each. Map 2991, which had no travel link file before, takes 26.7 s instead of 22.7 s; Azeroth and Kalimdor take no longer.
+
+## Swum Layer Pieces in Edge Lengths (2026-12-24)
+
+A correctness fix to the lengths of cluster edges. Where a segment crossed layer pieces, the compiler counted all of their length as walked, while the runtime counts each piece by its movement class. Water stored as swum layer pieces, such as Stormwind's canals, therefore cost the cluster search no more than a street, and straightening cut dry paths across it. The figures before are those of [Boats, Zeppelins and Skyboats](#boats-zeppelins-and-skyboats-2026-12-24). Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds.
+
+| Axis | Before | Fixed |
+| --- | --- | --- |
+| stormwind-blackrock, 69 points | 118 ms, 3.84 MiB | 119 ms, 3.84 MiB |
+| stratholme-thandol, 164 points | 152 ms, 4.38 MiB | 152 ms, 4.38 MiB |
+| plaguelands-stranglethorn, 390 points | 500 ms, 14.30 MiB | 502 ms, 14.31 MiB |
+| goldshire-westfall, 22 points | 65 ms, 3.70 MiB | 66 ms, 3.70 MiB |
+| no-route | 13 ms, 1.51 MiB | 13 ms, 1.51 MiB |
+| stormwind-diremaul, walking and transports | 300 ms, 8.05 MiB | 291 ms, 8.13 MiB |
+| undercity-gromgol, walking and transports | 74 ms, 4.23 MiB | 74 ms, 4.23 MiB |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 88.3 / 97.1 / 5.0 MiB | 87.7 / 97.1 / 5.0 MiB |
+| Disk, Azeroth / Kalimdor / 2991 | 37.9 / 42.3 / 1.9 MiB | 37.9 / 42.2 / 1.9 MiB |
+| Disk, all data | 82.10 MiB | 82.02 MiB |
+
+- **Stormwind's canals are no longer a shortcut:** from -8829.835, 626.555 to -8648.57, 1332.42 the route takes 143.8 s on the streets instead of 157.7 s with 196 yd swum; the best portal route takes 142.6 s. stormwind-diremaul stays out of the canal too, and takes 2,186 s instead of 2,196 s.
+- **Speed is unchanged:** the differences of 1 to 2 ms are within the noise of a few percent. stormwind-diremaul allocates 0.08 MiB more, for a different route.
+- **Other routes barely change:** `quality.lua` loses no route. On Azeroth, one random query is over 0.5% slower, by 0.4 s: two dry routes tie to within 0.03 s in the cluster search, and smoothing shortens the other one more. Travel times on Kalimdor are unchanged, and the data of map 2991 is byte-identical.
+- **Data changes** in 272 files of Azeroth and 9 of Kalimdor. `validate_map.lua` now fails when an edge stores no swimming but its path swims more than 5 yd; it rejects 15 tiles of the old Azeroth data.
+- **Compile time** of the three maps is 6:04 instead of 6:03, from one run each.

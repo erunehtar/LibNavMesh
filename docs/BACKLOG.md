@@ -27,20 +27,6 @@ Work held for later, one section per item, written so it can be picked up withou
 
 ## Path search
 
-### Stormwind route swims the canal past a faster street route
-
-- **Area:** the cluster graph in [navmesh_compile.cpp](../tools/compiler/navmesh_compile.cpp) or the cluster search and hop refinement in [LibNavMesh.lua](../LibNavMesh.lua); the cause is not found yet.
-- **Goal:** the route from Stormwind's Trade District to its harbor stays on the streets when that is faster.
-- **Current behavior:** on map 0, from worldX -8829.835, worldY 626.555 to worldX -8648.57, worldY 1332.42, the route takes 157.7 s at 7 yd/s and swims 196 yd of canal. A search of the whole portal graph, without clusters, finds a dry street route of 142.6 s. At 14 yd/s the two take 99.7 s and 71.3 s. Benchmark route 6 (`stormwind-diremaul`) swims the canal too.
-- **Known so far:**
-  - The canals' water is right in the data: they are swum from wall to wall, except strips along the walls.
-  - The landmark bounds are not the cause: without them the routes take the same time.
-  - The loss shows near the harbor gate, in cluster 31502. The route to worldX -8656, worldY 890 takes 51.9 s, but the one to worldX -8660, worldY 905, 16 yd farther over continuous floor, takes 66.8 s, against 52.0 s in the whole portal graph.
-- **Suspects, not verified:** a missing or too slow edge between entrances, an entrance whose representative portal lies in the water (see [Move entrance crossings](#move-entrance-crossings-to-the-best-point-of-the-entrance)), or smoothing that picks the wrong way.
-- **Before starting:** do not test with swim speeds near zero: the compiler keeps only the edges that win at a few run-to-swim ratios, so such queries miss dry routes that exist.
-- **Next step:** compare the entrances and edge costs of the cluster route with the whole-graph route around cluster 31502.
-- **Done when:** the cause is known and fixed, the route stays dry in game, no `quality.lua` set gets slower routes that are not explained, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
-
 ### Snap endpoints to building floors, not only terrain
 
 - **Area:** runtime, `LocateEndpoint` in [LibNavMesh.lua](../LibNavMesh.lua).

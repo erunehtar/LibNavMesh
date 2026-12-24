@@ -1,8 +1,10 @@
--- Run validate_tile.lua on every generated tile of a map, split among one process per logical processor, and print the totals; then
--- check the map's travel links, when it has any.
+-- Run validate_tile.lua on every generated tile of a map and check that no cluster edge hides that its path swims, split among
+-- one process per logical processor, and print the totals; then check the map's travel links, when it has any.
 -- usage: lua tests\validate_map.lua <data-map-dir>
 local assert = assert
+local byte = string.byte
 local dofile = dofile
+local error = error
 local exit = os.exit
 local floor = math.floor
 local format = string.format
@@ -14,15 +16,75 @@ local pcall = pcall
 local print = print
 local tonumber = tonumber
 local tostring = tostring
+local type = type
 
 local directory = arg[0]:match("^(.-)[^/\\]*$")
 local support = dofile(directory .. "support.lua")
 local worker = support.takeWorker()
 local mapDirectory = assert(arg[1], "usage: validate_map.lua <data-map-dir>")
 local tiles = support.listMapTilesBySize(mapDirectory)
+local EDGE_BYTES = { [0] = 3, [3] = 5, [4] = 7 } -- Bytes per cluster edge, by the edge mode of a cluster with walked edges.
+local HIGHEST_FALL = 82 -- Fall limit in yards that allows every edge.
+local SWIM_TOLERANCE = 5 -- Yards a dry edge's path may swim: rounding decides which side of a shore a segment along a sample line touches.
+
+--- Return a function that checks the dry cluster edges of a tile: the library must not measure swimming along the stored path of an edge
+--- that stores none, or the search takes water for ground. Paths that the library would refuse, and so search again, are only counted.
+--- @return fun(tileY: integer, tileX: integer): integer, integer CheckEdges Returns the dry paths measured and refused.
+local function CreateEdgeCheck()
+    -- The map's ID is only in its tiles, so a first copy of the library reads one.
+    local probe = support.loadLibrary()
+    assert(loadfile(tiles[#tiles].path))()
+    local mapID = next((support.upvalue(probe.RegisterTile, "compiledTilesByIndex")))
+
+    local library = support.loadLibrary()
+    local libStub = LibStub
+    local mapTiles = support.loadMapDataOnDemand(library, mapID, mapDirectory)
+    local core = support.upvalue(library.FindPath, "FindPathCore")
+    local surface = support.upvalue(core, "Surface")
+    local getClusterBlock = support.upvalue(surface.GetHopPath, "GetClusterBlock")
+    local costScale = support.upvalue(surface.GetHopPath, "CLUSTER_COST_SCALE")
+    local paces = surface.GetPaces()
+    local fallLimit, fallTier = surface.GetFallLimit({ maxFallHeight = HIGHEST_FALL })
+
+    return function(tileY, tileX)
+        LibStub = libStub -- validate_tile.lua replaces it.
+        local tileIndex = tileY * 64 + tileX
+        local measured, refused = 0, 0
+        for cluster = tileIndex * 16, tileIndex * 16 + 15 do
+            local context = surface.CreateContext({ mapID = mapID, worldX = 0, worldY = 0 }, paces, fallLimit, fallTier, false)
+            local block = getClusterBlock(mapTiles, cluster)
+            for source = 1, block and block.mode ~= 1 and block.mode ~= 2 and #block.keys or 0 do
+                local data, from, edgeBytes = block.data, block.keys[source], EDGE_BYTES[block.mode]
+                local offset = block.rows[source] + block.countBytes
+                local countLow, countHigh = byte(data, offset - 1, offset) -- The last count holds every edge.
+                for edgeOffset = offset, offset + (countLow + countHigh * 256) * edgeBytes - 1, edgeBytes do
+                    local low, middle, high, swimLow, swimHigh, deepLow, deepHigh = byte(data, edgeOffset + 1, edgeOffset + edgeBytes)
+                    if (swimLow or 0) + (swimHigh or 0) + (deepLow or 0) + (deepHigh or 0) == 0 then
+                        local to = block.keys[low + middle % 2 * 256 + 1]
+                        -- The path is found by its edge's cost, so this is the search's own expression.
+                        local cost = (floor(middle / 2) + high * 128) * (paces[1] * costScale)
+                        context.travel = { walked = 0, swum = 0, deep = 0, longestDeep = 0 }
+                        local path = surface.ExpandHop(context, from, to, cluster, { [from] = 0, [to] = -cost })
+                        if type(path) == "table" and path.points then
+                            measured = measured + 1
+                            if context.travel.swum > SWIM_TOLERANCE then
+                                error(format("the edge from %.0f to %.0f of cluster %d stores no swimming, but its path swims %.2f yd",
+                                    from, to, cluster, context.travel.swum))
+                            end
+                        else
+                            refused = refused + 1
+                        end
+                    end
+                end
+            end
+        end
+        return measured, refused
+    end
+end
 
 if worker then
     local validate = assert(loadfile(directory .. "validate_tile.lua"))
+    local checkEdges = CreateEdgeCheck()
     local summary
     local lines = {}
     _G.print = function(text)
@@ -31,6 +93,12 @@ if worker then
     for item in support.claimItems(worker, #tiles) do
         local path = tiles[item].path
         local valid, message = pcall(validate, path)
+        if valid then
+            local measured, refused
+            valid, measured, refused = pcall(checkEdges, tiles[item].tileY, tiles[item].tileX)
+            message = measured
+            summary = valid and format("%s, %d dry edges measured, %d not", summary, measured, refused)
+        end
         local line = valid and "valid\t" .. summary or "invalid\t" .. path .. ": " .. tostring(message)
         lines[#lines + 1] = line:gsub("\n", " ")
     end

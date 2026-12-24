@@ -9887,7 +9887,19 @@ private:
         int surface = startSurface;
         int node = surface == kGroundSurface ? -1 : leaves_[surface].node;
         double groundStart = 0.0;
-        double layerShare = 1.0; // Fraction of the segment off those runs.
+        double layerShare = 1.0; // Fraction of the segment off those runs, and not in water.
+        double pieceStart = 0.0; // Where the layer piece walked on starts, as a fraction of the segment.
+        MoveLengths total{};
+        // Count the piece walked on under its movement class where it is left; what no swum piece takes is walked.
+        const auto leavePiece = [&](double progress)
+        {
+            const int moveClass = leaves_[surface].moveClass;
+            if (moveClass > 0)
+            {
+                total[moveClass] += (progress - pieceStart) * length;
+                layerShare -= progress - pieceStart;
+            }
+        };
         // Start and end of each run on the ground, as fractions of the segment. Reused by each thread: every path check runs this
         // many times, and the function never calls itself.
         thread_local std::vector<std::pair<double, double>> runs;
@@ -9944,16 +9956,21 @@ private:
                     }
                     runs.push_back({groundStart, progress});
                 }
-                else if (target < kLayerNodeBase)
+                else
                 {
-                    groundStart = progress;
-                    node = -1;
-                    surface = kGroundSurface;
-                    switched = true;
-                    return false;
+                    leavePiece(progress);
+                    if (target < kLayerNodeBase)
+                    {
+                        groundStart = progress;
+                        node = -1;
+                        surface = kGroundSurface;
+                        switched = true;
+                        return false;
+                    }
                 }
                 node = target;
                 surface = pieceLeaf;
+                pieceStart = progress;
                 return true;
             });
             if (switched)
@@ -9964,6 +9981,7 @@ private:
             {
                 return false;
             }
+            leavePiece(1.0);
             break;
         }
         if (surface != endSurface && surface != otherEndSurface)
@@ -9971,7 +9989,6 @@ private:
             return false;
         }
         // Each run on the ground is checked as any segment on it.
-        MoveLengths total{};
         for (const auto& [from, to] : runs)
         {
             layerShare -= to - from;
