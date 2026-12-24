@@ -1,6 +1,6 @@
 # LibNavMesh
 
-LibNavMesh is a library for World of Warcraft addons that finds walking routes through the game world, and flies between the flight points you allow. It ships precompiled navigation data and searches it in game, around trees, walls and cliffs, over bridges, through buildings and across water, for the fastest route at the player's speed.
+LibNavMesh is a library for World of Warcraft addons that finds walking routes through the game world, flies between the flight points you allow, and takes boats, zeppelins and skyboats. It ships precompiled navigation data and searches it in game, around trees, walls and cliffs, over bridges, through buildings and across water, for the fastest route at the player's speed.
 
 ## Installation
 
@@ -60,6 +60,7 @@ Every field of the optional `options` table is optional too:
 | `snapRadius` | How far, in yards, an endpoint off walkable ground may move to reach it; 0 never moves it | 40 |
 | `maxFallHeight` | Fall limit, in yards: a route slides down a steep slope only where the fall is shorter than this; at least 13 | 13 |
 | `flightPoints` | Flight points the route may fly between, as a table with their `TaxiNodes` IDs as keys: `{ [2] = true, [12] = true }` | None: the route uses no flights |
+| `faction` | `"Alliance"` or `"Horde"`, the faction of the player: the route may take that faction's boats, zeppelins and skyboats, and the neutral ones | None: the route uses no transports |
 
 The speeds are read when the search starts, so mounts, forms and buffs count.
 
@@ -75,19 +76,29 @@ The waypoint where the player boards has a `travelLink`, and the next waypoint i
 for index, waypoint in ipairs(LibNavMesh.GetPathWaypoints(path)) do
     local link = waypoint.travelLink
     if link then
-        print("Take the flight from", link.from, "to", link.to) -- link.type is "flight"
+        print("Take the", link.type, "from", link.from, "to", link.to) -- link.type is "flight" or "transport"
     end
 end
 ```
 
 Flights taken one after another are one travel link, from the first flight point to the last. `GetPathTime` includes the flights. The map shows a flight as a straight blue line, not its real curve. With `FindPathAsync`, the progress distance is to the end of the walk being searched, which may be a flight point.
 
+### Boats, zeppelins and skyboats
+
+With `faction`, a route takes boats, zeppelins and skyboats wherever that is faster, and can lead to another map. Pass the player's faction, which is what `UnitFactionGroup` returns first:
+
+```lua
+local options = { faction = (UnitFactionGroup("player")) }
+```
+
+The time of a transport includes the average wait, half the time it takes to come around, since the library cannot know where it is. Its travel link has the type `"transport"`: `link.transport` is its `TaxiPath` ID, and `link.from` and `link.to` are the numbers of the stops in the order of its loop. The waypoint with the link is on the dock, and the next one is on the other dock, possibly on another map. Its line is drawn only on maps that show both docks.
+
 ### Errors
 
 | Code | Meaning |
 | --- | --- |
 | `INVALID_ARGUMENT` | A position, option or handle is not valid |
-| `NO_COVERAGE` | The data does not cover an endpoint, or the endpoints are on different maps |
+| `NO_COVERAGE` | The data does not cover an endpoint, or the endpoints are on different maps and no transport allowed joins them |
 | `NO_PATH` | No route exists, or no walkable ground lies within `snapRadius` of an endpoint |
 | `SEARCH_FAILED` | `FindPathAsync` only: the search stopped on an error, such as a script timeout; a route may still exist |
 | `UI_UNAVAILABLE` | `ShowPath` only: the World Map is not available |
@@ -102,11 +113,11 @@ Flights taken one after another are one travel link, from the first flight point
 
 Every segment of a route is checked against these rules before it is returned.
 
-Not modeled yet: jumps, drops, boats, lifts, portals and other links between maps, and water inside world models such as the Undercity's canals. Lava is never crossed, but the lava inside world models, such as Ironforge's, is not known to the data.
+Not modeled yet: jumps, drops, lifts, the Deeprun Tram and portals, and water inside world models such as the Undercity's canals. Lava is never crossed, but the lava inside world models, such as Ironforge's, is not known to the data.
 
 ## Editing and displaying a path
 
-`GetPathWaypoints` returns the path's own list, not a copy, so you can edit it. Then call `RefreshPath` to redraw every display of that path. The list must remain a contiguous array of at least two valid positions on one map. Invalid edits are not drawn: `RefreshPath` refuses them, and a map redraw that meets them hides the display and prints a message. Editing does not update `GetPathTime`.
+`GetPathWaypoints` returns the path's own list, not a copy, so you can edit it. Then call `RefreshPath` to redraw every display of that path. The list must remain a contiguous array of at least two valid positions, which change maps only at a travel link. Invalid edits are not drawn: `RefreshPath` refuses them, and a map redraw that meets them hides the display and prints a message. Editing does not update `GetPathTime`.
 
 Each `ShowPath` call creates an independent display on the World Map, also for a path that is already shown. Keep each display handle and pass it to `HidePath` when done. The line is simplified and rounded for drawing only; the waypoints do not change. When OpenMap's stitched map is active, the line is drawn on it through OpenMap's API, version 2 or newer; OpenMap is optional.
 

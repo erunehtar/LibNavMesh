@@ -120,6 +120,12 @@ constexpr std::uint8_t kSeedOpen = 1; // A component's seed bit: it holds the gr
 constexpr std::uint8_t kSeedFlight = 2; // A component's seed bit: it holds the floor under a flight master's flight point.
 constexpr unsigned int kTaxiFactionFlags = 3; // TaxiNodes Flags bits of the Alliance and Horde flight masters.
 constexpr double kFlightPointReach = 10.0; // Yards from a flight point within which the floor walked to it must have a node.
+constexpr double kDockReach = 20.0; // Yards from a transport's stop within which the dock beside it must have a node.
+constexpr double kDockBelow = 20.0; // Yards a dock may lie below the position of its vehicle; at zeppelins it is about 18.
+constexpr double kDockAbove = 8.0; // Yards a dock may lie above it; at ships it is about 6.
+constexpr int kDockIdBase = 1 << 24; // Added to the number of a transport's stop to tell its ID from those of TaxiNodes.
+constexpr unsigned int kTaxiTeleportFlag = 1; // TaxiPathNode Flags bit of a point from which a transport jumps to the next.
+constexpr double kTransportJump = 1000.0; // Yards; a transport jumps, not travels, between the ends of a route that lie farther apart.
 constexpr std::uint8_t kComponentAny = 1; // A tile component's flags at the cull point: it has a floor,
 constexpr std::uint8_t kComponentLevel = 2; // one at terrain level,
 constexpr std::uint8_t kComponentOpen = 4; // the ground of a column without collision,
@@ -1257,9 +1263,10 @@ std::array<double, 3> ParseCsvPosition(const CsvTable& table, const std::vector<
     return position;
 }
 
-/// A flight master's flight point, which seeds reachability.
+/// A flight master's flight point, which seeds reachability, or a transport's stop, which does not.
 struct FlightSeed
 {
+    bool dock = false; // Whether it is a transport's stop.
     int id = 0;
     std::string name;
     double worldX = 0.0;
@@ -1376,6 +1383,159 @@ std::vector<Flight> ReadFlights(const fs::path& versionRoot, const std::vector<F
         flights.push_back({ends.first, ends.second, yards});
     }
     return flights;
+}
+
+/// A stop of a boat, zeppelin or skyboat, which runs in a loop over its stops.
+struct TransportStop
+{
+    int path = 0; // TaxiPath ID.
+    int number = 0; // Place in the loop, from 1.
+    int count = 0; // Stops of the loop.
+    int mapID = 0;
+    std::array<double, 3> position{}; // Of the vehicle: worldX, worldY and height.
+    double delay = 0.0; // Seconds the vehicle waits here.
+    double yards = 0.0; // Length of the way to the next stop.
+};
+
+// The length of the Catmull-Rom curve from b to c, which a and d shape.
+double CurveLength(const std::array<double, 3>& a, const std::array<double, 3>& b, const std::array<double, 3>& c, const std::array<double, 3>& d)
+{
+    constexpr int kSteps = 100;
+    double length = 0.0;
+    std::array<double, 3> last = b;
+    for (int step = 1; step <= kSteps; ++step)
+    {
+        const double t = static_cast<double>(step) / kSteps;
+        std::array<double, 3> point{};
+        for (std::size_t axis = 0; axis < 3; ++axis)
+        {
+            point[axis] = 0.5 * (2.0 * b[axis] + (c[axis] - a[axis]) * t + (2.0 * a[axis] - 5.0 * b[axis] + 4.0 * c[axis] - d[axis]) * t * t
+                + (3.0 * b[axis] - a[axis] - 3.0 * c[axis] + d[axis]) * t * t * t);
+        }
+        length += std::hypot(point[0] - last[0], point[1] - last[1], point[2] - last[2]);
+        last = point;
+    }
+    return length;
+}
+
+// Read the stops of every transport of the build from TaxiPathNode: the points with a delay, on the paths with two or more. The first
+// and last points of a path, and the two on either side of a map change, only shape the curve (see docs/WORLD_FEATURES.md#transport-links).
+std::vector<TransportStop> ReadTransportStops(const fs::path& versionRoot)
+{
+    struct Point
+    {
+        int index = 0;
+        int mapID = 0;
+        unsigned int flags = 0;
+        double delay = 0.0;
+        std::array<double, 3> position{};
+    };
+    const fs::path pointsFile = versionRoot / "TaxiPathNode-enUS.csv";
+    if (!fs::exists(pointsFile))
+    {
+        return {};
+    }
+    const CsvTable table = ReadCsv(pointsFile);
+    const std::size_t pathColumn = table.Column("PathID");
+    const std::size_t indexColumn = table.Column("NodeIndex");
+    const std::size_t mapColumn = table.Column("ContinentID");
+    const std::size_t flagsColumn = table.Column("Flags");
+    const std::size_t delayColumn = table.Column("Delay");
+    const std::size_t positionColumn = table.Column("Loc");
+    std::map<int, std::vector<Point>> paths;
+    for (const std::vector<std::string>& row : table.rows)
+    {
+        paths[static_cast<int>(ParseCsvNumber(table, row, pathColumn))].push_back({static_cast<int>(ParseCsvNumber(table, row, indexColumn)),
+            static_cast<int>(ParseCsvNumber(table, row, mapColumn)), static_cast<unsigned int>(ParseCsvNumber(table, row, flagsColumn)),
+            ParseCsvNumber(table, row, delayColumn), ParseCsvPosition(table, row, positionColumn)});
+    }
+
+    std::vector<TransportStop> stops;
+    for (auto& [path, points] : paths)
+    {
+        if (std::count_if(points.begin(), points.end(), [](const Point& point) { return point.delay > 0.0; }) < 2)
+        {
+            continue;
+        }
+        std::sort(points.begin(), points.end(), [](const Point& left, const Point& right) { return left.index < right.index; });
+        std::vector<std::size_t> passed; // The points the vehicle passes, by index.
+        for (std::size_t index = 1; index + 1 < points.size(); ++index)
+        {
+            if (points[index - 1].mapID == points[index].mapID && points[index].mapID == points[index + 1].mapID)
+            {
+                passed.push_back(index);
+            }
+        }
+        // The length from each point passed to the next, around the loop.
+        std::vector<double> lengths(passed.size(), 0.0);
+        for (std::size_t place = 0; place < passed.size(); ++place)
+        {
+            const Point& from = points[passed[place]];
+            const Point& to = points[passed[(place + 1) % passed.size()]];
+            const double apart = std::hypot(to.position[0] - from.position[0], to.position[1] - from.position[1], to.position[2] - from.position[2]);
+            if (from.mapID != to.mapID || (from.flags & kTaxiTeleportFlag) != 0 || (place + 1 == passed.size() && apart > kTransportJump))
+            {
+                continue;
+            }
+            lengths[place] = place + 1 == passed.size() ? apart
+                : CurveLength(points[passed[place] - 1].position, from.position, to.position, points[passed[place + 1] + 1].position);
+        }
+
+        std::vector<TransportStop> loop;
+        double before = 0.0; // Yards to the first stop, which end the way from the last.
+        for (std::size_t place = 0; place < passed.size(); ++place)
+        {
+            const Point& point = points[passed[place]];
+            if (point.delay > 0.0)
+            {
+                loop.push_back({path, 0, 0, point.mapID, point.position, point.delay, 0.0});
+            }
+            (loop.empty() ? before : loop.back().yards) += lengths[place];
+        }
+        if (loop.size() < 2)
+        {
+            Fail("transport path " + std::to_string(path) + " stops at a point it does not pass in " + pointsFile.string());
+        }
+        loop.back().yards += before;
+        // A path may start and end at one stop, which then holds its delay in two parts.
+        if (loop.back().mapID == loop.front().mapID && loop.back().yards < 1.0)
+        {
+            loop.front().delay += loop.back().delay;
+            loop.pop_back();
+        }
+        for (std::size_t index = 0; index < loop.size() && loop.size() > 1; ++index)
+        {
+            loop[index].number = static_cast<int>(index) + 1;
+            loop[index].count = static_cast<int>(loop.size());
+            stops.push_back(loop[index]);
+        }
+    }
+    return stops;
+}
+
+// The stops of transports on a map as places to walk to. Their IDs are kDockIdBase plus their index in stops.
+std::vector<FlightSeed> DockSeeds(const std::vector<TransportStop>& stops, int mapID)
+{
+    std::vector<FlightSeed> seeds;
+    for (std::size_t index = 0; index < stops.size(); ++index)
+    {
+        const TransportStop& stop = stops[index];
+        if (stop.mapID != mapID)
+        {
+            continue;
+        }
+        FlightSeed seed;
+        seed.dock = true;
+        seed.id = kDockIdBase + static_cast<int>(index);
+        seed.name = "stop " + std::to_string(stop.number) + " of transport " + std::to_string(stop.path);
+        seed.worldX = stop.position[0];
+        seed.worldY = stop.position[1];
+        seed.height = stop.position[2];
+        seed.tileY = static_cast<int>(std::floor(32.0 - seed.worldY / kTileSize));
+        seed.tileX = static_cast<int>(std::floor(32.0 - seed.worldX / kTileSize));
+        seeds.push_back(seed);
+    }
+    return seeds;
 }
 
 /// Map each row's ID column to its row index.
@@ -2205,13 +2365,14 @@ struct SurfaceSeam
     std::vector<SeamFloor> floors;
 };
 
-/// Where a walk to a flight point ends: the sample of a node nearest to it, on the floor the flight master stands on.
+/// Where a walk to a flight point ends: the sample of a node nearest to it, on the floor the flight master stands on, or on a dock.
 struct FlightFloor
 {
     int id = 0; // TaxiNodes ID.
     int cell = 0;
     int sample = 0;
     std::uint32_t node = 0; // As in LayerLink; in a compiled tile, the node's number in its cell.
+    double apart = 0.0; // Samples from the flight point.
 };
 
 /// The walkable-surfaces encoding of one tile, before tiles are joined and unreachable pieces dropped.
@@ -4127,6 +4288,10 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
     // A flight point seeds the component of the walkable floor nearest to it in its column, within step height.
     for (const FlightSeed& seed : seeds)
     {
+        if (seed.dock)
+        {
+            continue;
+        }
         // Terrain X is worldY and terrain Z is worldX.
         const int sampleX = std::clamp(static_cast<int>(std::floor((seed.worldY - originX) / kRasterStep)), 0, kRasterSide - 1);
         const int sampleZ = std::clamp(static_cast<int>(std::floor((seed.worldX - originZ) / kRasterStep)), 0, kRasterSide - 1);
@@ -5047,12 +5212,13 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
     {
         ++(floor.kept ? result.narrowFloors : result.marginFloors);
     }
-    // A flight point is reached on the node nearest to it on its floor: its own sample may have been peeled off or have no node.
+    // A flight point is reached on the node nearest to it on its floor: its own sample may have been peeled off or have no node. A
+    // transport is boarded from the nearest floor about level with its deck, never from the water around it.
     for (const FlightSeed& seed : seeds)
     {
         const double pointX = (seed.worldY - originX) / kRasterStep - 0.5;
         const double pointZ = (seed.worldX - originZ) / kRasterStep - 0.5;
-        const int reach = static_cast<int>(kFlightPointReach / kRasterStep);
+        const int reach = static_cast<int>((seed.dock ? kDockReach : kFlightPointReach) / kRasterStep);
         const int middleX = static_cast<int>(std::lround(pointX));
         const int middleZ = static_cast<int>(std::lround(pointZ));
         double nearest = std::numeric_limits<double>::infinity();
@@ -5075,7 +5241,10 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
                 floorsOf(column, here);
                 for (const SurfaceFloor& floor : here)
                 {
-                    if (std::abs(floor.height - seed.height) > kStepHeight || isSlide(column, floor.height))
+                    const double above = floor.height - seed.height;
+                    const bool level = seed.dock ? above >= -kDockBelow && above <= kDockAbove && !(state.IsSwum(column) && atTerrainLevel(column, floor.height))
+                        : std::abs(above) <= kStepHeight;
+                    if (!level || isSlide(column, floor.height))
                     {
                         continue;
                     }
@@ -5085,7 +5254,7 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
                         continue;
                     }
                     nearest = apart;
-                    place = {seed.id, cell, sample, node};
+                    place = {seed.id, cell, sample, node, apart};
                 }
             }
         }
@@ -6242,8 +6411,8 @@ void WriteMapTiles(const Options& options, const std::vector<CompiledTile>& tile
     std::cout << std::flush;
 }
 
-/// A map's flights as they are written (see docs/NAVMESH_COMPILER.md#flights).
-struct FlightData
+/// A map's travel links as they are written (see docs/NAVMESH_COMPILER.md#travel-links).
+struct TravelLinkData
 {
     struct Point
     {
@@ -6252,15 +6421,15 @@ struct FlightData
         double worldY = 0.0;
         std::int64_t floor = 0; // Leaf key of the layer piece it is on, or 0 on the ground.
     };
-    std::vector<Point> points; // In order of their IDs.
+    std::vector<Point> points; // In order of their IDs, so the docks come last.
     std::vector<Flight> flights;
     int timeUnit = 0; // Milliseconds per unit of the times.
     std::vector<std::uint8_t> landmarkTimes;
     std::vector<std::uint8_t> walkTimes;
 };
 
-// Write a map's flights, if it has any.
-void WriteFlights(const Options& options, const FlightData& data)
+// Write a map's travel links, if it has any.
+void WriteTravelLinks(const Options& options, const TravelLinkData& data, const std::vector<TransportStop>& stops)
 {
     if (data.points.empty())
     {
@@ -6269,15 +6438,19 @@ void WriteFlights(const Options& options, const FlightData& data)
     std::string output;
     output.append("-- Generated by navmesh_compile. Do not edit by hand.\n"
         "local LibNavMesh = LibStub(\"LibNavMesh\")\n"
-        "local success, errorCode, errorMessage = LibNavMesh.RegisterFlights({\n"
+        "local success, errorCode, errorMessage = LibNavMesh.RegisterTravelLinks({\n"
         "    schemaVersion = ").append(std::to_string(kSchemaVersion)).append(",\n"
         "    sourceProduct = ").append(LuaQuote(options.sourceProduct)).append(",\n"
         "    sourceBuild = ").append(LuaQuote(options.sourceBuild)).append(",\n"
         "    mapID = ").append(std::to_string(options.mapID)).append(",\n"
         "    encoding = ").append(LuaQuote(kByteEncoding)).append(",\n"
         "    flightPoints = {\n");
-    for (const FlightData::Point& point : data.points)
+    const std::size_t docks = static_cast<std::size_t>(std::count_if(data.points.begin(), data.points.end(),
+        [](const TravelLinkData::Point& point) { return point.id >= kDockIdBase; }));
+    const auto firstDock = data.points.end() - static_cast<std::ptrdiff_t>(docks);
+    for (auto entry = data.points.begin(); entry != firstDock; ++entry)
     {
+        const TravelLinkData::Point& point = *entry;
         output.append("        ").append(std::to_string(point.id)).append(", ").append(FormatNumber(point.worldX)).append(", ")
             .append(FormatNumber(point.worldY)).append(", ").append(std::to_string(point.floor)).append(",\n");
     }
@@ -6287,15 +6460,24 @@ void WriteFlights(const Options& options, const FlightData& data)
         output.append("        ").append(std::to_string(flight.from)).append(", ").append(std::to_string(flight.to)).append(", ")
             .append(std::to_string(std::lround(flight.yards))).append(",\n");
     }
+    output.append("    },\n    transportStops = {\n");
+    for (auto entry = firstDock; entry != data.points.end(); ++entry)
+    {
+        const TransportStop& stop = stops[static_cast<std::size_t>(entry->id - kDockIdBase)];
+        output.append("        ").append(std::to_string(stop.path)).append(", ").append(std::to_string(stop.number)).append(", ")
+            .append(std::to_string(stop.count)).append(", ").append(FormatNumber(entry->worldX)).append(", ").append(FormatNumber(entry->worldY)).append(", ")
+            .append(std::to_string(entry->floor)).append(", ").append(std::to_string(std::lround(stop.yards))).append(", ")
+            .append(std::to_string(std::lround(stop.delay))).append(",\n");
+    }
     output.append("    },\n    timeUnit = ").append(std::to_string(data.timeUnit)).append(",\n");
     WriteByteString(output, "landmarkTimes", data.landmarkTimes);
     WriteByteString(output, "walkTimes", data.walkTimes);
     output += "})\n"
         "if not success then\n"
-        "    error(\"LibNavMesh flight registration failed: \" .. tostring(errorCode) .. \": \" .. tostring(errorMessage))\n"
+        "    error(\"LibNavMesh travel link registration failed: \" .. tostring(errorCode) .. \": \" .. tostring(errorMessage))\n"
         "end\n";
 
-    const fs::path outputPath = options.mapOutput / "flights.lua";
+    const fs::path outputPath = options.mapOutput / "travel_links.lua";
     const fs::path temporary = outputPath.string() + ".tmp";
     std::ofstream file(temporary, std::ios::binary);
     file.write(output.data(), static_cast<std::streamsize>(output.size()));
@@ -7473,13 +7655,14 @@ void ReleaseSurfaceData(std::vector<CompiledTile>& tiles)
     }
 }
 
-// The flight points of a map on one tile.
+// The flight points of a map on one tile, and the transport stops whose dock may be on it.
 std::vector<FlightSeed> TileSeeds(const std::vector<FlightSeed>& seeds, int tileY, int tileX)
 {
     std::vector<FlightSeed> found;
     for (const FlightSeed& seed : seeds)
     {
-        if (seed.tileY == tileY && seed.tileX == tileX)
+        const double aside = std::max(std::abs((31.5 - tileY) * kTileSize - seed.worldY), std::abs((31.5 - tileX) * kTileSize - seed.worldX));
+        if (seed.dock ? aside <= kTileSize / 2.0 + kDockReach : seed.tileY == tileY && seed.tileX == tileX)
         {
             found.push_back(seed);
         }
@@ -8068,18 +8251,18 @@ public:
     }
 
     // Build the search graph, and the flights between the flight points given.
-    FlightData Build(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights)
+    TravelLinkData Build(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights)
     {
-        FlightData flightData;
+        TravelLinkData travelLinkData;
         RunTimedStep("Collecting leaves", [&]() { CollectLeaves(); });
         RunTimedStep("Collecting portals", [&]() { CollectPortals(); });
         RunTimedStep("Choosing slides", [&]() { ChooseSlides(); });
         RunTimedStep("Grouping cluster entrances", [&]() { CollectEntrances(); });
         RunTimedStep("Computing intra-cluster costs", [&]() { ComputeIntraClusterCosts(); });
         RunTimedStep("Computing hub reachability", [&]() { ComputeHubReachability(); });
-        RunTimedStep("Choosing landmarks", [&]() { ChooseLandmarks(seeds, flights, flightData); });
+        RunTimedStep("Choosing landmarks", [&]() { ChooseLandmarks(seeds, flights, travelLinkData); });
         RunTimedStep("Encoding cluster graphs", [&]() { EncodeTiles(); });
-        return flightData;
+        return travelLinkData;
     }
 
 private:
@@ -10917,7 +11100,7 @@ private:
 
     // Choose the map's landmarks and store every entrance's travel times from and to them. Candidates are spread over the largest
     // hub, and those are kept that save the most expansions on random training routes, every route counting the same.
-    void ChooseLandmarks(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights, FlightData& flightData)
+    void ChooseLandmarks(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights, TravelLinkData& travelLinkData)
     {
         std::vector<int> nodeOf(portals_.size(), -1);
         std::vector<int> entrances; // Portal of each numbered entrance.
@@ -11043,7 +11226,7 @@ private:
         }
         std::cout << '\n';
         EncodeLandmarkTimes(nodeOf, chosen, times);
-        EncodeFlights(seeds, flights, nodeOf, chosen, times, graphs[0], flightData);
+        EncodeTravelLinks(seeds, flights, nodeOf, chosen, times, graphs[0], travelLinkData);
     }
 
     /// A flight point on the graph, with its travel times to and from the entrances of its cluster.
@@ -11126,25 +11309,26 @@ private:
     }
 
     // Place the flight points that have flights on the graph, and store what bounds a walk to or from each: its times from and to the
-    // landmarks, and the walking times between every two (see docs/NAVMESH_COMPILER.md#flights). graph holds the edges along the way.
-    void EncodeFlights(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights, const std::vector<int>& nodeOf,
-        const std::vector<std::size_t>& chosen, const std::array<std::vector<std::vector<double>>, 2>& times, const LandmarkGraph& graph, FlightData& data) const
+    // landmarks, and the walking times between every two (see docs/NAVMESH_COMPILER.md#travel-links). graph holds the edges along the way.
+    void EncodeTravelLinks(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights, const std::vector<int>& nodeOf,
+        const std::vector<std::size_t>& chosen, const std::array<std::vector<std::vector<double>>, 2>& times, const LandmarkGraph& graph, TravelLinkData& data) const
     {
         constexpr double kNever = std::numeric_limits<double>::infinity();
-        std::map<int, const FlightSeed*> used; // Flight points with a flight, by ID.
+        std::map<int, const FlightSeed*> used; // Flight points with a flight and transport stops, by ID.
         for (const FlightSeed& seed : seeds)
         {
-            if (std::any_of(flights.begin(), flights.end(), [&](const Flight& flight) { return flight.from == seed.id || flight.to == seed.id; }))
+            if (seed.dock || std::any_of(flights.begin(), flights.end(), [&](const Flight& flight) { return flight.from == seed.id || flight.to == seed.id; }))
             {
                 used[seed.id] = &seed;
             }
         }
-        std::map<int, std::pair<FlightData::Point, int>> placed; // Each with its leaf.
+        std::map<int, std::pair<TravelLinkData::Point, int>> placed; // Each with its leaf.
+        std::map<int, double> nearest; // How far off each is placed; a dock may be found on several tiles.
         for (const GraphTileView& view : views_)
         {
             for (const FlightFloor& floor : view.tile->flightFloors)
             {
-                if (!used.contains(floor.id))
+                if (!used.contains(floor.id) || (nearest.contains(floor.id) && nearest[floor.id] <= floor.apart))
                 {
                     continue;
                 }
@@ -11154,9 +11338,10 @@ private:
                 const int leaf = ground ? LeafAtSample(view, sampleX, sampleZ) : LeafOfNode(view, floor.cell, static_cast<int>(floor.node));
                 if (leaf >= 0)
                 {
-                    const FlightData::Point point{floor.id, view.tile->originZ + (sampleZ + 0.5) * kRuntimeRasterStep,
+                    const TravelLinkData::Point point{floor.id, view.tile->originZ + (sampleZ + 0.5) * kRuntimeRasterStep,
                         view.tile->originX + (sampleX + 0.5) * kRuntimeRasterStep, ground ? 0 : KeyOf(leaves_[leaf])};
                     placed[floor.id] = {point, leaf};
+                    nearest[floor.id] = floor.apart;
                 }
             }
         }
@@ -11166,7 +11351,15 @@ private:
             const auto found = placed.find(id);
             if (found == placed.end())
             {
-                std::cout << "Flights: no way to flight point " << id << " " << seed->name << ", so its flights are left out\n";
+                std::cout << "Flights: no way to " << (seed->dock ? "" : "flight point " + std::to_string(id) + " ") << seed->name << ", so its "
+                    << (seed->dock ? "transport cannot be used" : "flights are left out") << '\n';
+                continue;
+            }
+            if (seed->dock)
+            {
+                const TravelLinkData::Point& point = found->second.first;
+                std::cout << "Transports: " << seed->name << " is boarded at " << point.worldX << ", " << point.worldY << (point.floor != 0 ? " on a layer piece, " : " on the ground, ")
+                    << std::round(std::hypot(point.worldX - seed->worldX, point.worldY - seed->worldY) * 100.0) / 100.0 << " yd from it\n";
                 continue;
             }
             farthest = std::max(farthest, std::hypot(found->second.first.worldX - seed->worldX, found->second.first.worldY - seed->worldY));
@@ -11178,7 +11371,7 @@ private:
                 data.flights.push_back(flight);
             }
         }
-        if (data.flights.empty())
+        if (placed.empty())
         {
             return;
         }
@@ -11271,7 +11464,7 @@ private:
         {
             put(data.walkTimes, walk, false);
         }
-        std::cout << "Flights: " << data.flights.size() << " between " << count << " flight points, " << layered << " of them on layer pieces, at most "
+        std::cout << "Flights: " << data.flights.size() << " between " << count << " flight points and docks, " << layered << " of them on layer pieces, at most "
             << std::round(farthest * 100.0) / 100.0 << " yd from the flight master's position; " << apart << " pairs have no walk; longest time "
             << std::lround(longest) << " s, in units of " << data.timeUnit << " ms\n";
     }
@@ -12188,9 +12381,12 @@ void CompileMap(const Options& options)
     const std::unique_ptr<ObstacleSet> obstacles = LoadObstacles(options, options.mapInput, placementFiles);
     const LiquidRules liquids = LoadLiquidRules(VersionRootOfMap(options.mapInput));
     LoadWmoLiquids(*obstacles, liquids);
-    const std::vector<FlightSeed> seeds = ReadFlightSeeds(VersionRootOfMap(options.mapInput), options.mapID);
+    std::vector<FlightSeed> seeds = ReadFlightSeeds(VersionRootOfMap(options.mapInput), options.mapID);
     std::cout << "Reachability: " << seeds.size() << " flight points of flight masters on the map\n";
     const std::vector<Flight> flights = ReadFlights(VersionRootOfMap(options.mapInput), seeds);
+    const std::vector<TransportStop> transportStops = ReadTransportStops(VersionRootOfMap(options.mapInput));
+    const std::vector<FlightSeed> docks = DockSeeds(transportStops, options.mapID);
+    seeds.insert(seeds.end(), docks.begin(), docks.end());
     // Each tile's surfaces at the cull point, cached on disk until the map-wide pass knows what to cull.
     const fs::path cacheDirectory = fs::temp_directory_path() / ("navmesh_compile_" + std::to_string(options.mapID) + "_"
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -12400,9 +12596,9 @@ void CompileMap(const Options& options)
     }
     PrintSurfaceSummary(compiled, options.report);
     PrintLiquidSummary(compiled, liquids);
-    const FlightData flightData = MapGraphBuilder(compiled).Build(seeds, flights);
+    const TravelLinkData travelLinkData = MapGraphBuilder(compiled).Build(seeds, flights);
     WriteMapTiles(options, compiled);
-    WriteFlights(options, flightData);
+    WriteTravelLinks(options, travelLinkData, transportStops);
     std::cout << "Compiled " << compiled.size() << " tiles in "
         << FormatDuration(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()) << '\n';
 }

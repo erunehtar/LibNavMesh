@@ -4,7 +4,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 ## Terrain and Tiles
 
-- **Map**: one world coordinate space with its own map ID, such as Azeroth or Kalimdor. Routes never cross maps.
+- **Map**: one world coordinate space with its own map ID, such as Azeroth or Kalimdor. A route leads to another map only by a transport link.
 - **Tile**: a 533⅓ by 533⅓ yd square of a map, compiled from one exported ADT terrain file and named by its `tileY_tileX` position. The tile index is `tileY * 64 + tileX`.
 - **Seam**: the shared border between two neighboring tiles. Tile origins can be up to 0.0013 yd off the ideal grid, so the search tolerates a tiny gap or overlap there.
 - **Grid**: the 257 by 257 terrain sample positions of a tile, 533⅓/256 yd (about 2.08 yd, the grid step) apart. Heights exist at these points in the export, but are used only by the compiler.
@@ -53,11 +53,11 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 ## Travel Links
 
-The search uses flight links; the others are planned. See [WORLD_FEATURES.md](WORLD_FEATURES.md#step-3-travel-links). Jumps, drops and slides are movement, not travel links.
+The search uses flight and transport links; the others are planned. See [WORLD_FEATURES.md](WORLD_FEATURES.md#step-3-travel-links). Jumps, drops and slides are movement, not travel links.
 
 - **Travel link**: a stored connection between two places that the player crosses by some means other than moving over the ground or water. Not to be confused with a [layer link](#walkable-surfaces), which joins walkable surfaces.
 - **Flight link**: a travel link from one flight master to another.
-- **Transport link**: a travel link by boat, zeppelin, tram or elevator.
+- **Transport link**: a travel link by boat, zeppelin or skyboat, between two **stops** of its loop.
 - **Teleport link**: a travel link through an in-game portal. "Portal" alone always means the [search graph's](#search-graph).
 - **Hearthstone link**: a travel link from anywhere to the character's bind point.
 - **Boarding point** and **arrival point**: where the player takes a travel link, and where it leaves them.

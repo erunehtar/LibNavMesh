@@ -987,5 +987,5 @@
 	<Script file="tile_48_23.lua" />
 	<Script file="tile_48_24.lua" />
 	<Script file="tile_48_25.lua" />
-	<Script file="flights.lua" />
+	<Script file="travel_links.lua" />
 </Ui>

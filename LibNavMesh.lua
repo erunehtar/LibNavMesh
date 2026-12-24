@@ -240,13 +240,37 @@ local LANDMARK = {
     MAX_BOUNDS = 6, -- Bounds a search keeps, the best at the origin; each costs a byte call per entrance reached, and more hardly save expansions.
 }
 
--- Flights between the flight points of a map (see docs/NAVMESH_COMPILER.md#flights).
+-- Flights between the flight points of a map (see docs/NAVMESH_COMPILER.md#travel-links).
 local FLIGHT = {
     POINT_FIELDS = 4, -- Values per flight point: TaxiNodes ID, worldX, worldY and floor.
     FIELDS = 3, -- Values per flight: the IDs of its two flight points and its length in yards.
     LANDMARK_BYTES = 8, -- Bytes per flight point and landmark: four uint16 times.
     WALK_BYTES = 2, -- Bytes per ordered pair of flight points: a uint16 time.
     SPEED = 30, -- Yards per second of a flight along its stored length, timed in game.
+}
+
+-- Boats, zeppelins and skyboats, which run in loops over their stops (see docs/WORLD_FEATURES.md#transport-links).
+local TRANSPORT = {
+    STOP_FIELDS = 8, -- Values per stop: TaxiPath ID, number in the loop, stops of the loop, worldX, worldY, floor, yards to the next stop, seconds stopped.
+    SPEED = 30, -- Yards per second along the stored length, timed in game.
+    RAMP_SECONDS = 30, -- Seconds each ride takes longer than at that speed, to speed up and slow down; timed in game.
+    -- Who may use the transports in service, by TaxiPath ID; no client table tells either.
+    FACTIONS = {
+        [241] = "Neutral", -- Ratchet, Booty Bay
+        [285] = "Horde", -- Orgrimmar, Grom'gol
+        [292] = "Alliance", -- Menethil Harbor, Theramore
+        [293] = "Alliance", -- Rut'theran Village, Auberdine
+        [301] = "Horde", -- Undercity, Grom'gol
+        [302] = "Horde", -- Orgrimmar, Undercity
+        [303] = "Alliance", -- Feathermoon Stronghold, Forgotten Coast
+        [11167] = "Alliance", -- Menethil Harbor, Southshore, Auberdine
+        [11391] = "Neutral", -- Steamwheedle Port, Powderfuse Port
+        [11398] = "Alliance", -- Dalaran, Zephras Isle
+        [11457] = "Horde", -- Skywatcher Plateau, Zephras Isle
+        [11616] = "Alliance", -- Auberdine, Stormwind
+    },
+    -- Factions by argument of the debug commands; "All" takes both factions' transports, for tests.
+    DEBUG_FACTIONS = { alliance = "Alliance", horde = "Horde", all = "All", none = "none" },
 }
 
 -- Terrain sampling and walkability
@@ -366,6 +390,7 @@ local PATH_OVERLAY = {
 --- @field snapRadius number? Yards an endpoint off walkable ground may move to reach it; default 40, and 0 fails such a query instead.
 --- @field maxFallHeight number? Yards; a route slides down steep ground only where each single fall is shorter. At least 13, the default.
 --- @field flightPoints table<integer, boolean>? Flight points the route may fly between, by TaxiNodes ID; without any, it uses no flights.
+--- @field faction "Alliance"|"Horde"? Faction of the player: the route may use its boats, zeppelins and skyboats and the neutral ones; when nil, it uses none.
 
 --- Debugging flag for development and troubleshooting. Set to true to enable debug output.
 LibNavMesh.DEBUG = false
@@ -407,8 +432,8 @@ LibNavMesh.DEBUG = false
 ---| "DATA_SOURCE_CONFLICT"
 ---| "UNSUPPORTED_CLIENT"
 
---- Flights of a map emitted by navmesh_compile; see docs/NAVMESH_COMPILER.md#flights.
---- @class LibNavMesh.CompiledFlights
+--- Travel links of a map emitted by navmesh_compile; see docs/NAVMESH_COMPILER.md#travel-links.
+--- @class LibNavMesh.CompiledTravelLinks
 --- @field schemaVersion integer Generated data schema version.
 --- @field sourceProduct string Source client product.
 --- @field sourceBuild string Source client build.
@@ -416,18 +441,19 @@ LibNavMesh.DEBUG = false
 --- @field encoding string? Encoding of the packed byte fields, as in LibNavMesh.CompiledTile.
 --- @field flightPoints number[] Per flight point, by ascending ID: TaxiNodes ID, worldX, worldY, and the leaf key of its layer piece or 0 on the ground.
 --- @field flights integer[] Per flight: the IDs of the flight points it leaves and reaches, and its length in yards.
+--- @field transportStops number[] Per stop of a transport on the map: see TRANSPORT.STOP_FIELDS.
 --- @field timeUnit integer Milliseconds per unit of the times.
---- @field landmarkTimes string Per flight point and landmark of the map: four times that bound the walks to and from the point.
---- @field walkTimes string Per flight point, the least walking time to every flight point.
+--- @field landmarkTimes string Per flight point, then per stop, and landmark of the map: four times that bound the walks to and from it.
+--- @field walkTimes string Per flight point, then per stop, the least walking time to every one of them.
 
---- Stable registration errors returned for generated flights.
---- @alias LibNavMesh.RegisterFlightsErrorCode
+--- Stable registration errors returned for generated travel links.
+--- @alias LibNavMesh.RegisterTravelLinksErrorCode
 ---| "INVALID_ARGUMENT"
----| "DUPLICATE_FLIGHTS"
+---| "DUPLICATE_TRAVEL_LINKS"
 ---| "DATA_SOURCE_CONFLICT"
 ---| "UNSUPPORTED_CLIENT"
 
-local dataSource --- @type LibNavMesh.DataSource? Source of the first registered tile or flights.
+local dataSource --- @type LibNavMesh.DataSource? Source of the first registered tile or travel links.
 --- Registered tiles indexed by map ID, then tile key.
 --- @type table<integer, table<string, LibNavMesh.CompiledTile>>
 local compiledTiles = {}
@@ -445,7 +471,7 @@ local hierarchicalMaps = {} --- @type table<integer, boolean> Maps whose every r
 --- @field unit number Seconds per unit of a stored time.
 --- @field tiles integer Registered tiles with this header; the times are used only when it counts every tile of the map.
 local mapLandmarks = {} --- @type table<integer, LibNavMesh.MapLandmarks> Landmarks by map ID.
-local mapFlights = {} --- @type table<integer, LibNavMesh.CompiledFlights> Registered flights by map ID.
+local mapTravelLinks = {} --- @type table<integer, LibNavMesh.CompiledTravelLinks> Registered travel links by map ID.
 
 ------------------------------------------------------------------------------------------------------------------------
 -- Data registration
@@ -530,8 +556,8 @@ local function GetTriangleWeights(x, z, a, b, c)
     return weightA, weightB, weightC
 end
 
---- Replace the encoded byte fields of a tile or of a map's flights with the bytes they hold.
---- @param data LibNavMesh.CompiledTile|LibNavMesh.CompiledFlights Generated data with an encoding, which is cleared on success.
+--- Replace the encoded byte fields of a tile or of a map's travel links with the bytes they hold.
+--- @param data LibNavMesh.CompiledTile|LibNavMesh.CompiledTravelLinks Generated data with an encoding, which is cleared on success.
 --- @return boolean? success True on success; nil on failure, which leaves the data unchanged.
 --- @return LibNavMesh.RegisterTileErrorCode? errorCode Stable failure code, or nil on success.
 --- @return string? message Diagnostic for a failure, or nil on success.
@@ -726,64 +752,66 @@ local function IsSameList(left, right)
     return true
 end
 
---- Register the generated flights of one map, accepting identical repeated registrations.
+--- Register the generated travel links of one map, accepting identical repeated registrations.
 --- They must come from the same source product and build as the tiles. Flights with an encoding are decoded in place.
---- @param flights LibNavMesh.CompiledFlights Flight data emitted by navmesh_compile.
+--- @param travelLinks LibNavMesh.CompiledTravelLinks Travel links emitted by navmesh_compile.
 --- @return boolean? success True on success; nil when validation fails.
---- @return LibNavMesh.RegisterFlightsErrorCode? errorCode Stable failure code, or nil on success.
+--- @return LibNavMesh.RegisterTravelLinksErrorCode? errorCode Stable failure code, or nil on success.
 --- @return string? message Diagnostic for a failure, or nil on success.
-function LibNavMesh.RegisterFlights(flights)
-    if type(flights) == "table" and flights.schemaVersion ~= TILE_SCHEMA_VERSION then
-        return nil, "INVALID_ARGUMENT", "generated data has schema version " .. tostring(flights.schemaVersion)
+function LibNavMesh.RegisterTravelLinks(travelLinks)
+    if type(travelLinks) == "table" and travelLinks.schemaVersion ~= TILE_SCHEMA_VERSION then
+        return nil, "INVALID_ARGUMENT", "generated data has schema version " .. tostring(travelLinks.schemaVersion)
             .. "; this library reads version " .. TILE_SCHEMA_VERSION
     end
-    if type(flights) == "table" and flights.encoding ~= nil then
-        local decoded, errorCode, message = TILE_ENCODING.DecodeFields(flights)
+    if type(travelLinks) == "table" and travelLinks.encoding ~= nil then
+        local decoded, errorCode, message = TILE_ENCODING.DecodeFields(travelLinks)
         if not decoded then
-            return nil, errorCode --[[@as LibNavMesh.RegisterFlightsErrorCode]], message
+            return nil, errorCode --[[@as LibNavMesh.RegisterTravelLinksErrorCode]], message
         end
     end
     -- Packed contents are trusted like the rest of the generated data; only their shapes are checked.
-    local invalid = type(flights) ~= "table"
-        or type(flights.sourceProduct) ~= "string"
-        or type(flights.sourceBuild) ~= "string"
-        or not IsFiniteNumber(flights.mapID)
-        or flights.mapID < 0
-        or flights.mapID ~= floor(flights.mapID)
-        or not IsRecordList(flights.flightPoints, FLIGHT.POINT_FIELDS)
-        or not IsRecordList(flights.flights, FLIGHT.FIELDS)
-        or not IsFiniteNumber(flights.timeUnit)
-        or flights.timeUnit <= 0
-        or type(flights.landmarkTimes) ~= "string"
-        or type(flights.walkTimes) ~= "string"
+    local invalid = type(travelLinks) ~= "table"
+        or type(travelLinks.sourceProduct) ~= "string"
+        or type(travelLinks.sourceBuild) ~= "string"
+        or not IsFiniteNumber(travelLinks.mapID)
+        or travelLinks.mapID < 0
+        or travelLinks.mapID ~= floor(travelLinks.mapID)
+        or not IsRecordList(travelLinks.flightPoints, FLIGHT.POINT_FIELDS)
+        or not IsRecordList(travelLinks.flights, FLIGHT.FIELDS)
+        or not IsRecordList(travelLinks.transportStops, TRANSPORT.STOP_FIELDS)
+        or not IsFiniteNumber(travelLinks.timeUnit)
+        or travelLinks.timeUnit <= 0
+        or type(travelLinks.landmarkTimes) ~= "string"
+        or type(travelLinks.walkTimes) ~= "string"
     if not invalid then
-        local pointCount = #flights.flightPoints / FLIGHT.POINT_FIELDS
-        invalid = pointCount == 0 or #flights.landmarkTimes % (pointCount * FLIGHT.LANDMARK_BYTES) ~= 0 or #flights.walkTimes ~= pointCount * pointCount * FLIGHT.WALK_BYTES
+        local pointCount = #travelLinks.flightPoints / FLIGHT.POINT_FIELDS + #travelLinks.transportStops / TRANSPORT.STOP_FIELDS
+        invalid = pointCount == 0 or #travelLinks.landmarkTimes % (pointCount * FLIGHT.LANDMARK_BYTES) ~= 0 or #travelLinks.walkTimes ~= pointCount * pointCount * FLIGHT.WALK_BYTES
     end
     if invalid then
-        return nil, "INVALID_ARGUMENT", "flight data does not match schema version " .. TILE_SCHEMA_VERSION
+        return nil, "INVALID_ARGUMENT", "travel link data does not match schema version " .. TILE_SCHEMA_VERSION
     end
-    if dataSource and (flights.sourceProduct ~= dataSource.sourceProduct or flights.sourceBuild ~= dataSource.sourceBuild) then
-        return nil, "DATA_SOURCE_CONFLICT", "flights from " .. flights.sourceProduct .. " " .. flights.sourceBuild .. " conflict with registered data from "
+    if dataSource and (travelLinks.sourceProduct ~= dataSource.sourceProduct or travelLinks.sourceBuild ~= dataSource.sourceBuild) then
+        return nil, "DATA_SOURCE_CONFLICT", "travel links from " .. travelLinks.sourceProduct .. " " .. travelLinks.sourceBuild .. " conflict with registered data from "
             .. dataSource.sourceProduct .. " " .. dataSource.sourceBuild
     end
 
-    local existing = mapFlights[flights.mapID]
+    local existing = mapTravelLinks[travelLinks.mapID]
     if existing then
-        if existing.timeUnit == flights.timeUnit
-            and existing.landmarkTimes == flights.landmarkTimes
-            and existing.walkTimes == flights.walkTimes
-            and IsSameList(existing.flightPoints, flights.flightPoints)
-            and IsSameList(existing.flights, flights.flights)
+        if existing.timeUnit == travelLinks.timeUnit
+            and existing.landmarkTimes == travelLinks.landmarkTimes
+            and existing.walkTimes == travelLinks.walkTimes
+            and IsSameList(existing.flightPoints, travelLinks.flightPoints)
+            and IsSameList(existing.flights, travelLinks.flights)
+            and IsSameList(existing.transportStops, travelLinks.transportStops)
         then
             return true
         end
-        return nil, "DUPLICATE_FLIGHTS", "flights are already registered for this map ID"
+        return nil, "DUPLICATE_TRAVEL_LINKS", "travel links are already registered for this map ID"
     end
     if not dataSource then
-        dataSource = { sourceProduct = flights.sourceProduct, sourceBuild = flights.sourceBuild }
+        dataSource = { sourceProduct = travelLinks.sourceProduct, sourceBuild = travelLinks.sourceBuild }
     end
-    mapFlights[flights.mapID] = flights
+    mapTravelLinks[travelLinks.mapID] = travelLinks
     return true
 end
 
@@ -799,9 +827,10 @@ end
 
 --- A stretch of a path that the player crosses by other means than moving, from the waypoint that holds it to the next one.
 --- @class LibNavMesh.TravelLink
---- @field type "flight" Means of travel.
---- @field from integer TaxiNodes ID of the flight point to board at.
---- @field to integer TaxiNodes ID of the flight point to fly to, possibly over others in between.
+--- @field type "flight"|"transport" Means of travel.
+--- @field from integer Flight: TaxiNodes ID of the flight point to board at. Transport: number of the stop to board at, in the order of its loop.
+--- @field to integer Flight: TaxiNodes ID of the flight point to fly to, possibly over others in between. Transport: number of the stop to leave at.
+--- @field transport integer? TaxiPath ID of the transport.
 
 --- A position on a path.
 --- @class LibNavMesh.Waypoint : LibNavMesh.WorldPosition
@@ -955,8 +984,9 @@ local function SnapshotPathForDisplay(path)
     local snapshot = {}
     for index = 1, count do
         local point = waypoints[index]
-        if not IsValidWorldPosition(point) or (index > 1 and point.mapID ~= snapshot[1].mapID) then
-            return nil, "INVALID_ARGUMENT", "path must contain valid positions on the same map"
+        -- Only a travel link leads to another map.
+        if not IsValidWorldPosition(point) or (index > 1 and point.mapID ~= snapshot[index - 1].mapID and not snapshot[index - 1].travelLink) then
+            return nil, "INVALID_ARGUMENT", "path must contain valid positions, on one map between travel links"
         end
         snapshot[index] = { mapID = point.mapID, worldX = point.worldX, worldY = point.worldY, travelLink = point.travelLink }
     end
@@ -5642,7 +5672,7 @@ end
 function Surface.LocatePlace(trip, tile, position, snapRadius)
     local place = trip.places[position]
     if not place then
-        local placeTile, leafKey, worldX, worldY, otherFloors = LocateEndpoint(trip.context, tile, position, snapRadius)
+        local placeTile, leafKey, worldX, worldY, otherFloors = LocateEndpoint(trip.maps[position.mapID].context, tile, position, snapRadius)
         place = { tile = placeTile, leafKey = leafKey, worldX = worldX, worldY = worldY, otherFloors = otherFloors, floods = { [false] = {}, [true] = {} } }
         trip.places[position] = place
     end
@@ -5787,7 +5817,7 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
     end
 
     if origin.mapID ~= destination.mapID then
-        return nil, "NO_COVERAGE", "cross-map pathfinding is not implemented"
+        return nil, "NO_COVERAGE", "origin and destination are on different maps, and no transport allowed joins them"
     end
 
     local tileY = floor(WORLD_TILE_CENTER - origin.worldY / TILE_SIZE)
@@ -5806,7 +5836,7 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
     end
 
     -- The walks of a travel link search share their context, and so the leaves and portals it has seen.
-    local context = trip and trip.context or Surface.CreateContext(destination, paces, maxFallHeight, fallTier, sliced, reportProgress)
+    local context = trip and trip.maps[origin.mapID].context or Surface.CreateContext(destination, paces, maxFallHeight, fallTier, sliced, reportProgress)
     local tiles = context.tiles
 
     -- An endpoint off every floor moves to the nearest one; the route then starts or ends there.
@@ -6013,21 +6043,33 @@ end
 --- @field fromTimes table<integer, number> Share of the bound by the times from each landmark, in seconds; none where it gives no bound.
 --- @field toTimes table<integer, number> Share of the bound by the times to each landmark.
 
---- State of a search over walks and travel links. Its nodes are the usable flight points from 1 to count, then the origin and the destination.
+--- What a travel link search needs of one map.
+--- @class LibNavMesh.TravelMap
+--- @field context LibNavMesh.SearchContext State shared by every walk on the map.
+--- @field travelLinks LibNavMesh.CompiledTravelLinks? Flights and transport stops of the map; nil when it has none.
+--- @field pointCount integer Flight points and stops generated for the map.
+--- @field timeScale number Seconds per unit of their times, at the query's paces.
+
+--- Travel links between two nodes, as the route that uses them shows them.
+--- @class LibNavMesh.TravelRide
+--- @field target integer Node it leads to.
+--- @field seconds number Travel time, with the average wait for a transport.
+--- @field transport integer? TaxiPath ID of a transport; nil for a flight.
+
+--- State of a search over walks and travel links. Its nodes are the usable flight points and stops from 1 to count, then the origin and the destination.
 --- @class LibNavMesh.TravelSearch
---- @field context LibNavMesh.SearchContext State shared by every walk.
+--- @field maps table<integer, LibNavMesh.TravelMap> State of each map a walk may be on, by map ID.
 --- @field places table<LibNavMesh.WorldPosition, LibNavMesh.TravelPlace> Ends of the walks searched, by position.
---- @field count integer Flight points that may be used.
+--- @field count integer Flight points and stops that may be used.
 --- @field positions LibNavMesh.WorldPosition[] Position of each node.
---- @field floors table<integer, integer> Floor of each flight point: its layer piece, or 0 for the ground.
+--- @field floors table<integer, integer> Floor of each flight point or stop: its layer piece, or 0 for the ground.
 --- @field clusters table<integer, integer|false> Cluster of each node, or false when its tile is not loaded.
---- @field ids integer[] TaxiNodes ID of each flight point.
---- @field stored integer[] Index of each flight point in the generated flights, from 0.
---- @field links table<integer, number[]> Flights by the node they leave: target node and seconds, in turn.
+--- @field ids integer[] TaxiNodes ID of each flight point, or number of each stop in its loop.
+--- @field stored integer[] Index of each flight point or stop in the generated times of its map, from 0.
+--- @field links table<integer, LibNavMesh.TravelRide[]> Flights and transports by the node they leave.
 --- @field costs table<integer, number> Seconds of each walk, by from * (count + 3) + to: a lower bound until the walk is searched, huge when there is none.
 --- @field walks table<integer, LibNavMesh.Walk> Walks searched, by the same key.
---- @field timeScale number Seconds per unit of the generated flights' times, at the query's paces.
---- @field walkTimes string Walking times between the flight points, as generated.
+--- @field fastestPace number Seconds per yard at the query's fastest pace.
 --- @field options LibNavMesh.PathOptions Options of the query, with every speed set.
 
 --- Return an end of a walk at the origin or the destination, with the times to and from landmarks its entrances give it.
@@ -6036,7 +6078,7 @@ end
 --- @param reverse boolean Whether it is the destination.
 --- @return LibNavMesh.WalkEnd walkEnd
 function Surface.GetEndpointWalkEnd(trip, position, reverse)
-    local context, place = trip.context, trip.places[position]
+    local context, place = trip.maps[position.mapID].context, trip.places[position]
     local cluster = Surface.GetLeafCluster(place.leafKey)
     local fromTimes, toTimes = {}, {}
     local walkEnd = { worldX = place.worldX, worldY = place.worldY, cluster = cluster, fromTimes = fromTimes, toTimes = toTimes } --- @type LibNavMesh.WalkEnd
@@ -6076,14 +6118,14 @@ function Surface.GetEndpointWalkEnd(trip, position, reverse)
     return walkEnd
 end
 
---- Return the ends of the walks to and from a flight point, with its stored times to and from landmarks.
+--- Return the ends of the walks to and from a flight point or stop, with its stored times to and from landmarks.
 --- @param trip LibNavMesh.TravelSearch Search state.
---- @param flights LibNavMesh.CompiledFlights Flights of the map.
---- @param node integer Node of the flight point.
+--- @param node integer Node of the flight point or stop.
 --- @return LibNavMesh.WalkEnd arriving End of the walks to it.
 --- @return LibNavMesh.WalkEnd leaving End of the walks from it.
-function Surface.GetFlightPointWalkEnds(trip, flights, node)
+function Surface.GetStopWalkEnds(trip, node)
     local position, floorKey = trip.positions[node], trip.floors[node]
+    local map = trip.maps[position.mapID]
     local cluster = false --- @type integer|false
     if floorKey > 0 then
         cluster = Surface.GetLeafCluster(floorKey)
@@ -6091,7 +6133,7 @@ function Surface.GetFlightPointWalkEnds(trip, flights, node)
         local tileY = floor(WORLD_TILE_CENTER - position.worldY / TILE_SIZE)
         local tileX = floor(WORLD_TILE_CENTER - position.worldX / TILE_SIZE)
         local tileIndex = tileY * WORLD_TILES_PER_AXIS + tileX
-        local tile = trip.context.tiles[tileIndex]
+        local tile = map.context.tiles[tileIndex]
         if tile then
             local cellX = max(0, min(TILE_LAST_CELL, floor((position.worldY - tile.originX) / (2 * TILE_GRID_STEP))))
             local cellZ = max(0, min(TILE_LAST_CELL, floor((position.worldX - tile.originZ) / (2 * TILE_GRID_STEP))))
@@ -6103,9 +6145,9 @@ function Surface.GetFlightPointWalkEnds(trip, flights, node)
     local arriving = { worldX = position.worldX, worldY = position.worldY, cluster = cluster, fromTimes = {}, toTimes = {} } --- @type LibNavMesh.WalkEnd
     local leaving = { worldX = position.worldX, worldY = position.worldY, cluster = cluster, fromTimes = {}, toTimes = {} } --- @type LibNavMesh.WalkEnd
     local landmarks = mapLandmarks[position.mapID]
-    local landmarkCount = #flights.landmarkTimes / (#flights.flightPoints / FLIGHT.POINT_FIELDS) / FLIGHT.LANDMARK_BYTES
+    local landmarkCount = #map.travelLinks.landmarkTimes / map.pointCount / FLIGHT.LANDMARK_BYTES
     if landmarks and landmarks.count == landmarkCount then
-        local times, noWay, timeScale = flights.landmarkTimes, LANDMARK.NO_WAY, trip.timeScale
+        local times, noWay, timeScale = map.travelLinks.landmarkTimes, LANDMARK.NO_WAY, map.timeScale
         local offset = trip.stored[node] * landmarkCount * FLIGHT.LANDMARK_BYTES
         for landmark = 1, landmarkCount do
             local toPoint, aroundToLandmark = ReadUInt16(times, offset), ReadUInt16(times, offset + 2)
@@ -6127,7 +6169,7 @@ end
 --- @return number seconds
 function Surface.GetWalkBound(trip, from, to)
     local deltaX, deltaY = to.worldX - from.worldX, to.worldY - from.worldY
-    local bound = sqrt(deltaX * deltaX + deltaY * deltaY) * trip.context.fastestPace
+    local bound = sqrt(deltaX * deltaX + deltaY * deltaY) * trip.fastestPace
     if from.cluster ~= to.cluster then
         for landmark, time in pairs(from.fromTimes) do
             bound = max(bound, time + (to.fromTimes[landmark] or -huge))
@@ -6139,64 +6181,146 @@ function Surface.GetWalkBound(trip, from, to)
     return bound
 end
 
---- Start a search over walks and the flights a query may use.
---- @param origin LibNavMesh.WorldPosition Route origin.
---- @param destination LibNavMesh.WorldPosition Route destination.
---- @param options LibNavMesh.PathOptions Options of the query, with flight points.
---- @param sliced boolean Whether to yield during the search.
---- @param reportProgress? boolean Whether to include progress data in yields.
---- @return LibNavMesh.TravelSearch? trip Nil when no flight can be used or the query is not valid, which the walking search then reports.
-function Surface.StartTravelSearch(origin, destination, options, sliced, reportProgress)
-    local flights = IsValidWorldPosition(origin) and IsValidWorldPosition(destination) and origin.mapID == destination.mapID and mapFlights[origin.mapID]
-    local mapTiles = flights and compiledTiles[origin.mapID]
-    local originTile = mapTiles and mapTiles[floor(WORLD_TILE_CENTER - origin.worldY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - origin.worldX / TILE_SIZE)]
-    local destinationTile = mapTiles
-        and mapTiles[floor(WORLD_TILE_CENTER - destination.worldY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - destination.worldX / TILE_SIZE)]
-    local snapRadius = options.snapRadius or ENDPOINT_SNAP_RADIUS
-    local paces, swimPace = Surface.GetPaces(options)
-    local maxFallHeight, fallTier = Surface.GetFallLimit(options)
-    if not flights or not originTile or not destinationTile or not IsFiniteNumber(snapRadius) or snapRadius < 0 or not paces or not maxFallHeight then
-        return nil
-    end
-
-    -- The flights between flight points the caller passed, and the nodes of their ends.
-    local known, nodes, links, count = options.flightPoints --[[@as table<integer, boolean>]], {}, {}, 0
-    local list = flights.flights
+--- Add the flights between the flight points a query may use to its travel links.
+--- @param mapID integer Map of the flights.
+--- @param travelLinks LibNavMesh.CompiledTravelLinks Travel links of the map.
+--- @param known table<integer, boolean> Flight points that may be used, by TaxiNodes ID.
+--- @param AddNode fun(id: integer, position: LibNavMesh.WorldPosition, floorKey: integer, stored: integer): integer Add a node and return it.
+--- @param links table<integer, LibNavMesh.TravelRide[]> Travel links by the node they leave.
+function Surface.AddFlights(mapID, travelLinks, known, AddNode, links)
+    local list, points = travelLinks.flights, travelLinks.flightPoints
+    local used, nodes = {}, {} --- @type table<integer, boolean>, table<integer, integer>
     for index = 1, #list, FLIGHT.FIELDS do
         local from, to = list[index], list[index + 1]
         if known[from] and known[to] then
-            for which = 0, 1 do
-                local id = list[index + which]
-                if not nodes[id] then
-                    count = count + 1
-                    nodes[id], links[count] = count, {}
+            used[from], used[to] = true, true
+        end
+    end
+    for index = 1, #points, FLIGHT.POINT_FIELDS do
+        local id = points[index]
+        if used[id] then
+            nodes[id] = AddNode(id, { mapID = mapID, worldX = points[index + 1], worldY = points[index + 2] }, points[index + 3], (index - 1) / FLIGHT.POINT_FIELDS)
+        end
+    end
+    for index = 1, #list, FLIGHT.FIELDS do
+        local from, to = nodes[list[index]], nodes[list[index + 1]]
+        if from and to then
+            local rides = links[from]
+            rides[#rides + 1] = { target = to, seconds = list[index + 2] / FLIGHT.SPEED }
+        end
+    end
+end
+
+--- Add the transports a faction may use to the travel links of a query: a ride from each stop to every other of the loop, so that a player
+--- who stays aboard past a stop waits only once.
+--- @param faction "Alliance"|"Horde"|"All" Faction of the player, or "All" for every transport in a debug query.
+--- @param AddNode fun(id: integer, position: LibNavMesh.WorldPosition, floorKey: integer, stored: integer): integer Add a node and return it.
+--- @param links table<integer, LibNavMesh.TravelRide[]> Travel links by the node they leave.
+function Surface.AddTransports(faction, AddNode, links)
+    local loops = {} --- @type table<integer, { count: integer, found: integer, [integer]: { mapID: integer, travelLinks: LibNavMesh.CompiledTravelLinks, index: integer } }>
+    for mapID, travelLinks in pairs(mapTravelLinks) do
+        local stops = travelLinks.transportStops
+        for index = 1, compiledTiles[mapID] and #stops or 0, TRANSPORT.STOP_FIELDS do
+            local path = stops[index]
+            local user = TRANSPORT.FACTIONS[path]
+            if user and (user == faction or user == "Neutral" or faction == "All") then
+                local loop = loops[path] or { count = stops[index + 2], found = 0 }
+                loops[path] = loop
+                loop.found, loop[stops[index + 1]] = loop.found + 1, { mapID = mapID, travelLinks = travelLinks, index = index }
+            end
+        end
+    end
+
+    for path, loop in pairs(loops) do
+        -- Without the data of all its maps, the time of the loop is not known.
+        if loop.found == loop.count then
+            local nodes, wait = {}, 0
+            for number = 1, loop.count do
+                local stops, index = loop[number].travelLinks.transportStops, loop[number].index
+                nodes[number] = AddNode(number, { mapID = loop[number].mapID, worldX = stops[index + 3], worldY = stops[index + 4] }, stops[index + 5],
+                    #loop[number].travelLinks.flightPoints / FLIGHT.POINT_FIELDS + (index - 1) / TRANSPORT.STOP_FIELDS)
+                wait = wait + (stops[index + 6] / TRANSPORT.SPEED + TRANSPORT.RAMP_SECONDS + stops[index + 7]) / 2
+            end
+            for number = 1, loop.count do
+                local rides, seconds, current = links[nodes[number]], wait, number
+                for _ = 2, loop.count do
+                    local stops, index = loop[current].travelLinks.transportStops, loop[current].index
+                    seconds = seconds + stops[index + 6] / TRANSPORT.SPEED + TRANSPORT.RAMP_SECONDS + (current ~= number and stops[index + 7] or 0)
+                    current = current % loop.count + 1
+                    rides[#rides + 1] = { target = nodes[current], seconds = seconds, transport = path }
                 end
             end
-            local targets = links[nodes[from]]
-            targets[#targets + 1] = nodes[to]
-            targets[#targets + 1] = list[index + 2] / FLIGHT.SPEED
+        end
+    end
+end
+
+--- Start a search over walks and the travel links a query may use.
+--- @param origin LibNavMesh.WorldPosition Route origin.
+--- @param destination LibNavMesh.WorldPosition Route destination.
+--- @param options LibNavMesh.PathOptions Options of the query, with flight points or a faction.
+--- @param sliced boolean Whether to yield during the search.
+--- @param reportProgress? boolean Whether to include progress data in yields.
+--- @return LibNavMesh.TravelSearch? trip Nil when no travel link can be used or the query is not valid, which the walking search then reports.
+--- @return LibNavMesh.FindPathErrorCode? errorCode Failure code when an endpoint has no place to walk from or to.
+--- @return string? message Diagnostic failure message.
+function Surface.StartTravelSearch(origin, destination, options, sliced, reportProgress)
+    local valid = IsValidWorldPosition(origin) and IsValidWorldPosition(destination)
+    local originTiles, destinationTiles = valid and compiledTiles[origin.mapID], valid and compiledTiles[destination.mapID]
+    local originTile = originTiles and originTiles[floor(WORLD_TILE_CENTER - origin.worldY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - origin.worldX / TILE_SIZE)]
+    local destinationTile = destinationTiles
+        and destinationTiles[floor(WORLD_TILE_CENTER - destination.worldY / TILE_SIZE) .. "_" .. floor(WORLD_TILE_CENTER - destination.worldX / TILE_SIZE)]
+    local snapRadius = options.snapRadius or ENDPOINT_SNAP_RADIUS
+    local paces, swimPace = Surface.GetPaces(options)
+    local maxFallHeight, fallTier = Surface.GetFallLimit(options)
+    if not valid or not IsFiniteNumber(snapRadius) or snapRadius < 0 or not paces or not maxFallHeight then
+        return nil
+    elseif not originTile or not destinationTile then
+        return nil, "NO_COVERAGE", "compiled terrain for the " .. (originTile and "destination" or "origin") .. " tile is not loaded"
+    end
+
+    local positions, floors, ids, stored, links, count = {}, {}, {}, {}, {}, 0
+    local function AddNode(id, position, floorKey, storedIndex)
+        count = count + 1
+        ids[count], positions[count], floors[count], stored[count], links[count] = id, position, floorKey, storedIndex, {}
+        return count
+    end
+    if options.faction then
+        Surface.AddTransports(options.faction, AddNode, links)
+    end
+    local known = options.flightPoints
+    if known then
+        -- Without a transport, no flight of another map can be reached.
+        local hasTransports = count > 0
+        for mapID, travelLinks in pairs(mapTravelLinks) do
+            if compiledTiles[mapID] and (hasTransports or (mapID == origin.mapID and mapID == destination.mapID)) then
+                Surface.AddFlights(mapID, travelLinks, known, AddNode, links)
+            end
         end
     end
     if count == 0 then
         return nil
     end
 
-    local positions, floors, ids, stored = {}, {}, {}, {}
-    local points = flights.flightPoints
-    for index = 1, #points, FLIGHT.POINT_FIELDS do
-        local node = nodes[points[index]]
-        if node then
-            ids[node], stored[node], floors[node] = points[index], (index - 1) / FLIGHT.POINT_FIELDS, points[index + 3]
-            positions[node] = { mapID = origin.mapID, worldX = points[index + 1], worldY = points[index + 2] }
-        end
-    end
     local originNode, destinationNode, stride = count + 1, count + 2, count + 3
     positions[originNode], positions[destinationNode] = origin, destination
+    local maps = {} --- @type table<integer, LibNavMesh.TravelMap>
+    for node = 1, destinationNode do
+        local mapID = positions[node].mapID
+        if not maps[mapID] then
+            local travelLinks = mapTravelLinks[mapID]
+            maps[mapID] = {
+                context = Surface.CreateContext(positions[node], paces, maxFallHeight, fallTier, sliced, reportProgress),
+                travelLinks = travelLinks,
+                pointCount = travelLinks and sqrt(#travelLinks.walkTimes / FLIGHT.WALK_BYTES) or 0,
+                timeScale = travelLinks and Surface.GetStoredTimeScale(paces) * travelLinks.timeUnit / 1000 or 0,
+            }
+        end
+    end
 
     local costs = {} --- @type table<integer, number>
     --- @type LibNavMesh.TravelSearch
     local trip = {
-        context = Surface.CreateContext(destination, paces, maxFallHeight, fallTier, sliced, reportProgress),
+        maps = maps,
         places = {},
         count = count,
         positions = positions,
@@ -6207,42 +6331,45 @@ function Surface.StartTravelSearch(origin, destination, options, sliced, reportP
         links = links,
         costs = costs,
         walks = {},
-        timeScale = Surface.GetStoredTimeScale(paces) * flights.timeUnit / 1000,
-        walkTimes = flights.walkTimes,
+        fastestPace = min(paces[1], paces[2]),
         -- Speeds are read once, so that every walk gets the same ones.
         options = {
             groundSpeed = 1 / paces[1], swimSpeed = 1 / swimPace, deepWaterPenalty = paces[3] / paces[2], snapRadius = snapRadius, maxFallHeight = maxFallHeight,
         },
     }
-    if not Surface.LocatePlace(trip, originTile, origin, snapRadius) or not Surface.LocatePlace(trip, destinationTile, destination, snapRadius) then
-        return nil
+    for which = 1, 2 do
+        if not Surface.LocatePlace(trip, which == 1 and originTile or destinationTile, which == 1 and origin or destination, snapRadius) then
+            return nil, "NO_PATH", format("no walkable terrain within %g yd of the %s", snapRadius, which == 1 and "origin" or "destination")
+        end
     end
 
     local leaving, arriving = Surface.GetEndpointWalkEnd(trip, origin, false), Surface.GetEndpointWalkEnd(trip, destination, true)
     trip.clusters[originNode], trip.clusters[destinationNode] = leaving.cluster, arriving.cluster
-    costs[originNode * stride + destinationNode] = Surface.GetWalkBound(trip, leaving, arriving)
+    -- No walk leads to another map.
+    costs[originNode * stride + destinationNode] = origin.mapID == destination.mapID and Surface.GetWalkBound(trip, leaving, arriving) or huge
     for node = 1, count do
-        local pointArriving, pointLeaving = Surface.GetFlightPointWalkEnds(trip, flights, node)
-        trip.clusters[node] = pointArriving.cluster
-        costs[originNode * stride + node] = Surface.GetWalkBound(trip, leaving, pointArriving)
-        costs[node * stride + destinationNode] = Surface.GetWalkBound(trip, pointLeaving, arriving)
+        local stopArriving, stopLeaving = Surface.GetStopWalkEnds(trip, node)
+        local mapID = positions[node].mapID
+        trip.clusters[node] = stopArriving.cluster
+        costs[originNode * stride + node] = mapID == origin.mapID and Surface.GetWalkBound(trip, leaving, stopArriving) or huge
+        costs[node * stride + destinationNode] = mapID == destination.mapID and Surface.GetWalkBound(trip, stopLeaving, arriving) or huge
     end
     return trip
 end
 
 --- Find the fastest route of a travel link search by the costs known so far.
---- A walk leads to a flight or to the destination, never to another walk: two walks are no faster than the one between their ends, and
---- by the rounding of costs could seem so. A flight point walked to is therefore told apart from one landed at.
+--- A walk leads to a travel link or to the destination, never to another walk: two walks are no faster than the one between their ends, and
+--- by the rounding of costs could seem so. A flight point or stop walked to is therefore told apart from one arrived at.
 --- @param trip LibNavMesh.TravelSearch Search state.
 --- @return integer[]? route Nodes from the origin to the destination, or nil when there is no route.
---- @return boolean[] flown Whether each node of the route is reached by a flight.
+--- @return table<integer, LibNavMesh.TravelRide> ridden The travel link that reaches each node of the route, by its place; none for a walk.
 function Surface.SolveTravelSearch(trip)
-    local count, costs, links, walkTimes = trip.count, trip.costs, trip.links, trip.walkTimes
+    local count, costs, links, positions = trip.count, trip.costs, trip.links, trip.positions
     local originNode, destinationNode, stride = count + 1, count + 2, count + 3
-    local pointCount = sqrt(#walkTimes / FLIGHT.WALK_BYTES)
-    -- States are the nodes, reached on foot, then the flight points again, landed at.
+    -- States are the nodes, reached on foot, then the flight points and stops again, arrived at by a travel link.
     local landed = destinationNode
     local times, parents, closed = { [originNode] = 0 }, {}, {} --- @type table<integer, number>, table<integer, integer>, table<integer, boolean>
+    local rides = {} --- @type table<integer, LibNavMesh.TravelRide> Travel link that reaches each state.
     while true do
         local state, time = nil, huge --- @type integer?, number
         for candidate = 1, landed + count do
@@ -6259,11 +6386,12 @@ function Surface.SolveTravelSearch(trip)
         closed[state] = true
         local node = state > landed and state - landed or state
 
-        local targets = links[node]
-        for index = 1, targets and #targets or 0, 2 do
-            local target, total = landed + targets[index], time + targets[index + 1]
+        local leaving = links[node]
+        for index = 1, leaving and #leaving or 0 do
+            local ride = leaving[index]
+            local target, total = landed + ride.target, time + ride.seconds
             if total < (times[target] or huge) then
-                times[target], parents[target] = total, state
+                times[target], parents[target], rides[target] = total, state, ride
             end
         end
         if state >= originNode then
@@ -6272,8 +6400,12 @@ function Surface.SolveTravelSearch(trip)
                     local key = node * stride + target
                     local cost = costs[key]
                     if not cost then
-                        cost = ReadUInt16(walkTimes, (trip.stored[node] * pointCount + trip.stored[target]) * FLIGHT.WALK_BYTES)
-                        cost = cost < LANDMARK.NO_WAY and cost * trip.timeScale or huge
+                        cost = huge
+                        if positions[node].mapID == positions[target].mapID then
+                            local map = trip.maps[positions[node].mapID]
+                            local units = ReadUInt16(map.travelLinks.walkTimes, (trip.stored[node] * map.pointCount + trip.stored[target]) * FLIGHT.WALK_BYTES)
+                            cost = units < LANDMARK.NO_WAY and units * map.timeScale or huge
+                        end
                         costs[key] = cost
                     end
                     if time + cost < (times[target] or huge) then
@@ -6284,14 +6416,18 @@ function Surface.SolveTravelSearch(trip)
         end
     end
 
-    local route, flown = {}, {}
+    local states = {} --- @type integer[]
     local state = destinationNode --- @type integer?
     while state do
-        tinsert(route, 1, state > landed and state - landed or state)
-        tinsert(flown, 1, state > landed)
+        tinsert(states, 1, state)
         state = parents[state]
     end
-    return route, flown
+    local route, ridden = {}, {}
+    for index = 1, #states do
+        state = states[index]
+        route[index], ridden[index] = state > landed and state - landed or state, rides[state]
+    end
+    return route, ridden
 end
 
 --- Return whether the hubs prove that no walk joins two nodes of a travel link search, by what is known of them so far.
@@ -6314,32 +6450,47 @@ function Surface.IsNodeWalkRuledOut(trip, from, to)
         end
     end
     local originCluster, destinationCluster = trip.clusters[from], trip.clusters[to]
-    return originCluster and destinationCluster and Surface.IsWalkRuledOut(trip.context, originCluster, destinationCluster, floods[1], floods[2]) or false
+    local context = trip.maps[trip.positions[to].mapID].context
+    return originCluster and destinationCluster and Surface.IsWalkRuledOut(context, originCluster, destinationCluster, floods[1], floods[2]) or false
 end
 
---- Join the walks and flights of a route into one path. Flights taken one after another become one travel link, as the game flies them.
+--- Rule out the other walks from the origin or to the destination, once one of them is ruled out.
+--- An endpoint cut off from one flight point or stop is often cut off from most, and ruling out one walk per solving of the graph made
+--- the solving the largest cost of a query without a route.
+--- @param trip LibNavMesh.TravelSearch Search state.
+--- @param from integer Node the walk just ruled out leaves.
+--- @param to integer Node it leads to.
+function Surface.RuleOutEndpointWalks(trip, from, to)
+    local count, costs, walks = trip.count, trip.costs, trip.walks
+    local originNode, destinationNode, stride = count + 1, count + 2, count + 3
+    for node = 1, count do
+        local departure, arrival = originNode * stride + node, node * stride + destinationNode
+        if from == originNode and costs[departure] < huge and not walks[departure] and Surface.IsNodeWalkRuledOut(trip, originNode, node) then
+            costs[departure] = huge
+        end
+        if to == destinationNode and costs[arrival] < huge and not walks[arrival] and Surface.IsNodeWalkRuledOut(trip, node, destinationNode) then
+            costs[arrival] = huge
+        end
+    end
+end
+
+--- Join the walks and travel links of a route into one path. Flights taken one after another become one travel link, as the game flies them.
 --- @param trip LibNavMesh.TravelSearch Search state, with every walk of the route refined.
 --- @param route integer[] Nodes from the origin to the destination.
---- @param flown boolean[] Whether each node is reached by a flight.
+--- @param ridden table<integer, LibNavMesh.TravelRide> The travel link that reaches each node, by its place in the route.
 --- @return LibNavMesh.PathHandle path
-function Surface.JoinTravelRoute(trip, route, flown)
+function Surface.JoinTravelRoute(trip, route, ridden)
     local waypoints, seconds, deepWaterSeconds = {}, 0, 0 --- @type LibNavMesh.Waypoints, number, number
     for index = 2, #route do
-        local from, to = route[index - 1], route[index]
-        if flown[index] then
+        local from, to, ride = route[index - 1], route[index], ridden[index]
+        if ride then
             local boarding = waypoints[#waypoints]
             if boarding.travelLink then
                 boarding.travelLink.to = trip.ids[to]
             else
-                boarding.travelLink = { type = "flight", from = trip.ids[from], to = trip.ids[to] }
+                boarding.travelLink = { type = ride.transport and "transport" or "flight", from = trip.ids[from], to = trip.ids[to], transport = ride.transport }
             end
-            local targets, best = trip.links[from], huge
-            for link = 1, #targets, 2 do
-                if targets[link] == to then
-                    best = min(best, targets[link + 1])
-                end
-            end
-            seconds = seconds + best
+            seconds = seconds + ride.seconds
         else
             local record = pathRecords[trip.walks[from * (trip.count + 3) + to].path]
             for point = 1, #record.waypoints do
@@ -6351,8 +6502,8 @@ function Surface.JoinTravelRoute(trip, route, flown)
     return CreatePathHandle(waypoints, seconds, deepWaterSeconds)
 end
 
---- Find a route on foot, or with the flights the caller allows.
---- With flights, the fastest route is sought in a small graph of flights and walks. A walk starts with a lower bound, and is searched only
+--- Find a route on foot, or with the flights and transports the caller allows.
+--- With these, the fastest route is sought in a small graph of travel links and walks. A walk starts with a lower bound, and is searched only
 --- once a fastest route uses it, until one has none left to search.
 --- @param search function FindPathCore.
 --- @param origin LibNavMesh.WorldPosition Route origin.
@@ -6364,12 +6515,18 @@ end
 --- @return LibNavMesh.FindPathErrorCode? errorCode Stable failure code.
 --- @return string? message Diagnostic failure message.
 function Surface.FindRoute(search, origin, destination, options, sliced, reportProgress)
-    local trip ---@type LibNavMesh.TravelSearch?
-    if type(options) == "table" and options.flightPoints ~= nil then
-        if type(options.flightPoints) ~= "table" then
+    local trip, errorCode, message ---@type LibNavMesh.TravelSearch?, LibNavMesh.FindPathErrorCode?, string?
+    if type(options) == "table" and (options.flightPoints ~= nil or options.faction ~= nil) then
+        if options.flightPoints ~= nil and type(options.flightPoints) ~= "table" then
             return nil, "INVALID_ARGUMENT", "flightPoints must be a table with TaxiNodes IDs as keys"
+        elseif options.faction ~= nil and options.faction ~= "Alliance" and options.faction ~= "Horde"
+            and not (LibNavMesh.DEBUG and options.faction == "All") then
+            return nil, "INVALID_ARGUMENT", "faction must be \"Alliance\" or \"Horde\""
         end
-        trip = Surface.StartTravelSearch(origin, destination, options, sliced, reportProgress)
+        trip, errorCode, message = Surface.StartTravelSearch(origin, destination, options, sliced, reportProgress)
+        if errorCode then
+            return nil, errorCode, message
+        end
     end
     if not trip then
         return search(origin, destination, options, sliced, reportProgress)
@@ -6377,9 +6534,9 @@ function Surface.FindRoute(search, origin, destination, options, sliced, reportP
 
     local costs, walks, positions, floors, stride = trip.costs, trip.walks, trip.positions, trip.floors, trip.count + 3
     while true do
-        local route, flown = Surface.SolveTravelSearch(trip)
+        local route, ridden = Surface.SolveTravelSearch(trip)
         if not route then
-            return nil, "NO_PATH", "no permitted route connects the endpoints, on foot or by flight"
+            return nil, "NO_PATH", "no permitted route connects the endpoints, on foot or by travel links"
         end
 
         -- Rule walks out before any is searched: one that does not exist would waste the searches of the others.
@@ -6387,8 +6544,9 @@ function Surface.FindRoute(search, origin, destination, options, sliced, reportP
         for index = 2, #route do
             local from, to = route[index - 1], route[index]
             local key = from * stride + to
-            if not flown[index] and not walks[key] and Surface.IsNodeWalkRuledOut(trip, from, to) then
+            if not ridden[index] and not walks[key] and Surface.IsNodeWalkRuledOut(trip, from, to) then
                 costs[key], settled = huge, false
+                Surface.RuleOutEndpointWalks(trip, from, to)
             end
         end
 
@@ -6397,12 +6555,12 @@ function Surface.FindRoute(search, origin, destination, options, sliced, reportP
             for index = 2, settled and #route or 0 do
                 local from, to = route[index - 1], route[index]
                 local key = from * stride + to
-                if not flown[index] and refining == 0 and not walks[key] then
+                if not ridden[index] and refining == 0 and not walks[key] then
                     local walk = search(positions[from], positions[to], trip.options, sliced, reportProgress, floors[from], floors[to], trip)
                     walks[key], costs[key] = walk, walk and walk.cost or huge
                     settled = false
                     break
-                elseif not flown[index] and refining == 1 and not walks[key].path then
+                elseif not ridden[index] and refining == 1 and not walks[key].path then
                     walks[key].path = walks[key].Refine()
                     if not walks[key].path then
                         walks[key], costs[key] = nil, huge
@@ -6413,7 +6571,7 @@ function Surface.FindRoute(search, origin, destination, options, sliced, reportP
             end
         end
         if settled then
-            return Surface.JoinTravelRoute(trip, route, flown)
+            return Surface.JoinTravelRoute(trip, route, ridden)
         end
     end
 end
@@ -6422,7 +6580,7 @@ end
 -- Public path API
 ------------------------------------------------------------------------------------------------------------------------
 
---- Find a terrain route across the compiled tiles of one map, in a single call.
+--- Find a route across the compiled tiles of a map, or of several that transports join, in a single call.
 --- Long routes can exceed the client's script time limit; prefer FindPathAsync for them.
 --- @param origin LibNavMesh.WorldPosition Route origin.
 --- @param destination LibNavMesh.WorldPosition Route destination.
@@ -6565,7 +6723,7 @@ if LibNavMesh.DEBUG then
     --- @field waypoints LibNavMesh.WorldPosition[] Waypoints in insertion order.
     --- @field closed boolean Whether further waypoints are rejected.
     --- @field mode "async"|"sync" Debug routing mode.
-    --- @field options LibNavMesh.PathOptions? Options of its searches, with the flight points it may use.
+    --- @field options LibNavMesh.PathOptions? Options of its searches, with the flight points it may use and the faction.
     --- @field display LibNavMesh.PathDisplayHandle? Overlay of the routed legs.
     --- @field route LibNavMesh.Waypoints? Last successfully displayed route.
     --- @field refreshToken integer? Identifies the latest routing request so stale results are dropped.
@@ -6621,7 +6779,13 @@ if LibNavMesh.DEBUG then
                     debugPath.id, #waypoints - 1, #route, routeLength, routeSeconds, DebugProfileStop() - startedAt))
                 for _, waypoint in ipairs(route) do
                     if waypoint.travelLink then
-                        print(format("LibNavMesh path %d: flies from flight point %d to %d.", debugPath.id, waypoint.travelLink.from, waypoint.travelLink.to))
+                        local link = waypoint.travelLink --[[@as LibNavMesh.TravelLink]]
+                        if link.type == "flight" then
+                            print(format("LibNavMesh path %d: flies from flight point %d to %d.", debugPath.id, link.from, link.to))
+                        else
+                            print(format("LibNavMesh path %d: takes transport %d from stop %d to %d, boarding on map %d at %.1f, %.1f.", debugPath.id, link.transport, link.from,
+                                link.to, waypoint.mapID, waypoint.worldX, waypoint.worldY))
+                        end
                     end
                 end
                 if deepWaterSeconds > 0 then
@@ -6652,7 +6816,7 @@ if LibNavMesh.DEBUG then
                 for index = 2, #legWaypoints do
                     local previous, waypoint = route[#route], legWaypoints[index]
                     local deltaX, deltaY = waypoint.worldX - previous.worldX, waypoint.worldY - previous.worldY
-                    routeLength = routeLength + sqrt(deltaX * deltaX + deltaY * deltaY)
+                    routeLength = routeLength + (waypoint.mapID == previous.mapID and sqrt(deltaX * deltaX + deltaY * deltaY) or 0)
                     route[#route + 1] = waypoint
                 end
                 RouteLeg(leg + 1)
@@ -6701,9 +6865,9 @@ if LibNavMesh.DEBUG then
         if keyword == "" or ((keyword == "all" or keyword == "none") and arguments[first + 1]) then
             return nil, 0
         elseif keyword == "all" then
-            for _, flights in pairs(mapFlights) do
-                for index = 1, #flights.flightPoints, FLIGHT.POINT_FIELDS do
-                    flightPoints[flights.flightPoints[index]], count = true, count + 1
+            for _, travelLinks in pairs(mapTravelLinks) do
+                for index = 1, #travelLinks.flightPoints, FLIGHT.POINT_FIELDS do
+                    flightPoints[travelLinks.flightPoints[index]], count = true, count + 1
                 end
             end
         elseif keyword ~= "none" then
@@ -6783,11 +6947,6 @@ if LibNavMesh.DEBUG then
             end
 
             local waypoint = { mapID = mapID, worldX = worldPosition.x, worldY = worldPosition.y }
-            if #debugPath.waypoints > 0 and debugPath.waypoints[1].mapID ~= mapID then
-                print(format("LibNavMesh path: waypoint is on map %d but path %d is on map %d; cross-map paths are not supported.", mapID, debugPath.id, debugPath.waypoints[1].mapID))
-                return
-            end
-
             debugPath.waypoints[#debugPath.waypoints + 1] = waypoint
             print(format("LibNavMesh path %d: waypoint %d = map %d worldX=%.3f worldY=%.3f tile=adt_%d_%d",
                 debugPath.id, #debugPath.waypoints, mapID, waypoint.worldX, waypoint.worldY,
@@ -6814,8 +6973,19 @@ if LibNavMesh.DEBUG then
             end
             local debugPath = ResolveDebugPath()
             if debugPath then
-                debugPath.options = count > 0 and { flightPoints = flightPoints } or nil
+                debugPath.options = { flightPoints = count > 0 and flightPoints or nil, faction = debugPath.options and debugPath.options.faction }
                 print(format("LibNavMesh path %d: %d flight points apply to the next routing.", debugPath.id, count))
+            end
+        elseif action == "faction" then
+            local faction = TRANSPORT.DEBUG_FACTIONS[lower(arguments[2] or "")]
+            if not faction or #arguments ~= 2 then
+                print("Usage: /libnavmesh path faction <alliance|horde|all|none>  (all takes both factions' transports)")
+                return
+            end
+            local debugPath = ResolveDebugPath()
+            if debugPath then
+                debugPath.options = { flightPoints = debugPath.options and debugPath.options.flightPoints, faction = faction ~= "none" and faction or nil }
+                print(format("LibNavMesh path %d: transports for %s apply to the next routing.", debugPath.id, faction))
             end
         elseif action == "remove" then
             local debugPath = currentDebugPath
@@ -6889,7 +7059,7 @@ if LibNavMesh.DEBUG then
                 print("LibNavMesh path: no paths.")
             end
         else
-            print("Usage: /libnavmesh path new | mode <async|sync> | flights <all|none|nodeID ...> | add [uiMapId] [x] [y] | remove [index]"
+            print("Usage: /libnavmesh path new | mode <async|sync> | flights <all|none|nodeID ...> | faction <alliance|horde|all|none> | add [uiMapId] [x] [y] | remove [index]"
                 .. " | close [id] | select [id] | delete [id] | dump [id] | list")
         end
     end
@@ -6901,13 +7071,16 @@ if LibNavMesh.DEBUG then
         -- Fixed speeds, so that a mount or a buff changes neither the route nor the work.
         GROUND_SPEED = TRAVEL.GROUND_SPEED,
         SWIM_SPEED = TRAVEL.SWIM_SPEED,
-        -- Routes by ID: map ID, then worldX and worldY of the origin and the destination. The first three are those of tools/benchmarks/measure.lua.
+        -- Routes by ID: map ID, then worldX and worldY of the origin and the destination, then the destination's map ID when it is another.
+        -- The first three are those of tools/benchmarks/measure.lua.
         ROUTES = {
             { name = "stormwind-blackrock", 0, -9143.166, 376.158, -7802.323, -1133.700 },
             { name = "stratholme-thandol", 0, 3278.867, -3379.094, -2238.133, -2454.267 },
             { name = "plaguelands-stranglethorn", 0, 3278.867, -3379.094, -14244.513, 325.602 },
             { name = "goldshire-westfall", 0, -9460, 60, -10500, 1040 }, -- Walking stays the fastest with every flight point.
             { name = "no-route", 0, -1753.6027, 1370.6037, -7128.0925, 608.6588 }, -- Without a route even with every flight point.
+            { name = "stormwind-diremaul", 0, -8878.693, 667.679, -4349.733, 1334.217, 1, faction = "Alliance" }, -- Between maps, always with transports.
+            { name = "undercity-gromgol", 0, 1885.400, 236.227, -12389.697, 153.305, faction = "Horde" }, -- A zeppelin within one map, always with transports.
         },
     }
     local benchmarkTicker --- @type FunctionContainer? Ticker of the running benchmark.
@@ -6924,17 +7097,23 @@ if LibNavMesh.DEBUG then
     --- @param routeIDs integer[] Routes in the order to run them.
     --- @param flightPoints table<integer, boolean> Flight points the routes may fly between.
     --- @param flightPointCount integer
-    local function RunBenchmark(routeIDs, flightPoints, flightPointCount)
+    --- @param faction string? Faction whose transports the routes may take; a route with a faction of its own keeps it, except for "All".
+    local function RunBenchmark(routeIDs, flightPoints, flightPointCount, faction)
         StopBenchmark()
-        print(format("LibNavMesh benchmark: %d routes, %d calls each, %d flight points. /libnavmesh benchmark stop cancels.",
-            #routeIDs, BENCHMARK.RUNS, flightPointCount))
+        print(format("LibNavMesh benchmark: %d routes, %d calls each, %d flight points, transports for %s. /libnavmesh benchmark stop cancels.",
+            #routeIDs, BENCHMARK.RUNS, flightPointCount, faction or "none"))
         local position, times, benchmarkStartedAt = 1, {}, DebugProfileStop()
         benchmarkTicker = NewTicker(BENCHMARK.INTERVAL, function()
             local routeID = routeIDs[position]
             local route = BENCHMARK.ROUTES[routeID]
             local origin = { mapID = route[1], worldX = route[2], worldY = route[3] }
-            local destination = { mapID = route[1], worldX = route[4], worldY = route[5] }
-            local options = { groundSpeed = BENCHMARK.GROUND_SPEED, swimSpeed = BENCHMARK.SWIM_SPEED, flightPoints = flightPoints }
+            local destination = { mapID = route[6] or route[1], worldX = route[4], worldY = route[5] }
+            local options = {
+                groundSpeed = BENCHMARK.GROUND_SPEED,
+                swimSpeed = BENCHMARK.SWIM_SPEED,
+                flightPoints = flightPoints,
+                faction = faction ~= "All" and route.faction or faction,
+            }
             local startedAt = DebugProfileStop()
             local path, errorCode = LibNavMesh.FindPath(origin, destination, options)
             times[#times + 1] = DebugProfileStop() - startedAt
@@ -6946,11 +7125,14 @@ if LibNavMesh.DEBUG then
             local middle = BENCHMARK.RUNS / 2
             local outcome = tostring(errorCode)
             if path then
-                local waypoints, flown = assert(LibNavMesh.GetPathWaypoints(path)), 0
+                local waypoints, links = assert(LibNavMesh.GetPathWaypoints(path)), { flight = 0, transport = 0 }
                 for _, waypoint in ipairs(waypoints) do
-                    flown = flown + (waypoint.travelLink and 1 or 0)
+                    local link = waypoint.travelLink
+                    if link then
+                        links[link.type] = links[link.type] + 1
+                    end
                 end
-                outcome = format("%d points, %d flights, %.1f s of travel", #waypoints, flown, (LibNavMesh.GetPathTime(path)))
+                outcome = format("%d points, %d flights, %d transports, %.1f s of travel", #waypoints, links.flight, links.transport, (LibNavMesh.GetPathTime(path)))
             end
             print(format("LibNavMesh benchmark %d %s: median %.1f ms, slowest %.1f ms; %s", routeID, route.name,
                 (times[middle] + times[middle + 1]) / 2, times[BENCHMARK.RUNS], outcome))
@@ -6978,6 +7160,14 @@ if LibNavMesh.DEBUG then
                 routeIDs[#routeIDs + 1] = routeID
             end
         end
+        local faction --- @type string?
+        if #arguments > 2 and lower(arguments[#arguments - 1]) == "faction" then
+            faction = TRANSPORT.DEBUG_FACTIONS[lower(tremove(arguments))]
+            tremove(arguments)
+            if not faction then
+                routeIDs = {}
+            end
+        end
         local flightPoints, count = {}, 0 --- @type table<integer, boolean>?, integer
         if arguments[2] then
             flightPoints, count = nil, 0
@@ -6986,13 +7176,13 @@ if LibNavMesh.DEBUG then
             end
         end
         if #routeIDs == 0 or not flightPoints then
-            print("Usage: /libnavmesh benchmark <route|all> [flights <all|none|nodeID ...>] | stop")
+            print("Usage: /libnavmesh benchmark <route|all> [flights <all|none|nodeID ...>] [faction <alliance|horde|all|none>] | stop")
             for routeID, route in ipairs(BENCHMARK.ROUTES) do
                 print(format("  route %d: %s", routeID, route.name))
             end
             return
         end
-        RunBenchmark(routeIDs, flightPoints, count)
+        RunBenchmark(routeIDs, flightPoints, count, faction ~= "none" and faction or nil)
     end
 
     -- Movement measurement (see docs/PLAYER_MOVEMENT.md#swimming)

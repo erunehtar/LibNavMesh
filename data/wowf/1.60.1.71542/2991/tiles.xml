@@ -29,4 +29,5 @@
 	<Script file="tile_31_26.lua" />
 	<Script file="tile_31_27.lua" />
 	<Script file="tile_31_28.lua" />
+	<Script file="travel_links.lua" />
 </Ui>

@@ -53,10 +53,10 @@ tools\lua51\bin\lua51.exe tools\benchmarks\quality.lua compare before.txt after.
 **In game**, with debugging enabled locally:
 
 ```text
-/libnavmesh benchmark <route|all> [flights <all|none|nodeID ...>]
+/libnavmesh benchmark <route|all> [flights <all|none|nodeID ...>] [faction <alliance|horde|all|none>]
 ```
 
-It times 12 synchronous searches per route, one per frame, and prints per route the median, the slowest and the route found, or its failure, then the total time of the run. The [route IDs](#benchmark-routes) are fixed, and so are the speeds, 7 yd/s on the ground and 4.72 yd/s swimming, so a mount or buff changes nothing. The flight points apply to every route of the call; without them, routes only walk. `/libnavmesh benchmark` lists the routes, and `/libnavmesh benchmark stop` cancels. Reload before each comparison so no warm caches carry over. The client stutters while it runs, since each search holds up its frame, and a long search can hit the script time limit.
+It times 12 synchronous searches per route, one per frame, and prints per route the median, the slowest and the route found, or its failure, then the total time of the run. The [route IDs](#benchmark-routes) are fixed, and so are the speeds, 7 yd/s on the ground and 4.72 yd/s swimming, so a mount or buff changes nothing. The flight points and the faction apply to every route of the call; without them, routes only walk, but for routes 6 and 7, which always use transports. Those two keep their own faction, except with `faction all`, which allows both factions' transports on every route: no player can use them all, so it is only for measuring the most a query can cost. `/libnavmesh benchmark` lists the routes, and `/libnavmesh benchmark stop` cancels. Reload before each comparison so no warm caches carry over. The client stutters while it runs, since each search holds up its frame, and a long search can hit the script time limit.
 
 Figures for stormwind-blackrock from the macro in [In-Game Reference](BENCHMARKS.md#in-game-reference-2026-12-18) are for a destination about 150 yd earlier, -7952.633, -1139.558, and do not compare with this command's.
 
@@ -71,6 +71,8 @@ Figures for stormwind-blackrock from the macro in [In-Game Reference](BENCHMARKS
 | 3 | plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | very long | North of Eastern Plaguelands to the south of Stranglethorn Vale, through Dun Algaz; tiles `adt_38_25` to `adt_31_58`. |
 | 4 | goldshire-westfall | -9460, 60 | -10500, 1040 | medium | In game only. Walking is the fastest even with every flight point, so it shows what allowing flights costs. |
 | 5 | no-route | -1753.603, 1370.604 | -7128.093, 608.659 | none | In game only. No route even with every flight point; with flights, it shows what ruling out every walk costs. |
+| 6 | stormwind-diremaul | -8878.693, 667.679 | -4349.733, 1334.217 on Kalimdor | very long | In game only. Stormwind to Dire Maul (Feralas), between maps, always with the Alliance's transports. With every flight point it flies to Booty Bay, takes the boat to Ratchet and flies on. |
+| 7 | undercity-gromgol | 1885.400, 236.227 | -12389.697, 153.305 | very long | In game only. Tirisfal Glades to Grom'gol, within one map, always with the Horde's transports: it takes the zeppelin. |
 
 ## Tried and Rejected
 

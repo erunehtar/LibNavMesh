@@ -443,3 +443,45 @@ With every flight point of both factions, against walking with the same version.
 - **Allocation is higher on two of the three long routes,** by 0.41 and 2.52 MiB, for the ground explored around the flight points; on the longest it falls by 6.38 MiB.
 - **A query without a route costs more:** 62% on the desktop and 60% in game, 14 ms, to rule out every walk to and from the flight points. Comparing the hubs in one direction only, and searching walks before the others of their route were ruled out, took 399 ms in game and 25.75 MiB.
 - **Footprint and disk grow slightly:** by at most 0.1 MiB per map in memory and by 24 KiB on disk in total.
+
+## Boats, Zeppelins and Skyboats (2026-12-24)
+
+A query may use the [transports](WORLD_FEATURES.md#transport-links) of the faction its caller names, within a map and between maps, from the stops now in each map's `travel_links.lua`, formerly `flights.lua`. When a walk from the origin or to the destination is ruled out, the search also checks all the others at that end at once. The figures before are those of the version with flights only. Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds. In game, each time is the median of 12 synchronous calls of `/libnavmesh benchmark`.
+
+Without a faction, a query costs the same as before, or less when it finds no route:
+
+| Axis | Before | Transports | Before in game | Transports in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 69 points | 118 ms, 3.84 MiB | 118 ms, 3.84 MiB | 215 ms | 214 ms |
+| stratholme-thandol, 164 points | 152 ms, 4.38 MiB | 152 ms, 4.38 MiB | 278 ms | 279 ms |
+| plaguelands-stranglethorn, 390 points | 502 ms, 14.30 MiB | 500 ms, 14.30 MiB | 913 ms | 915 ms |
+| goldshire-westfall, 22 points | 65 ms, 3.70 MiB | 65 ms, 3.70 MiB | 116 ms | 118 ms |
+| no-route | 13 ms, 1.51 MiB | 13 ms, 1.51 MiB | 24 ms | 24 ms |
+| no-route, all flights | 21 ms, 1.88 MiB | 15 ms, 1.69 MiB | 39 ms | 30 ms |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 88.2 / 97.1 / 4.9 MiB | 88.3 / 97.1 / 5.0 MiB | 190 MiB, all three | 190 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 37.9 / 42.3 / 1.9 MiB | 37.9 / 42.3 / 1.9 MiB | | |
+| Disk, all data | 82.09 MiB | 82.10 MiB | | |
+
+With every flight point of both factions, without and with transports. `faction all` allows both factions' transports, more than any player can use:
+
+| Route | Flights | Flights, Alliance / Horde | Flights in game | Flights, `faction all` in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock | 78 ms, 4.27 MiB | 79 / 79 ms, 4.49 / 4.49 MiB | 149 ms (slowest 159) | 151 ms (slowest 165) |
+| stratholme-thandol | 80 ms, 6.92 MiB | 81 / 82 ms, 7.13 / 7.11 MiB | 147 ms (slowest 158) | 148 ms (slowest 162) |
+| plaguelands-stranglethorn | 121 ms, 7.95 MiB | 123 / 121 ms, 8.23 / 8.25 MiB | 222 ms (slowest 230) | 227 ms (slowest 233) |
+| goldshire-westfall | 66 ms, 3.81 MiB | 66 / 66 ms, 3.96 / 3.95 MiB | 119 ms (slowest 132) | 120 ms (slowest 133) |
+| no-route | 15 ms, 1.69 MiB | 19 / 19 ms, 1.97 / 1.95 MiB | 30 ms (slowest 41) | 38 ms (slowest 55) |
+
+Routes that ride, each with its own faction:
+
+| Route | Walking and transports | With all flights | Without flights in game | With all flights in game | Travel time |
+| --- | --- | --- | --- | --- | --- |
+| stormwind-diremaul, between maps | 300 ms, 8.05 MiB | 177 ms, 9.80 MiB | 562 ms (slowest 597) | 334 ms (slowest 346) | 2,196 s with 3 transports; 1,183 s with 2 flights and 1 transport |
+| undercity-gromgol, within a map | 74 ms, 4.23 MiB | 75 ms, 4.47 MiB | 138 ms (slowest 156) | 143 ms (slowest 159) | 400 s with 1 transport |
+
+- **Walking routes are unchanged:** all 12,770 routes of `quality.lua` are byte-identical.
+- **Allowing transports that do not help costs little:** at most 2 ms on the desktop and 6 ms in game on the routes that exist, and 0.14 to 0.30 MiB per query.
+- **Transports can make long searches faster:** without flights, plaguelands-stranglethorn takes the zeppelin from the Undercity to Grom'gol with `faction all`, in 389 ms in game instead of 915 ms, and its travel time falls from 3,073 s to 1,341 s.
+- **A query without a route costs 24% less in game with flights,** 30 ms instead of 39 ms, and 35 to 36 ms with the transports of one faction. Ruling out one walk per solving of the small graph took 95 to 107 ms with them, since they grow that graph from 34 to 83 or 88 nodes. On 360 random queries with transports, within and between the three maps, checking the walks at once changed no route.
+- **Footprint and disk grow slightly:** by at most 0.1 MiB per map in memory and by 10 KiB on disk in total. All 1,754 tiles are byte-identical.
+- **Compile time** of the three maps is 6:03 instead of 6:04, from one run each. Map 2991, which had no travel link file before, takes 26.7 s instead of 22.7 s; Azeroth and Kalimdor take no longer.

@@ -6,7 +6,7 @@ How the compiled data models the parts of the world beyond bare terrain: placed 
 
 1. **Walkable surfaces**: done.
 2. **Costs in time, and liquids**: done.
-3. **[Travel links](#step-3-travel-links)**: flight links first, then transport links, teleport links and the hearthstone link. The flight data is compiled; the search does not use it yet.
+3. **[Travel links](#step-3-travel-links)**: flight links and transport links are done; teleport links and the hearthstone link are planned.
 
 [Jumps and drops](#jumps-and-drops) are not numbered: they build on steps 1 and 2 and come after step 3.
 
@@ -167,13 +167,13 @@ Each `TaxiPath` row between two flight points of a map is a flight link.
 - **Cost** is the flight time alone. Players often prefer a flight to a shorter walk, so nothing is added to discourage one.
 - **Left out:** the four flights to and from Alterac Valley, which cross maps, and the second of two identical rows from Plaguewood Tower to Northpass Tower.
 
-**Data.** One generated file per map, [`flights.lua`](NAVMESH_COMPILER.md#flights), since no flight joins the two continents: per flight point its ID, position, floor and landmark times; per flight its two IDs and its length, so that the speed stays a constant of the library; and the walking time between every two flight points, as a lower bound. Azeroth has 131 flights between 34 flight points and Kalimdor 160 between 37.
+**Data.** One generated file per map, [`travel_links.lua`](NAVMESH_COMPILER.md#travel-links), since no flight joins the two continents: per flight point its ID, position, floor and landmark times; per flight its two IDs and its length, so that the speed stays a constant of the library; and the walking time between every two flight points, as a lower bound. Azeroth has 131 flights between 34 flight points and Kalimdor 160 between 37.
 
 **Route.** Waypoints stay a flat list. The waypoint at the boarding point has `travelLink = { type = "flight", from = nodeID, to = nodeID }`, and the next waypoint is the arrival point. The map shows a flight as a straight line in a color of its own, since its real curve would need the route's points in memory. Flights taken one after another become one travel link, from the first flight point to the last, since the game flies them as one.
 
 ### Travel Link Search
 
-The nodes of the small graph are the origin, the destination and the ends of the usable travel links. Its edges are the travel links, whose times are known, and the walks between nodes, which start as lower bounds: from [landmarks](PATH_SEARCH.md#landmarks) and the straight line for a walk from the origin or to the destination, and from the stored times between flight points, scaled to the query's speeds as landmark times are.
+The nodes of the small graph are the origin, the destination and the ends of the usable travel links, on every map that a transport may lead to; without transports, only on the map of the query. Its edges are the travel links, whose times are known, and the walks between nodes, which start as lower bounds: from [landmarks](PATH_SEARCH.md#landmarks) and the straight line for a walk from the origin or to the destination, and from the stored times between flight points, scaled to the query's speeds as landmark times are.
 
 1. Find the fastest route through the small graph.
 2. If one of its walks is still a lower bound, run the cluster search for that walk, put its cost in the graph and go back to 1. A walk without a route is removed.
@@ -181,28 +181,59 @@ The nodes of the small graph are the origin, the destination and the ends of the
 
 A landmark bound holds only for a walk that leaves its cluster, so two nodes in one cluster use the straight line. Endpoints with other floors under them use it too.
 
-A walk leads to a flight or to the destination, never to another walk. Two walks are no faster than the one between their ends, but by the rounding of costs could seem so, and the route would then pass a flight point for no reason.
+A walk leads to a travel link or to the destination, never to another walk. Two walks are no faster than the one between their ends, but by the rounding of costs could seem so, and the route would then pass a flight point for no reason.
 
-The walks of a query share one search context, and each endpoint is located and flooded once. Walks to and from a flight point on a layer piece start on its stored floor.
+The walks of a query on one map share a search context, and each endpoint is located and flooded once. Walks to and from a flight point on a layer piece start on its stored floor.
 
-**Walks that do not exist** are ruled out by the [hubs](PATH_SEARCH.md#reachability-hubs) where possible: a walk between two clusters leaves by an entrance that reaches every hub the arrival entrance reaches, and every hub that reaches the first reaches the second. The search looks for such a pair among the entrances around both ends, or, at an end already flooded, only those its flood reached. It checks every walk of a route this way before it searches any of them, so a walk that does not exist needs no flood at its flight point, the largest cost of a walk that fails, and wastes no search of the route's other walks.
+**Walks that do not exist** are ruled out by the [hubs](PATH_SEARCH.md#reachability-hubs) where possible: a walk between two clusters leaves by an entrance that reaches every hub the arrival entrance reaches, and every hub that reaches the first reaches the second. The search looks for such a pair among the entrances around both ends, or, at an end already flooded, only those its flood reached. It checks every walk of a route this way before it searches any of them, so a walk that does not exist needs no flood at its flight point, the largest cost of a walk that fails, and wastes no search of the route's other walks. Once it rules out a walk from the origin or to the destination, it checks all the others at that end too: ruling out one per solving of the small graph made the solving the largest cost of a query without a route.
 
 Checked on the desktop with 64 random long queries per map, each with half or all of one faction's flight points, at 7 and at 14 yd/s:
 
 - **Correctness:** every fourth query was also searched with every walk exact, and gave the same time. No walk was faster than its lower bound, no walk that the hubs ruled out exists, and no route was slower than walking by more than 0.5 s.
 - **Walking searches:** 2 in the median, at most 4 for 90% of the queries with a route, and at most 12. A short query, about 265 yd, needed only the plain walking search.
 - **Work:** over the queries with a route, 29 to 51% fewer Lua instructions in total than without flights, as two short walks often replace one long one. Single long queries took up to 2.6 times as many.
-- **No route:** the hubs rule out most walks. The no-route [benchmark route](PATH_SEARCH_OPTIMIZATION.md#benchmark-routes) with every flight point runs no walking search, for 1.9 times the instructions of the walking query that fails, where checking only which hubs reach each end took 17 times. Over 96 long queries per map, one without a route takes at most 2.8 M instructions, instead of 23.6 M.
+- **No route:** the hubs rule out most walks. The no-route [benchmark route](PATH_SEARCH_OPTIMIZATION.md#benchmark-routes) with every flight point runs no walking search, for 1.2 times the instructions of the walking query that fails, and 1.5 to 1.6 times with the transports of a faction, where ruling out one walk per solving took 1.9 and 5.5 to 6.3 times. Over 96 long queries per map, one without a route takes at most 2.8 M instructions, instead of 23.6 M.
 
 **Thunder Bluff** can be reached only by flight, since its lifts are not modeled. Its flight point accordingly has no stored walk to it, which accounts for every missing pair in `walkTimes`.
 
-Transport, teleport and hearthstone links fit the same graph as more edges, also between maps, since each walk stays on one map.
+Teleport and hearthstone links fit the same graph as more edges.
 
-### Transport and Teleport Links
+### Transport Links
 
-Transport links can come from the same tables: the boat and zeppelin routes are `TaxiPath` rows too, and the nodes where they stop have a `Delay`, 30 or 60 s. Some routes run between maps. A stop is the position of the vehicle, not where players board, and the tables checked do not show which routes are in service.
+Boats, zeppelins and skyboats run in loops between docks. Their routes are in the same tables as flights: a route is a list of `TaxiPathNode` points, some of which change maps, and the vehicle stops at the points with a `Delay`, for that many seconds.
 
-Teleport links come later because the client tables give only their entrance. An `AreaTrigger` row holds the position and size of the area that teleports, but no destination: its `AreaTriggerActionSetID` leads to a table with only an ID and flags. Every table that could be exported was searched for the two triggers of the portal between Rut'theran Village (542) and Darnassus (527), and none links a trigger to its exit or marks it as a teleport; the `Waypoint` tables, which might have, are empty. The hotfix cache has nothing either. Search again only if the game build changes. The exits would have to be recorded in game.
+- **Travel time** is the length of the curve through the route's points from one stop to the next, at 30 yd/s, plus 30 s for speeding up after one stop and slowing down before the next. The first and last points of the route, and the two on either side of a map change, only shape the curve. The table holds no speeds or times, so these rules come from trips timed in game, from departure to docking: Zephras Isle to Mulgore took 154.8 s against 155.9 s by the rules, the way back 102 s against 103.3 s, and Ratchet to Booty Bay 107.2 s against 106.9 s. The vehicle keeps moving behind the loading screen, so its length does not count.
+- **Waiting** adds half of the loop's time, the average for a player who arrives at a random moment, since the library cannot know where the vehicle is. The wait for one trip can be anything from none to the whole loop.
+- **Staying aboard** past a stop adds the ride and the stop's delay, but no second wait. So every two stops of a route are joined by a link of their own.
+- **The caller names the faction:** `options.faction` is `"Alliance"` or `"Horde"`, the value that `UnitFactionGroup("player")` returns, and allows the transports of that faction and the neutral ones. Without it, a route uses none. Unlike flight points, transports need no discovery, so there is nothing else to choose.
+- **Which routes run, and for whom,** is in no client table, so the library lists it by `TaxiPath` ID. Everything else comes from the client tables.
+
+| `TaxiPath` | Stops | Faction |
+| --- | --- | --- |
+| 292 | Menethil Harbor, Theramore | Alliance |
+| 293 | Rut'theran Village, Auberdine | Alliance |
+| 303 | Feathermoon Stronghold, Forgotten Coast | Alliance |
+| 11167 | Menethil Harbor, Southshore, Auberdine, in this order | Alliance |
+| 11398 | Dalaran, Zephras Isle | Alliance |
+| 11616 | Auberdine, Stormwind | Alliance |
+| 285 | Orgrimmar, Grom'gol | Horde |
+| 301 | Undercity, Grom'gol | Horde |
+| 302 | Orgrimmar, Undercity | Horde |
+| 11457 | Skywatcher Plateau, Zephras Isle | Horde |
+| 241 | Ratchet, Booty Bay | Neutral |
+| 11391 | Steamwheedle Port, Powderfuse Port | Neutral |
+
+Path 295, from Menethil Harbor to Auberdine, is not in service, and path 436, at Naxxramas, has a single stop.
+
+- **Boarding points.** A stop is the position of the vehicle. Players board from a dock or platform beside it, level with its deck, so boarding never needs a jump. The compiler takes the nearest place a walk reaches, at most 20 yd away, on a floor from 20 yd below the vehicle's position to 8 yd above it, and never the water: docks lie about 6 yd above the position of a boat, up to 4 yd above that of a skyboat, and about 18 yd below that of a zeppelin.
+- **Between maps.** Origin and destination may be on different maps when a transport joins them. Each walk stays on its own map.
+- **Display.** A transport between Azeroth and Kalimdor is drawn as a straight line on a map that shows both, like a flight. Zephras Isle has no known place on the world map, so a route there is drawn up to one dock and from the other.
+
+The Deeprun Tram and elevators are not modeled.
+
+### Teleport Links
+
+Teleport links come later, because the client tables give only their entrance. An `AreaTrigger` row holds the position and size of the area that teleports, but no destination: its `AreaTriggerActionSetID` leads to a table with only an ID and flags. Every table that could be exported was searched for the two triggers of the portal between Rut'theran Village (542) and Darnassus (527), and none links a trigger to its exit or marks it as a teleport; the `Waypoint` tables, which might have, are empty. The hotfix cache has nothing either. Search again only if the game build changes. The exits would have to be recorded in game.
 
 ## Backlog
 

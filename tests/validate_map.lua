@@ -1,5 +1,5 @@
 -- Run validate_tile.lua on every generated tile of a map, split among one process per logical processor, and print the totals; then
--- check the map's flights, when it has any.
+-- check the map's travel links, when it has any.
 -- usage: lua tests\validate_map.lua <data-map-dir>
 local assert = assert
 local dofile = dofile
@@ -66,14 +66,14 @@ local text = summary and summary:gsub("%d+", function()
 end) or ""
 print(format("%s: %d of %d tiles passed: %s", mapDirectory, valid, #tiles, text))
 
---- Check a map's flights: that they register, that their flight points are in order of their IDs on tiles of the map, and that each
---- flight joins two of them.
---- @param path string Generated flights file.
+--- Check a map's travel links: that they register, that their flight points are in order of their IDs on tiles of the map, that each flight
+--- joins two of them, and that the stops of transports are on tiles of the map and in order.
+--- @param path string Generated travel link file.
 --- @return string summary
-local function ValidateFlights(path)
+local function ValidateTravelLinks(path)
     local library = support.loadLibrary()
     assert(loadfile(path))()
-    local _, data = next((support.upvalue(library.RegisterFlights, "mapFlights")))
+    local _, data = next((support.upvalue(library.RegisterTravelLinks, "mapTravelLinks")))
     local onMap = {}
     for _, tile in ipairs(tiles) do
         onMap[tile.tileY * 64 + tile.tileX] = true
@@ -89,16 +89,24 @@ local function ValidateFlights(path)
         local from, to, yards = data.flights[index], data.flights[index + 1], data.flights[index + 2]
         assert(known[from] and known[to] and from ~= to and yards > 0, "flight " .. from .. " to " .. to .. " is invalid")
     end
-    return format("%d flights between %d flight points passed", #data.flights / 3, #points / 4)
+    local stops, lastPath, lastNumber = data.transportStops, 0, 0
+    for index = 1, #stops, 8 do
+        local path, number, count, worldX, worldY = stops[index], stops[index + 1], stops[index + 2], stops[index + 3], stops[index + 4]
+        assert(path > lastPath or (path == lastPath and number > lastNumber), "stop " .. number .. " of transport " .. path .. " is out of order")
+        assert(number >= 1 and number <= count and stops[index + 6] > 0 and stops[index + 7] > 0, "stop " .. number .. " of transport " .. path .. " is invalid")
+        assert(onMap[floor(32 - worldY / support.TILE_SIZE) * 64 + floor(32 - worldX / support.TILE_SIZE)], "stop " .. number .. " of transport " .. path .. " is on no tile")
+        lastPath, lastNumber = path, number
+    end
+    return format("%d flights between %d flight points and %d transport stops passed", #data.flights / 3, #points / 4, #stops / 8)
 end
 
-local flightsPath = mapDirectory .. "/flights.lua"
-local flightsFile = open(flightsPath)
-local flightsValid = true
-if flightsFile then
-    flightsFile:close()
+local travelLinksPath = mapDirectory .. "/travel_links.lua"
+local travelLinksFile = open(travelLinksPath)
+local travelLinksValid = true
+if travelLinksFile then
+    travelLinksFile:close()
     local message
-    flightsValid, message = pcall(ValidateFlights, flightsPath)
-    print(flightsPath .. ": " .. (flightsValid and message or "invalid: " .. tostring(message)))
+    travelLinksValid, message = pcall(ValidateTravelLinks, travelLinksPath)
+    print(travelLinksPath .. ": " .. (travelLinksValid and message or "invalid: " .. tostring(message)))
 end
-exit(#failures == 0 and flightsValid and 0 or 1)
+exit(#failures == 0 and travelLinksValid and 0 or 1)

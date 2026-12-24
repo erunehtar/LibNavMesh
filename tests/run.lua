@@ -7,7 +7,7 @@ local suites = {
     "pathfinding.lua",
     "adaptive_mesh.lua",
     "debug_commands.lua",
-    "flights.lua",
+    "travel_links.lua",
 }
 
 local failed = 0

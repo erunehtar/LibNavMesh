@@ -71,7 +71,7 @@ The limit is for a single fall. The search does not add up the damage of several
 6. **Refine each hop.** A hop between two entrances follows the path the compiler stored for the edge the cluster search took, found among the entrance's edges by its target and cost. A hop from the origin or to the destination follows the tree of that endpoint's flood, unless it can be walked in a straight line on the ground, when the segment passes the walkability test used for smoothing and is no slower. A hop without a stored path, or whose stored path fails the segment test, is searched with A\* over portals, limited to its cluster.
 7. **Try the other floors.** If there is no route and other layer pieces lie under an endpoint, the query runs again on them, bottom up, and returns the first route found (see [Overlapping Floors](WORLD_FEATURES.md#overlapping-floors)).
 
-A query with flight points runs these steps once per walk it searches, and steps 6 and on only for the walks its route keeps; see [Travel Link Search](WORLD_FEATURES.md#travel-link-search).
+A query with flight points or transports runs these steps once per walk it searches, and steps 6 and on only for the walks its route keeps; see [Travel Link Search](WORLD_FEATURES.md#travel-link-search).
 
 A flat A\* over the whole portal graph serves maps without a cluster graph and hops that cannot be refined. It also gives the best portal route to compare the cluster search with, through `route.lua --flat`.
 
@@ -98,4 +98,4 @@ A query remembers the last walkable segment tested from each route point, with i
 
 ## Debug Commands
 
-With `LibNavMesh.DEBUG` set to `true` locally, `/libnavmesh path ...` builds, displays and prints routes through map waypoints, `/libnavmesh path flights <all|none|nodeID ...>` sets the flight points the selected route may fly between (`all` takes both factions'), `/libnavmesh benchmark` times the [benchmark routes](PATH_SEARCH_OPTIMIZATION.md#measuring), `/libnavmesh measure` records the player's movement (see [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#swimming)), and `/libnavmesh clear` removes every debug route. Each prints its usage.
+With `LibNavMesh.DEBUG` set to `true` locally, `/libnavmesh path ...` builds, displays and prints routes through map waypoints, `/libnavmesh path faction <alliance|horde|all|none>` sets the faction whose transports the selected route may take (`all` takes both factions', which only debugging allows), `/libnavmesh path flights <all|none|nodeID ...>` the flight points it may fly between (`all` takes both factions'), `/libnavmesh benchmark` times the [benchmark routes](PATH_SEARCH_OPTIMIZATION.md#measuring), `/libnavmesh measure` records the player's movement (see [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#swimming)), and `/libnavmesh clear` removes every debug route. Each prints its usage.

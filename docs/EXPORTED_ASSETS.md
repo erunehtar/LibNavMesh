@@ -160,7 +160,7 @@ wow.export-cli export --source local --local-path "<WoW installation root>" --pr
 ```
 
 - `wow.export-cli builds --source local --local-path "<WoW installation root>"` lists the installed products and versions, and `wow.export-cli maps` with the same options and `--product <product>` lists the maps. `--maps` takes map IDs, folder names or names. Add `--version <version>` to select one of several builds of a product.
-- The compiler needs `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo`, `CreatureModelData` and `LiquidType`, and for flight points and flights `TaxiNodes`, `TaxiPath` and `TaxiPathNode`, as CSV in the `enUS` locale. `--locale` also takes a comma-separated list or `all`, but must include `enUS`. The compiler does not read `LiquidMaterial` and `PlayerCondition`, which are for reference.
+- The compiler needs `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo`, `CreatureModelData` and `LiquidType`, and for flights and transports `TaxiNodes`, `TaxiPath` and `TaxiPathNode`, as CSV in the `enUS` locale. `--locale` also takes a comma-separated list or `all`, but must include `enUS`. The compiler does not read `LiquidMaterial` and `PlayerCondition`, which are for reference.
 - Keep the terrain defaults, which include collision meshes, liquids, placements, WMOs with their doodad sets, M2 models and terrain holes.
 - Add `--skip-existing` to continue an export that was stopped or had failures. `wow.export-cli --help` lists every option.
 

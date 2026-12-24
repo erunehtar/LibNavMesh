@@ -27,6 +27,33 @@ Work held for later, one section per item, written so it can be picked up withou
 
 ## Path search
 
+### Stormwind route swims the canal past a faster street route
+
+- **Area:** the cluster graph in [navmesh_compile.cpp](../tools/compiler/navmesh_compile.cpp) or the cluster search and hop refinement in [LibNavMesh.lua](../LibNavMesh.lua); the cause is not found yet.
+- **Goal:** the route from Stormwind's Trade District to its harbor stays on the streets when that is faster.
+- **Current behavior:** on map 0, from worldX -8829.835, worldY 626.555 to worldX -8648.57, worldY 1332.42, the route takes 157.7 s at 7 yd/s and swims 196 yd of canal. A search of the whole portal graph, without clusters, finds a dry street route of 142.6 s. At 14 yd/s the two take 99.7 s and 71.3 s. Benchmark route 6 (`stormwind-diremaul`) swims the canal too.
+- **Known so far:**
+  - The canals' water is right in the data: they are swum from wall to wall, except strips along the walls.
+  - The landmark bounds are not the cause: without them the routes take the same time.
+  - The loss shows near the harbor gate, in cluster 31502. The route to worldX -8656, worldY 890 takes 51.9 s, but the one to worldX -8660, worldY 905, 16 yd farther over continuous floor, takes 66.8 s, against 52.0 s in the whole portal graph.
+- **Suspects, not verified:** a missing or too slow edge between entrances, an entrance whose representative portal lies in the water (see [Move entrance crossings](#move-entrance-crossings-to-the-best-point-of-the-entrance)), or smoothing that picks the wrong way.
+- **Before starting:** do not test with swim speeds near zero: the compiler keeps only the edges that win at a few run-to-swim ratios, so such queries miss dry routes that exist.
+- **Next step:** compare the entrances and edge costs of the cluster route with the whole-graph route around cluster 31502.
+- **Done when:** the cause is known and fixed, the route stays dry in game, no `quality.lua` set gets slower routes that are not explained, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
+
+### Snap endpoints to building floors, not only terrain
+
+- **Area:** runtime, `LocateEndpoint` in [LibNavMesh.lua](../LibNavMesh.lua).
+- **Goal:** an endpoint slightly off a building's floor, bridge or dock moves onto it.
+- **Current behavior:** an endpoint on a floor uses that floor. When no floor holds it, the ring search considers only terrain triangles, not layer pieces (see [Query](PATH_SEARCH.md#query)). In a city built over culled terrain that finds nothing, or terrain on the wrong side of a wall. On map 0, worldX -8878.443, worldY 667.429 lies 0.35 yd off Stormwind's floor, and every route from it, walking or not, fails with `NO_PATH` and "no walkable terrain within 40 yd of the origin".
+- **Idea:** also offer the sample centers of the layer pieces in each ring's cells to `Consider`, and prefer terrain when both are about equally close.
+- **Risks:**
+  - Several floors can hold the nearest sample. The snap returns one leaf, while an endpoint on a floor also returns the others in `otherFloors`, so a snapped one needs them too.
+  - The nearest piece can be a roof or a ledge that nothing reaches, where the terrain a little farther works today.
+  - Reading the pieces of every cell in range makes the snap slower.
+- **Before starting:** settle how close counts as about equal, and count how many `quality.lua` endpoints would move.
+- **Done when:** tests cover a point just off a floor, one between a floor and terrain, and one under several floors; the Stormwind point gives a route in game; the messages and docs no longer say only terrain is searched; and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
+
 ### Funnel over stored hop corridors
 
 - **Area:** compiler, `clusterPaths` in [navmesh_compile.cpp](../tools/compiler/navmesh_compile.cpp); runtime, `SmoothPath`, `SmoothPass` and `Surface.PullTight` in [LibNavMesh.lua](../LibNavMesh.lua).

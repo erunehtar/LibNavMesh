@@ -4,7 +4,7 @@
 
 ## Build and Run
 
-In VS Code, run **Tasks: Run Task**, then **Compile exported terrain tiles**, and enter the product and version to compile. The task needs PowerShell 7 (`pwsh`), CMake and the Visual Studio 2022 C++ build tools. It runs `tools/compiler/compile_all_tiles.ps1`, which builds the compiler and compiles every `maps/<map>/adt_*.obj` of `export/<product>/<version>/` into `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`, and the flights of a map with flight masters into `flights.lua` beside its tiles.
+In VS Code, run **Tasks: Run Task**, then **Compile exported terrain tiles**, and enter the product and version to compile. The task needs PowerShell 7 (`pwsh`), CMake and the Visual Studio 2022 C++ build tools. It runs `tools/compiler/compile_all_tiles.ps1`, which builds the compiler and compiles every `maps/<map>/adt_*.obj` of `export/<product>/<version>/` into `data/<product>/<version>/<map>/tile_<Y>_<X>.lua`, and the flights and transport stops of a map into `travel_links.lua` beside its tiles.
 
 Only the selected build is compiled, and `data/tiles.xml` then includes only that build, because overlapping tiles of different builds cannot be registered together. Other builds in `export/` and `data/` are left untouched. The script also takes `-DataRoot <dir>`, to compile into another folder and compare it with `data/`. Map IDs come from `tools/compiler/map_ids.ps1`: 0 for `azeroth`, 1 for `kalimdor`, and the number itself for a folder named by one, as wow.export does when the client gives a map no directory name. Any other folder name fails; add its verified ID there. Exports with neither vertices nor faces are reported and skipped; malformed or unsupported geometry stops the task. Lua files that no current export represents are neither deleted nor included in the manifests.
 
@@ -23,7 +23,7 @@ navmesh_compile --map-input <map-dir> --map-output <data-map-dir> --map-id <id> 
 navmesh_compile --input <tile.obj> --debug <dir> [--report]
 ```
 
-- **The map form** compiles every `adt_<Y>_<X>.obj` in the directory on all cores, joins the tiles and traces the slides between them, floods [reachability](WORLD_FEATURES.md#unreachable-ground) over the map, culls what it leaves unreached, adds the cluster graph, and writes the map's [flights](#flights).
+- **The map form** compiles every `adt_<Y>_<X>.obj` in the directory on all cores, joins the tiles and traces the slides between them, floods [reachability](WORLD_FEATURES.md#unreachable-ground) over the map, culls what it leaves unreached, adds the cluster graph, and writes the map's [travel links](#travel-links).
 - **The tile form** inspects one tile: it prints its statistics and writes only debug output. It uses the placements of the tile and its eight neighbors and floods the tile alone, from open ground. It drops the layer pieces the flood leaves unreached but keeps all ground, since only the map form can tell whether ground is reachable.
 
 `--debug <dir>` writes, for every tile with a blocked sample, `blocked_<Y>_<X>.bin`: a text header line `LNMBLOCKED 1 <originX> <originZ> <step> <side>`, then one bit per raster sample, row-major by Z then X, least significant bit first, set where the terrain has no walkable floor at its level. The tile form also writes:
@@ -340,20 +340,22 @@ The count and the unit are the same in every tile of a map. An entrance is liste
 
 **Choosing the landmarks.** The compiler spreads 32 candidates over the map's largest hub, links and slides left out, each the entrance farthest by travel time from those before it. It then finds the times of up to 120 training routes, from 40 random entrances to two random ones each and to one 60 to 900 s away, and works out which candidates would save each entrance their searches expand. It keeps 8, one at a time, each the one that saves the largest share on top of those already kept, with every route counting the same. The random seed is fixed, so a map always compiles to the same data.
 
-### Flights
+### Travel Links
 
-`flights.lua` holds the flights within a map and what bounds the walks to and from its flight points, for the [travel link search](WORLD_FEATURES.md#travel-link-search). It calls `LibNavMesh.RegisterFlights` with `schemaVersion`, `sourceProduct`, `sourceBuild`, `mapID` and `encoding`, as a tile has them, and:
+`travel_links.lua` holds the flights within a map, the stops of transports on it, and what bounds the walks to and from both, for the [travel link search](WORLD_FEATURES.md#travel-link-search). It calls `LibNavMesh.RegisterTravelLinks` with `schemaVersion`, `sourceProduct`, `sourceBuild`, `mapID` and `encoding`, as a tile has them, and:
 
 | Field | Type | Stores |
 | --- | --- | --- |
 | `flightPoints` | 4 numbers per flight point, by ascending ID | `TaxiNodes` ID; worldX and worldY of the place where a walk to it ends; leaf key of the layer piece it is on, or 0 on the ground |
 | `flights` | 3 integers per flight | IDs of the flight points it leaves and reaches, and its length in yards along the points of `TaxiPathNode` |
+| `transportStops` | 8 numbers per stop, by path and place in the loop | `TaxiPath` ID; number of the stop in the loop, from 1; stops of the loop; worldX and worldY of the boarding point; its leaf key, as for flight points; yards to the next stop; seconds the vehicle waits there |
 | `timeUnit` | integer | Milliseconds per unit of the times below, the smallest in which the longest fits |
-| `landmarkTimes` | packed, 4 uint16 per flight point and [landmark](#landmark-times) | Bounds on walks to and from the flight point |
-| `walkTimes` | packed, 1 uint16 per ordered pair | Walking time from each flight point to each, row by row; 0 from one to itself |
+| `landmarkTimes` | packed, 4 uint16 per flight point, then per stop, and [landmark](#landmark-times) | Bounds on walks to and from it |
+| `walkTimes` | packed, 1 uint16 per ordered pair | Walking time from each flight point and stop to each, flight points first, row by row; 0 from one to itself |
 
 - **Flight points** are those with a flight. A walk ends at the center of the sample nearest to the flight master's position on the floor they stand on, among samples of a node the search reaches, at most 10 yd away; on the ground, samples on a cell's diagonal are passed over, as the runtime may put them in either triangle. A flight point without such a sample is reported and left out with its flights.
-- **`landmarkTimes`**, for a flight point `p` and a landmark `L`: the time from `L` to `p`; the time from `p`'s surroundings to `L` that a walk to `p` may count on; then, for walks that start at `p`, the same from `L`, and the time from `p` to `L`. A walk from `v` to `p` takes at least `time(L, p) - time(L, v)` by the first and `time(v, L)` less the second; a walk from `p` to `t` at least `time(L, t)` less the third and the fourth less `time(t, L)`.
+- **Stops** are those of every `TaxiPath` with two or more, in service or not, which the library decides. How the way to the next stop is measured and the boarding point found is in [Transport Links](WORLD_FEATURES.md#transport-links). A stop without a boarding point is reported and left out, and the library then does not use its transport. Stops do not seed [reachability](WORLD_FEATURES.md#unreachable-ground).
+- **`landmarkTimes`**, for a flight point or stop `p` and a landmark `L`: the time from `L` to `p`; the time from `p`'s surroundings to `L` that a walk to `p` may count on; then, for walks that start at `p`, the same from `L`, and the time from `p` to `L`. A walk from `v` to `p` takes at least `time(L, p) - time(L, v)` by the first and `time(v, L)` less the second; a walk from `p` to `t` at least `time(L, t)` less the third and the fourth less `time(t, L)`.
 - **`walkTimes`** of two flight points in one cluster are the straight line's, since a walk between them may pass no entrance.
 - **All are lower bounds on walks**, at the paces of the landmark times and over the edges and slides of every fall tier, rounded so that no bound grows. 65535 means no bound in `landmarkTimes` and no way in `walkTimes`.
 
@@ -402,7 +404,7 @@ Desktop tests and benchmarks use Lua 5.1, the language version of the game clien
 
 The game client's Lua is compiled with fast floating point (`/fp:fast`), while the desktop interpreter and the compiler use precise floating point. In game, numbers keep the full 53 bits of a double, infinity and subnormals behave normally, but `NaN ~= NaN` is false, so a NaN check must not rely on a value differing from itself. The compiler may also reorder or fuse operations, so the same arithmetic can round differently in game, so a result decided right at a boundary, such as a segment grazing an obstacle or a piece edge, or two costs compared for equality, may come out differently in game than on the desktop or in the compiler. Data and code should not depend on bit-identical floating-point results across the three; decide on the integer sample grid, or leave a margin.
 
-- **`tools\lua51\bin\lua51.exe tests\run.lua`** runs every suite, all at once and each in its own process: `pathfinding.lua` tests walking constraints, slides, holes, seams, endpoint location, options and registration, `adaptive_mesh.lua` tests traversal across resolution and tile boundaries, `debug_commands.lua` tests the debug `path` commands, and `flights.lua` tests the registration of flights. Suites and benchmarks share their WoW API stubs, library loading, data loading and tile builders through `tests\support.lua`; its tile builder takes heights and codes them with the compiler's rules, so tests describe terrain by its shape.
+- **`tools\lua51\bin\lua51.exe tests\run.lua`** runs every suite, all at once and each in its own process: `pathfinding.lua` tests walking constraints, slides, holes, seams, endpoint location, options and registration, `adaptive_mesh.lua` tests traversal across resolution and tile boundaries, `debug_commands.lua` tests the debug `path` commands, and `travel_links.lua` tests the registration of travel links. Suites and benchmarks share their WoW API stubs, library loading, data loading and tile builders through `tests\support.lua`; its tile builder takes heights and codes them with the compiler's rules, so tests describe terrain by its shape.
 - **`tools\lua51\bin\lua51.exe tests\validate_map.lua <map-data-dir>`** checks every tile of a map: the adaptive partition, the order and codes of the fine records, the surface fields, the slides, the cluster graph, and that no landmark time breaks the bound along an edge; then the map's flights. `validate_tile.lua <tile.lua>` checks one tile.
 - **`tools\lua51\bin\lua51.exe tools\benchmarks\sweep.lua`** runs many random queries; see [Measuring](PATH_SEARCH_OPTIMIZATION.md#measuring).
 

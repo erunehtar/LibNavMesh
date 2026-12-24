@@ -153,6 +153,22 @@ assert(messages[#messages - 1] == "LibNavMesh path 2: flies from flight point 2 
 command("path flights none")
 assert(messages[#messages] == "LibNavMesh path 2: 0 flight points apply to the next routing.")
 
+-- So is the faction whose transports they may use.
+command("path faction neutral")
+assert(messages[#messages]:find("^Usage: /libnavmesh path faction"))
+command("path faction all")
+assert(messages[#messages] == "LibNavMesh path 2: transports for All apply to the next routing.")
+command("path faction Horde")
+assert(messages[#messages] == "LibNavMesh path 2: transports for Horde apply to the next routing.")
+library.FindPath = function(origin, destination, options)
+    assert(options.faction == "Horde" and options.flightPoints == nil)
+    origin.travelLink = { type = "transport", transport = 241, from = 1, to = 2 }
+    return { origin, destination }
+end
+command("path close")
+assert(messages[#messages - 1]:find("^LibNavMesh path 2: takes transport 241 from stop 1 to 2, boarding on map %d+ at "))
+command("path faction none")
+
 library.FindPath, library.GetPathWaypoints = realFindPath, realGetPathWaypoints
 assert(library.RegisterTile(support.flatTile()))
 command("path new")
@@ -185,10 +201,11 @@ clock = 0
 
 -- A benchmark times 12 calls per route and prints the median and the slowest.
 command("benchmark")
-assert(messages[#messages - 5]:find("^Usage: /libnavmesh benchmark") and messages[#messages] == "  route 5: no-route")
-for _, invalid in ipairs({ "benchmark 9", "benchmark 1 2", "benchmark 1 flights", "benchmark 1 flights x", "benchmark 1 flights all 2" }) do
+assert(messages[#messages - 7]:find("^Usage: /libnavmesh benchmark") and messages[#messages] == "  route 7: undercity-gromgol")
+for _, invalid in ipairs({ "benchmark 9", "benchmark 1 2", "benchmark 1 flights", "benchmark 1 flights x", "benchmark 1 flights all 2",
+    "benchmark 1 faction", "benchmark 1 faction x", "benchmark 1 flights faction all", "benchmark 1 faction all flights all" }) do
     command(invalid)
-    assert(not ticker and messages[#messages - 5]:find("^Usage: /libnavmesh benchmark"))
+    assert(not ticker and messages[#messages - 7]:find("^Usage: /libnavmesh benchmark"))
 end
 local calls = 0
 library.FindPath = function(origin, destination, options)
@@ -203,15 +220,29 @@ for _ = 1, 12 do
     assert(not ticker.cancelled)
     ticker.handler()
 end
-assert(messages[#messages - 1] == "LibNavMesh benchmark 1 stormwind-blackrock: median 6.5 ms, slowest 12.0 ms; 2 points, 0 flights, 5.0 s of travel")
+assert(messages[#messages - 1] == "LibNavMesh benchmark 1 stormwind-blackrock: median 6.5 ms, slowest 12.0 ms; 2 points, 0 flights, 0 transports, 5.0 s of travel")
 assert(messages[#messages] == "LibNavMesh benchmark: done in 78 ms." and ticker.cancelled)
-library.FindPath = function() return nil, "NO_PATH" end
-command("benchmark all")
-for _ = 1, 60 do
-    assert(not ticker.cancelled)
-    ticker.handler()
+-- Routes 6 and 7 keep their own faction, except for "all".
+local factions
+library.FindPath = function(_, _, options)
+    factions[#factions + 1] = options.faction or "none"
+    return nil, "NO_PATH"
 end
-assert(messages[#messages - 1] == "LibNavMesh benchmark 5 no-route: median 0.0 ms, slowest 0.0 ms; NO_PATH" and ticker.cancelled)
+for arguments, expected in pairs({
+    ["all"] = { "none", "Alliance", "Horde" },
+    ["all faction none"] = { "none", "Alliance", "Horde" },
+    ["all faction horde"] = { "Horde", "Alliance", "Horde" },
+    ["all flights 2 71 faction all"] = { "All", "All", "All" },
+}) do
+    factions = {}
+    command("benchmark " .. arguments)
+    for _ = 1, 84 do
+        assert(not ticker.cancelled)
+        ticker.handler()
+    end
+    assert(messages[#messages - 1] == "LibNavMesh benchmark 7 undercity-gromgol: median 0.0 ms, slowest 0.0 ms; NO_PATH" and ticker.cancelled)
+    assert(factions[1] == expected[1] and factions[60] == expected[1] and factions[61] == expected[2] and factions[84] == expected[3], arguments)
+end
 command("benchmark 2")
 command("benchmark stop")
 assert(ticker.cancelled and messages[#messages] == "LibNavMesh benchmark: stopped.")
