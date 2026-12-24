@@ -21,7 +21,7 @@ The technical documentation for working on LibNavMesh. The project has two halve
 - [COORDINATES.md](COORDINATES.md): positions, map IDs and axes, how to get the player's position, and how world coordinates map to tile files.
 - [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md): the player's size, slope and step limits, speeds, jumps and falls, with the source or measurement behind each value.
 - [EXPORTED_ASSETS.md](EXPORTED_ASSETS.md): the files exported from the game client, their layout and formats, and how to re-export them.
-- [WORLD_FEATURES.md](WORLD_FEATURES.md): how placed objects, floors and water are modeled, the decisions behind it, and the plans for jumps, drops and off-mesh links.
+- [WORLD_FEATURES.md](WORLD_FEATURES.md): how placed objects, floors and water are modeled, the decisions behind it, and the plans for jumps, drops and travel links.
 - [NAVMESH_COMPILER.md](NAVMESH_COMPILER.md): building and running the compiler, the generated data format, and how to test it.
 - [PATH_SEARCH.md](PATH_SEARCH.md): how `FindPath` searches the data, from the portal graph and the cluster hierarchy to smoothing and verification.
 - [PATH_SEARCH_OPTIMIZATION.md](PATH_SEARCH_OPTIMIZATION.md): how to measure, the benchmark routes, and what has been tried.

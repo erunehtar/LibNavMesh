@@ -50,25 +50,27 @@ tools\lua51\bin\lua51.exe tools\benchmarks\quality.lua compare before.txt after.
 - `run` writes one line per query, in query order: its travel time and every waypoint with its kind (ground, layer piece, change between them, slide mouth), or the failure. A change that keeps routes must leave the file byte-identical; compare with `fc.exe /b` or `cmp`.
 - `compare` reports routes lost and gained, the spread and total of travel-time ratios, the queries that got slowest, and small kinks other than at slides: a left and a right turn of over 10° each among legs under 2 yd, one of them at least 25°.
 
-**In game**, with debugging enabled locally, the reference measurement is this macro:
+**In game**, with debugging enabled locally:
 
 ```text
-/libnavmesh path new
-/libnavmesh path mode sync
-/libnavmesh path add 1429 33.4 52.0
-/libnavmesh path add 1428 29.8 47.2
-/libnavmesh path close
+/libnavmesh benchmark <route|all> [flights <all|none|nodeID ...>]
 ```
 
-`sync` reports the search time of one unsliced call, and can freeze the client or hit its script time limit; `async`, the default, spreads the search across frames. Reload before each comparison so no warm caches carry over, and compare ranges over several runs. `/libnavmesh path dump [id]` prints the waypoints with full precision; enable `/chatlog` first to save them.
+It times 12 synchronous searches per route, one per frame, and prints per route the median, the slowest and the route found, or its failure, then the total time of the run. The [route IDs](#benchmark-routes) are fixed, and so are the speeds, 7 yd/s on the ground and 4.72 yd/s swimming, so a mount or buff changes nothing. The flight points apply to every route of the call; without them, routes only walk. `/libnavmesh benchmark` lists the routes, and `/libnavmesh benchmark stop` cancels. Reload before each comparison so no warm caches carry over. The client stutters while it runs, since each search holds up its frame, and a long search can hit the script time limit.
+
+Figures for stormwind-blackrock from the macro in [In-Game Reference](BENCHMARKS.md#in-game-reference-2026-12-18) are for a destination about 150 yd earlier, -7952.633, -1139.558, and do not compare with this command's.
+
+`/libnavmesh path mode sync` makes a [debug path](PATH_SEARCH.md#debug-commands) report the time of one unsliced search; `async`, the default, spreads the search across frames. `/libnavmesh path dump [id]` prints the waypoints with full precision; enable `/chatlog` first to save them.
 
 ### Benchmark Routes
 
-| Name | Origin (worldX, worldY) | Destination (worldX, worldY) | Class | Notes |
-| --- | --- | --- | --- | --- |
-| stormwind-blackrock | -9143.166, 376.158 | -7952.633, -1139.558 | medium | Stormwind front entrance (Elwynn Forest) to the ramp at the south entrance of Blackrock Mountain (Burning Steppes); tiles `adt_31_49` to `adt_34_46`. The default route of the tools. |
-| stratholme-thandol | 3278.867, -3379.094 | -2238.133, -2454.267 | long | North of Eastern Plaguelands to Thandol Span (Wetlands); tiles `adt_38_25` to `adt_36_36`. |
-| plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | very long | North of Eastern Plaguelands to the south of Stranglethorn Vale, through Dun Algaz; tiles `adt_38_25` to `adt_31_58`. |
+| ID | Name | Origin (worldX, worldY) | Destination (worldX, worldY) | Class | Notes |
+| --- | --- | --- | --- | --- | --- |
+| 1 | stormwind-blackrock | -9143.166, 376.158 | -7802.323, -1133.700 | medium | Stormwind front entrance (Elwynn Forest) to the ramp at the south entrance of Blackrock Mountain (Burning Steppes); tiles `adt_31_49` to `adt_34_46`. The default route of the tools. |
+| 2 | stratholme-thandol | 3278.867, -3379.094 | -2238.133, -2454.267 | long | North of Eastern Plaguelands to Thandol Span (Wetlands); tiles `adt_38_25` to `adt_36_36`. |
+| 3 | plaguelands-stranglethorn | 3278.867, -3379.094 | -14244.513, 325.602 | very long | North of Eastern Plaguelands to the south of Stranglethorn Vale, through Dun Algaz; tiles `adt_38_25` to `adt_31_58`. |
+| 4 | goldshire-westfall | -9460, 60 | -10500, 1040 | medium | In game only. Walking is the fastest even with every flight point, so it shows what allowing flights costs. |
+| 5 | no-route | -1753.603, 1370.604 | -7128.093, 608.659 | none | In game only. No route even with every flight point; with flights, it shows what ruling out every walk costs. |
 
 ## Tried and Rejected
 

@@ -1,11 +1,15 @@
--- Run validate_tile.lua on every generated tile of a map, split among one process per logical processor, and print the totals.
+-- Run validate_tile.lua on every generated tile of a map, split among one process per logical processor, and print the totals; then
+-- check the map's flights, when it has any.
 -- usage: lua tests\validate_map.lua <data-map-dir>
 local assert = assert
 local dofile = dofile
 local exit = os.exit
+local floor = math.floor
 local format = string.format
 local ipairs = ipairs
 local loadfile = loadfile
+local next = next
+local open = io.open
 local pcall = pcall
 local print = print
 local tonumber = tonumber
@@ -61,4 +65,40 @@ local text = summary and summary:gsub("%d+", function()
     return format("%.0f", totals[position])
 end) or ""
 print(format("%s: %d of %d tiles passed: %s", mapDirectory, valid, #tiles, text))
-exit(#failures == 0 and 0 or 1)
+
+--- Check a map's flights: that they register, that their flight points are in order of their IDs on tiles of the map, and that each
+--- flight joins two of them.
+--- @param path string Generated flights file.
+--- @return string summary
+local function ValidateFlights(path)
+    local library = support.loadLibrary()
+    assert(loadfile(path))()
+    local _, data = next((support.upvalue(library.RegisterFlights, "mapFlights")))
+    local onMap = {}
+    for _, tile in ipairs(tiles) do
+        onMap[tile.tileY * 64 + tile.tileX] = true
+    end
+    local points, known, last = data.flightPoints, {}, 0
+    for index = 1, #points, 4 do
+        local id, worldX, worldY = points[index], points[index + 1], points[index + 2]
+        assert(id > last, "flight point " .. id .. " is out of order")
+        assert(onMap[floor(32 - worldY / support.TILE_SIZE) * 64 + floor(32 - worldX / support.TILE_SIZE)], "flight point " .. id .. " is on no tile")
+        known[id], last = true, id
+    end
+    for index = 1, #data.flights, 3 do
+        local from, to, yards = data.flights[index], data.flights[index + 1], data.flights[index + 2]
+        assert(known[from] and known[to] and from ~= to and yards > 0, "flight " .. from .. " to " .. to .. " is invalid")
+    end
+    return format("%d flights between %d flight points passed", #data.flights / 3, #points / 4)
+end
+
+local flightsPath = mapDirectory .. "/flights.lua"
+local flightsFile = open(flightsPath)
+local flightsValid = true
+if flightsFile then
+    flightsFile:close()
+    local message
+    flightsValid, message = pcall(ValidateFlights, flightsPath)
+    print(flightsPath .. ": " .. (flightsValid and message or "invalid: " .. tostring(message)))
+end
+exit(#failures == 0 and flightsValid and 0 or 1)

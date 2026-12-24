@@ -30,7 +30,7 @@ local function coordinate(index, default)
     return assert(tonumber(value), "coordinates must be numeric")
 end
 local origin = { mapID = 0, worldX = coordinate(0, -9143.166), worldY = coordinate(1, 376.158) }
-local destination = { mapID = 0, worldX = coordinate(2, -7952.633), worldY = coordinate(3, -1139.558) }
+local destination = { mapID = 0, worldX = coordinate(2, -7802.323), worldY = coordinate(3, -1133.700) }
 
 local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
 local library = support.loadLibrary({ path = source })

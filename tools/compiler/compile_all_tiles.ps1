@@ -120,8 +120,9 @@ foreach ($map in $maps) {
 
     Write-Host "Compiling $($map.Product) $($map.Version) $($map.Map): $($map.Tiles.Count) tiles"
     $scripts = Invoke-MapCompiler $map @('--map-input', (Split-Path -Parent $map.Tiles[0].FullName), '--map-output', $mapPath)
-    $empty += $map.Tiles.Count - $scripts.Count
-    $total += $scripts.Count
+    $written = @($scripts -like 'tile_*').Count
+    $empty += $map.Tiles.Count - $written
+    $total += $written
     $manifests += [PSCustomObject]@{
         Path = Join-Path $mapPath 'tiles.xml'
         Entries = @($scripts)

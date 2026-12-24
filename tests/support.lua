@@ -103,13 +103,17 @@ function support.listMapTilesBySize(mapDirectory)
     return tiles
 end
 
---- Load one map's generated tiles, in the order of its tiles.xml.
+--- Load one map's generated tiles, in the order of its tiles.xml, and its flights when it has any.
 --- @param mapDirectory string Generated map directory holding tiles.xml.
 --- @return integer count Tiles loaded.
 function support.loadMapData(mapDirectory)
     local tiles = support.listMapTiles(mapDirectory)
     for _, tile in ipairs(tiles) do
         assert(loadfile(tile.path))()
+    end
+    local flights = loadfile(mapDirectory .. "/flights.lua")
+    if flights then
+        flights()
     end
     return #tiles
 end

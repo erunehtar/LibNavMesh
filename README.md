@@ -1,6 +1,6 @@
 # LibNavMesh
 
-LibNavMesh is a library for World of Warcraft addons that finds walking routes through the game world. It ships precompiled navigation data and searches it in game, around trees, walls and cliffs, over bridges, through buildings and across water, for the fastest route at the player's speed.
+LibNavMesh is a library for World of Warcraft addons that finds walking routes through the game world, and flies between the flight points you allow. It ships precompiled navigation data and searches it in game, around trees, walls and cliffs, over bridges, through buildings and across water, for the fastest route at the player's speed.
 
 ## Installation
 
@@ -59,10 +59,28 @@ Every field of the optional `options` table is optional too:
 | `deepWaterPenalty` | How many times more than other water the search counts deep water, where the player fatigues; at least 1 | 4 |
 | `snapRadius` | How far, in yards, an endpoint off walkable ground may move to reach it; 0 never moves it | 40 |
 | `maxFallHeight` | Fall limit, in yards: a route slides down a steep slope only where the fall is shorter than this; at least 13 | 13 |
+| `flightPoints` | Flight points the route may fly between, as a table with their `TaxiNodes` IDs as keys: `{ [2] = true, [12] = true }` | None: the route uses no flights |
 
 The speeds are read when the search starts, so mounts, forms and buffs count.
 
 Falls shorter than 13 yards do no damage, or shorter than 30 with Safe Fall, or with Feline Grace in cat form. The library does not look for these abilities, so pass 30 for a character that has one. Falls from 65 yards kill a character at full health, or from 82 yards with one of them. The limit applies to each fall on its own: with a limit above the safe height, the damage of several falls on a route adds up, and the library does not add it for you.
+
+### Flights
+
+With `flightPoints`, a route flies wherever that is faster than walking, counting only the time in the air. Both ends of a flight must be in the table; unknown IDs are ignored. The library checks neither faction nor class, so pass only the flight points the character knows and can use. The druid flights out of Moonglade have flight points of their own, 62 (to Rut'theran Village) and 63 (to Thunder Bluff): add them only for druids.
+
+The waypoint where the player boards has a `travelLink`, and the next waypoint is where they land:
+
+```lua
+for index, waypoint in ipairs(LibNavMesh.GetPathWaypoints(path)) do
+    local link = waypoint.travelLink
+    if link then
+        print("Take the flight from", link.from, "to", link.to) -- link.type is "flight"
+    end
+end
+```
+
+Flights taken one after another are one travel link, from the first flight point to the last. `GetPathTime` includes the flights. The map shows a flight as a straight blue line, not its real curve. With `FindPathAsync`, the progress distance is to the end of the walk being searched, which may be a flight point.
 
 ### Errors
 
@@ -84,7 +102,7 @@ Falls shorter than 13 yards do no damage, or shorter than 30 with Safe Fall, or 
 
 Every segment of a route is checked against these rules before it is returned.
 
-Not modeled yet: jumps, drops, flight paths, boats, portals and other links between maps, and water inside world models such as the Undercity's canals. Lava is never crossed, but the lava inside world models, such as Ironforge's, is not known to the data.
+Not modeled yet: jumps, drops, boats, lifts, portals and other links between maps, and water inside world models such as the Undercity's canals. Lava is never crossed, but the lava inside world models, such as Ironforge's, is not known to the data.
 
 ## Editing and displaying a path
 

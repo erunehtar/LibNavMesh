@@ -20,7 +20,7 @@ local unpack = unpack
 local USAGE = "usage: profile.lua <data-map-dir> [originX originY goalX goalY]"
 local HOOK_INTERVAL = 100 -- Instructions between two calls of the count hook.
 local ROUTES = {
-    { name = "stormwind-blackrock", -9143.166, 376.158, -7952.633, -1139.558 },
+    { name = "stormwind-blackrock", -9143.166, 376.158, -7802.323, -1133.700 },
     { name = "stratholme-thandol", 3278.867, -3379.094, -2238.133, -2454.267 },
     { name = "plaguelands-stranglethorn", 3278.867, -3379.094, -14244.513, 325.602 },
 }

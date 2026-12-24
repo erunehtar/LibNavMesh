@@ -735,4 +735,5 @@
 	<Script file="tile_45_47.lua" />
 	<Script file="tile_45_48.lua" />
 	<Script file="tile_45_49.lua" />
+	<Script file="flights.lua" />
 </Ui>

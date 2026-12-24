@@ -51,6 +51,17 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Slide**: a one-way move down steep ground, from its **mouth**, on the gentle ground above, to its **landing**, on the first gentle ground below. It stores its **drop**, the height of the fall, and a query takes it only when the drop is less than its fall limit. Because a slide has no way back, reachability is directional: A may reach B while B cannot reach A.
 - **Fall tier**: one of the fall limits the cluster graph is built for, 13, 30, 65 and 82 yd. A slide belongs to the lowest tier above its drop.
 
+## Travel Links
+
+The search uses flight links; the others are planned. See [WORLD_FEATURES.md](WORLD_FEATURES.md#step-3-travel-links). Jumps, drops and slides are movement, not travel links.
+
+- **Travel link**: a stored connection between two places that the player crosses by some means other than moving over the ground or water. Not to be confused with a [layer link](#walkable-surfaces), which joins walkable surfaces.
+- **Flight link**: a travel link from one flight master to another.
+- **Transport link**: a travel link by boat, zeppelin, tram or elevator.
+- **Teleport link**: a travel link through an in-game portal. "Portal" alone always means the [search graph's](#search-graph).
+- **Hearthstone link**: a travel link from anywhere to the character's bind point.
+- **Boarding point** and **arrival point**: where the player takes a travel link, and where it leaves them.
+
 ## Hierarchy
 
 - **Cluster**: a square of 32 by 32 fine cells (about 133 yd), 16 per tile. Every leaf belongs to the cluster containing its origin cell.

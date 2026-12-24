@@ -48,8 +48,8 @@ local coordinateStart = 2
 local origin = { mapID = 0, worldX = tonumber(arguments[coordinateStart]) or -9143.166, worldY = tonumber(arguments[coordinateStart + 1]) or 376.158 }
 local destination = {
     mapID = 0,
-    worldX = tonumber(arguments[coordinateStart + 2]) or -7952.633,
-    worldY = tonumber(arguments[coordinateStart + 3]) or -1139.558,
+    worldX = tonumber(arguments[coordinateStart + 2]) or -7802.323,
+    worldY = tonumber(arguments[coordinateStart + 3]) or -1133.700,
 }
 local FINE_VALIDATION_STEP = 0.25
 local SEAM_NUDGES = { { 0.005, 0.005 }, { 0.005, -0.005 }, { -0.005, 0.005 }, { -0.005, -0.005 } } -- Diagonal offsets that clear any seam gap or corner on every side.

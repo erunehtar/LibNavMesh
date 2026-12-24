@@ -17,6 +17,11 @@ local playerX, playerY, playerZ, playerSwimming, playerSpeed = 0, 0, 10, false, 
 UnitPosition = function() return playerX, playerY, playerZ, 0 end
 IsSwimming = function() return playerSwimming end
 GetUnitSpeed = function() return playerSpeed end
+local ticker
+C_Timer = { NewTicker = function(_, handler)
+    ticker = { handler = handler, Cancel = function(self) self.cancelled = true end }
+    return ticker
+end }
 local clock = 0
 debugprofilestop = function() return clock end
 
@@ -128,6 +133,26 @@ command("path close")
 assert(messages[#messages - 1] == "LibNavMesh path 2: routed 1 legs, 2 points, 14.1 yd planar, 5.0 s of travel; found in 125 ms. Open the World Map to view it.")
 assert(messages[#messages] == "LibNavMesh path 2: sync search took 125 ms without frame scheduling.")
 
+-- Flight points are passed with the searches of the path they were set for.
+command("path flights")
+assert(messages[#messages]:find("^Usage: /libnavmesh path flights"))
+command("path flights 2 x")
+assert(messages[#messages]:find("^Usage: /libnavmesh path flights"))
+command("path flights 2 5")
+assert(messages[#messages] == "LibNavMesh path 2: 2 flight points apply to the next routing.")
+library.FindPath = function(origin, destination, options)
+    assert(options.flightPoints[2] and options.flightPoints[5])
+    origin.travelLink = { type = "flight", from = 2, to = 5 }
+    return { origin, destination }
+end
+library.GetPathWaypoints = function(path)
+    return { path[1], path[1], path[2] }
+end
+command("path close")
+assert(messages[#messages - 1] == "LibNavMesh path 2: flies from flight point 2 to 5.")
+command("path flights none")
+assert(messages[#messages] == "LibNavMesh path 2: 0 flight points apply to the next routing.")
+
 library.FindPath, library.GetPathWaypoints = realFindPath, realGetPathWaypoints
 assert(library.RegisterTile(support.flatTile()))
 command("path new")
@@ -157,6 +182,39 @@ assert(messages[#messages] == "LibNavMesh measure: EXHAUSTION starts at worldX=9
 command("measure")
 assert(messages[#messages] == "LibNavMesh measure: stopped." and not frameScripts.OnUpdate and not next(frameEvents))
 clock = 0
+
+-- A benchmark times 12 calls per route and prints the median and the slowest.
+command("benchmark")
+assert(messages[#messages - 5]:find("^Usage: /libnavmesh benchmark") and messages[#messages] == "  route 5: no-route")
+for _, invalid in ipairs({ "benchmark 9", "benchmark 1 2", "benchmark 1 flights", "benchmark 1 flights x", "benchmark 1 flights all 2" }) do
+    command(invalid)
+    assert(not ticker and messages[#messages - 5]:find("^Usage: /libnavmesh benchmark"))
+end
+local calls = 0
+library.FindPath = function(origin, destination, options)
+    calls = calls + 1
+    clock = clock + calls
+    assert(origin.worldX == -9143.166 and options.groundSpeed == 7 and options.flightPoints[2] and options.flightPoints[71])
+    return { origin, destination }
+end
+library.GetPathWaypoints = function(path) return path end
+command("benchmark 1 flights 2 71")
+for _ = 1, 12 do
+    assert(not ticker.cancelled)
+    ticker.handler()
+end
+assert(messages[#messages - 1] == "LibNavMesh benchmark 1 stormwind-blackrock: median 6.5 ms, slowest 12.0 ms; 2 points, 0 flights, 5.0 s of travel")
+assert(messages[#messages] == "LibNavMesh benchmark: done in 78 ms." and ticker.cancelled)
+library.FindPath = function() return nil, "NO_PATH" end
+command("benchmark all")
+for _ = 1, 60 do
+    assert(not ticker.cancelled)
+    ticker.handler()
+end
+assert(messages[#messages - 1] == "LibNavMesh benchmark 5 no-route: median 0.0 ms, slowest 0.0 ms; NO_PATH" and ticker.cancelled)
+command("benchmark 2")
+command("benchmark stop")
+assert(ticker.cancelled and messages[#messages] == "LibNavMesh benchmark: stopped.")
 
 print = originalPrint
 print("debug command tests passed")

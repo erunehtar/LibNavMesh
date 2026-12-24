@@ -412,3 +412,34 @@ Stage 4 of the work on search speed, second step: the cluster search bounds the 
 - **Over the 12,770 queries,** the cluster search expands 41 and 38% of the entrances it did on the flight point sets of Azeroth and Kalimdor, 54 and 60% on their random sets and 46% on 2991. No query expands more than before.
 - **Other speeds gain less.** On samples of the query sets, a mount leaves 38 to 53% of the expansions, swimming as fast as running 68 to 95%, and no extra penalty for deep water 99 to 100%.
 - **Routes barely change.** No route is lost or gained, and the total travel time is 0.9999 to 1.0000 of before on every set. Rounding makes some cluster routes costlier, by 0.24 s at most. Three random routes on Azeroth are 1.0 to 1.9% slower, by 0.8 to 1.3 s: two of them follow a cheaper cluster route than before that smooths into a slower one, and the third a cluster route 0.09 s costlier. The best route is 0.826 of its time before, a random one on Kalimdor. Judged in game, the routes are right.
+
+## Flights (2026-12-23)
+
+A query may use the [flights](WORLD_FEATURES.md#step-3-travel-links) between the flight points its caller passes, from the new generated file `flights.lua` of each continent. The figures before are those of the version without flights. stormwind-blackrock now ends at -7802.323, -1133.700, about 150 yd past its old destination, on both sides of the desktop comparison. Desktop Lua 5.1; each time is the median of the medians of three alternating rounds, with their range in parentheses. In game, each time is the median of 12 synchronous calls.
+
+Without flight points, a query walks as before:
+
+| Axis | Before | Flights | Before in game | Flights in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 69 points | 118 ms (118 to 120), 3.84 MiB | 118 ms (118 to 120), 3.84 MiB | 223 ms, old destination | 221 ms, old destination |
+| stratholme-thandol, 164 points | 152 ms (151 to 153), 4.37 MiB | 152 ms (152 to 152), 4.38 MiB | 282 ms | 278 ms |
+| plaguelands-stranglethorn, 390 points | 503 ms (502 to 506), 14.30 MiB | 502 ms (498 to 505), 14.31 MiB | 917 ms | 913 ms |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 88.2 / 97.0 / 4.9 MiB | 88.3 / 97.1 / 5.0 MiB | 190 MiB, all three | 190 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 37.9 / 42.2 / 1.9 MiB | 37.9 / 42.3 / 1.9 MiB | | |
+| Disk, all data | 82.06 MiB | 82.09 MiB | | |
+
+With every flight point of both factions, against walking with the same version. The in-game figures are from `/libnavmesh benchmark all`, without and with `flights all`:
+
+| Route | Walking | All flights | Walking in game | All flights in game | Travel time |
+| --- | --- | --- | --- | --- | --- |
+| stormwind-blackrock | 118 ms, 3.84 MiB | 78 ms, 4.25 MiB | 215 ms (slowest 227) | 148 ms (slowest 160) | 803 s to 509 s |
+| stratholme-thandol | 152 ms, 4.38 MiB | 80 ms, 6.90 MiB | 278 ms (slowest 291) | 143 ms (slowest 156) | 1,003 s to 605 s |
+| plaguelands-stranglethorn | 502 ms, 14.31 MiB | 120 ms, 7.93 MiB | 913 ms (slowest 963) | 219 ms (slowest 231) | 3,073 s to 1,102 s |
+| goldshire-westfall | 65 ms, 3.70 MiB | 65 ms, 3.79 MiB | 116 ms (slowest 134) | 117 ms (slowest 132) | 212 s, walking |
+| no-route | 13 ms, 1.51 MiB | 21 ms, 1.88 MiB | 24 ms (slowest 25) | 38 ms (slowest 47) | none |
+
+- **Walking costs the same:** the times differ by less than the rounds' noise, and all 12,770 routes of `quality.lua` are byte-identical.
+- **Flights make long searches faster:** 34, 47 and 76% on the desktop and 31, 48 and 76% in game, as two short walks replace a long one. Where walking stays the fastest, allowing flights costs nothing measurable.
+- **Allocation is higher on two of the three long routes,** by 0.41 and 2.52 MiB, for the ground explored around the flight points; on the longest it falls by 6.38 MiB.
+- **A query without a route costs more:** 62% on the desktop and 60% in game, 14 ms, to rule out every walk to and from the flight points. Comparing the hubs in one direction only, and searching walks before the others of their route were ruled out, took 399 ms in game and 25.75 MiB.
+- **Footprint and disk grow slightly:** by at most 0.1 MiB per map in memory and by 24 KiB on disk in total.

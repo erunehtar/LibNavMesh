@@ -334,7 +334,7 @@ assert(not update and failureCode == "SEARCH_FAILED" and failureMessage:find("fo
 -- A segment that ends exactly on a portal touches the triangle beyond it without entering it.
 local isSegmentWalkable = upvalue(upvalue(core, "Surface").ExpandHop, "IsSegmentWalkable")
 local compiledTiles = upvalue(core, "compiledTiles")
-local compiledTilesByIndex = upvalue(core, "compiledTilesByIndex")
+local compiledTilesByIndex = upvalue(library.RegisterTile, "compiledTilesByIndex")
 local function segmentContext(mapID)
     return { mapTiles = compiledTiles[mapID], tiles = compiledTilesByIndex[mapID], leaves = {}, paces = { 1, 1, 1 }, fastestPace = 1 }
 end
@@ -556,6 +556,22 @@ while not asyncRamp do
     update()
 end
 assert(#assert(library.GetPathWaypoints(asyncRamp)) >= 2)
+-- The retry on another floor prices every kind of movement as the first search did.
+do
+    local surface = upvalue(upvalue(library.FindPath, "FindPathCore"), "Surface")
+    local getPaces, searches, firstPaces = surface.GetPaces, 0, nil
+    surface.GetPaces = function(options)
+        local paces, swimPace = getPaces(options)
+        firstPaces, searches = firstPaces or paces, searches + 1
+        for class = 1, 3 do
+            assert(math.abs(paces[class] - firstPaces[class]) < 1e-9)
+        end
+        return paces, swimPace
+    end
+    assert(library.FindPath(rampFoot, underRamp, { deepWaterPenalty = 3 }))
+    surface.GetPaces = getPaces
+    assert(searches > 1, "no retry was made")
+end
 
 -- A link point lies on both its pieces, so a segment may reach or leave it on either, and on no other piece.
 do
@@ -689,7 +705,8 @@ do
         return string.char(value % 256, math.floor(value / 256))
     end
     -- A graph without edges: entrance 1 in the first cluster, entrances 2 and 3 in the second. Their times are from the landmark, then to it.
-    local function landmarkTile(mapID, times, milliseconds)
+    -- hubs optionally gives the masks of the hubs each entrance reaches and is reached by, the same in every fall tier.
+    local function landmarkTile(mapID, times, milliseconds, hubs)
         local tile = makeTile(mapID, 0, "all")
         local graphOffsets, graph, timeOffsets, packed = {}, {}, {}, {}
         local graphSize, timesSize = 64, 68
@@ -702,7 +719,10 @@ do
                 packed[#packed + 1] = u16(times[key][1]) .. u16(times[key][2])
                 timesSize = timesSize + 4
             end
-            block = block .. ("\0"):rep(#keys * 18) -- Hub masks and edge counts.
+            for _, key in ipairs(keys) do
+                block = block .. (hubs and u16(hubs[key][1]) .. u16(hubs[key][2]) or ("\0"):rep(4)):rep(4)
+            end
+            block = block .. ("\0"):rep(#keys * 2) -- Edge counts.
             graph[#graph + 1], graphSize = block, graphSize + #block
         end
         tile.clusterGraph = table.concat(graphOffsets) .. table.concat(graph)
@@ -754,6 +774,16 @@ do
     local changed = landmarkTile(140, { { 11, 30 }, { 50, 5 }, { 52, 65535 } })
     local result, resultCode = library.RegisterTile(changed)
     assert(result == nil and resultCode == "DUPLICATE_TILE")
+
+    -- Hubs rule walks out: entrance 1 only leads to the first hub, 2 is in the second and 3 in the first.
+    assert(library.RegisterTile(landmarkTile(144, times, nil, { { 1, 0 }, { 2, 2 }, { 1, 1 } })))
+    local context = { tiles = upvalue(library.RegisterTile, "compiledTilesByIndex")[144], fallTier = 0 }
+    local first = (31 * 64 + 31) * 16
+    assert(not surface.IsWalkRuledOut(context, first, first + 1), "entrance 3 can be reached")
+    assert(not surface.IsWalkRuledOut(context, first, first + 1, nil, { { [2] = -1, [3] = -1 } }))
+    assert(surface.IsWalkRuledOut(context, first, first + 1, nil, { { [2] = -1 } }), "entrance 1 does not reach the hub that 2 reaches")
+    assert(surface.IsWalkRuledOut(context, first + 1, first), "no hub reaches entrance 1")
+    assert(not surface.IsWalkRuledOut(context, first, first), "a walk inside a cluster needs no entrance")
 end
 
 -- The player's current speeds are the default: the second and fourth values of GetUnitSpeed.

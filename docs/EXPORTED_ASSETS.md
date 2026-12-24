@@ -123,19 +123,19 @@ The liquid of a WMO comes from the `MLIQ` chunks of its groups. The CLI writes i
 
 ```json
 {
-	"fileDataID": 7962574,
-	"tileSize": 4.1666665,
-	"groups": [{
-		"index": 279,
-		"name": "Canals",
-		"liquidType": 1344,
-		"groupLiquid": 1344,
-		"corner": [-475.0, -304.17, -6.48],
-		"tilesX": 97,
-		"tilesY": 142,
-		"heights": [],
-		"tiles": []
-	}]
+    "fileDataID": 7962574,
+    "tileSize": 4.1666665,
+    "groups": [{
+        "index": 279,
+        "name": "Canals",
+        "liquidType": 1344,
+        "groupLiquid": 1344,
+        "corner": [-475.0, -304.17, -6.48],
+        "tilesX": 97,
+        "tilesY": 142,
+        "heights": [],
+        "tiles": []
+    }]
 }
 ```
 
@@ -160,7 +160,7 @@ wow.export-cli export --source local --local-path "<WoW installation root>" --pr
 ```
 
 - `wow.export-cli builds --source local --local-path "<WoW installation root>"` lists the installed products and versions, and `wow.export-cli maps` with the same options and `--product <product>` lists the maps. `--maps` takes map IDs, folder names or names. Add `--version <version>` to select one of several builds of a product.
-- The compiler needs `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo`, `CreatureModelData` and `LiquidType`, as CSV in the `enUS` locale. `--locale` also takes a comma-separated list or `all`, but must include `enUS`. The compiler does not read the other tables: the `Taxi` tables are for the planned [flight paths](WORLD_FEATURES.md#step-3-off-mesh-links), and `LiquidMaterial` and `PlayerCondition` are for reference.
+- The compiler needs `ChrRaces`, `ChrRaceXChrModel`, `ChrModel`, `CreatureDisplayInfo`, `CreatureModelData` and `LiquidType`, and for flight points and flights `TaxiNodes`, `TaxiPath` and `TaxiPathNode`, as CSV in the `enUS` locale. `--locale` also takes a comma-separated list or `all`, but must include `enUS`. The compiler does not read `LiquidMaterial` and `PlayerCondition`, which are for reference.
 - Keep the terrain defaults, which include collision meshes, liquids, placements, WMOs with their doodad sets, M2 models and terrain holes.
 - Add `--skip-existing` to continue an export that was stopped or had failures. `wow.export-cli --help` lists every option.
 

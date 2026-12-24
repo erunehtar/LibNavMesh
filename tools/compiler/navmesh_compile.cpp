@@ -119,6 +119,7 @@ constexpr int kClearanceDetour = 6; // Triangles and pieces the clearance may ad
 constexpr std::uint8_t kSeedOpen = 1; // A component's seed bit: it holds the ground of a column without collision.
 constexpr std::uint8_t kSeedFlight = 2; // A component's seed bit: it holds the floor under a flight master's flight point.
 constexpr unsigned int kTaxiFactionFlags = 3; // TaxiNodes Flags bits of the Alliance and Horde flight masters.
+constexpr double kFlightPointReach = 10.0; // Yards from a flight point within which the floor walked to it must have a node.
 constexpr std::uint8_t kComponentAny = 1; // A tile component's flags at the cull point: it has a floor,
 constexpr std::uint8_t kComponentLevel = 2; // one at terrain level,
 constexpr std::uint8_t kComponentOpen = 4; // the ground of a column without collision,
@@ -1238,6 +1239,24 @@ double ParseCsvNumber(const CsvTable& table, const std::vector<std::string>& row
     return value;
 }
 
+// Parse a position column: three numbers separated by commas.
+std::array<double, 3> ParseCsvPosition(const CsvTable& table, const std::vector<std::string>& row, std::size_t column)
+{
+    std::array<double, 3> position{};
+    std::size_t start = 0;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+    {
+        const std::size_t end = axis < 2 ? row[column].find(',', start) : row[column].size();
+        if (end == std::string::npos)
+        {
+            Fail("invalid position \"" + row[column] + "\" in " + table.path.string());
+        }
+        position[axis] = std::stod(row[column].substr(start, end - start));
+        start = end + 1;
+    }
+    return position;
+}
+
 /// A flight master's flight point, which seeds reachability.
 struct FlightSeed
 {
@@ -1273,18 +1292,7 @@ std::vector<FlightSeed> ReadFlightSeeds(const fs::path& versionRoot, int mapID)
         {
             continue;
         }
-        std::array<double, 3> position{};
-        std::size_t start = 0;
-        for (std::size_t axis = 0; axis < 3; ++axis)
-        {
-            const std::size_t end = axis < 2 ? row[positionColumn].find(',', start) : row[positionColumn].size();
-            if (end == std::string::npos)
-            {
-                Fail("invalid position \"" + row[positionColumn] + "\" in " + path.string());
-            }
-            position[axis] = std::stod(row[positionColumn].substr(start, end - start));
-            start = end + 1;
-        }
+        const std::array<double, 3> position = ParseCsvPosition(table, row, positionColumn);
         FlightSeed seed;
         seed.id = static_cast<int>(ParseCsvNumber(table, row, idColumn));
         seed.name = row[nameColumn];
@@ -1296,6 +1304,78 @@ std::vector<FlightSeed> ReadFlightSeeds(const fs::path& versionRoot, int mapID)
         seeds.push_back(seed);
     }
     return seeds;
+}
+
+/// A flight from one flight point of a map to another.
+struct Flight
+{
+    int from = 0; // TaxiNodes IDs.
+    int to = 0;
+    double yards = 0.0; // Length of the route through its points.
+};
+
+// Read the flights between a map's flight points from TaxiPath and TaxiPathNode, by the IDs of their ends. Of several between the
+// same two flight points, the shortest stays.
+std::vector<Flight> ReadFlights(const fs::path& versionRoot, const std::vector<FlightSeed>& seeds)
+{
+    const fs::path pathsFile = versionRoot / "TaxiPath-enUS.csv";
+    const fs::path pointsFile = versionRoot / "TaxiPathNode-enUS.csv";
+    if (seeds.empty() || !fs::exists(pathsFile) || !fs::exists(pointsFile))
+    {
+        return {};
+    }
+    const CsvTable points = ReadCsv(pointsFile);
+    const std::size_t pathColumn = points.Column("PathID");
+    const std::size_t indexColumn = points.Column("NodeIndex");
+    const std::size_t positionColumn = points.Column("Loc");
+    std::unordered_map<int, std::vector<std::pair<int, std::array<double, 3>>>> routes;
+    for (const std::vector<std::string>& row : points.rows)
+    {
+        routes[static_cast<int>(ParseCsvNumber(points, row, pathColumn))].emplace_back(
+            static_cast<int>(ParseCsvNumber(points, row, indexColumn)), ParseCsvPosition(points, row, positionColumn));
+    }
+    std::unordered_set<int> ids;
+    for (const FlightSeed& seed : seeds)
+    {
+        ids.insert(seed.id);
+    }
+
+    const CsvTable paths = ReadCsv(pathsFile);
+    const std::size_t idColumn = paths.Column("ID");
+    const std::size_t fromColumn = paths.Column("FromTaxiNode");
+    const std::size_t toColumn = paths.Column("ToTaxiNode");
+    std::map<std::pair<int, int>, double> shortest;
+    for (const std::vector<std::string>& row : paths.rows)
+    {
+        const int from = static_cast<int>(ParseCsvNumber(paths, row, fromColumn));
+        const int to = static_cast<int>(ParseCsvNumber(paths, row, toColumn));
+        if (from == to || !ids.contains(from) || !ids.contains(to))
+        {
+            continue;
+        }
+        const int id = static_cast<int>(ParseCsvNumber(paths, row, idColumn));
+        std::vector<std::pair<int, std::array<double, 3>>>& route = routes[id];
+        if (route.size() < 2)
+        {
+            Fail("flight path " + std::to_string(id) + " has no route in " + pointsFile.string());
+        }
+        std::sort(route.begin(), route.end());
+        double yards = 0.0;
+        for (std::size_t index = 1; index < route.size(); ++index)
+        {
+            const std::array<double, 3>& last = route[index - 1].second;
+            const std::array<double, 3>& next = route[index].second;
+            yards += std::hypot(next[0] - last[0], next[1] - last[1], next[2] - last[2]);
+        }
+        const auto [found, inserted] = shortest.try_emplace({from, to}, yards);
+        found->second = std::min(found->second, yards);
+    }
+    std::vector<Flight> flights;
+    for (const auto& [ends, yards] : shortest)
+    {
+        flights.push_back({ends.first, ends.second, yards});
+    }
+    return flights;
 }
 
 /// Map each row's ID column to its row index.
@@ -2125,6 +2205,15 @@ struct SurfaceSeam
     std::vector<SeamFloor> floors;
 };
 
+/// Where a walk to a flight point ends: the sample of a node nearest to it, on the floor the flight master stands on.
+struct FlightFloor
+{
+    int id = 0; // TaxiNodes ID.
+    int cell = 0;
+    int sample = 0;
+    std::uint32_t node = 0; // As in LayerLink; in a compiled tile, the node's number in its cell.
+};
+
 /// The walkable-surfaces encoding of one tile, before tiles are joined and unreachable pieces dropped.
 struct SurfaceEncoding
 {
@@ -2145,6 +2234,7 @@ struct SurfaceEncoding
     std::vector<std::int32_t> cellComponents;
     std::vector<std::array<std::int32_t, kCellSamples>> sampleComponents;
     std::vector<int> skippedSeeds; // Flight points of the tile without a walkable floor within step height.
+    std::vector<FlightFloor> flightFloors; // Where walks to the tile's flight points end.
     std::vector<std::uint8_t> kept; // Per component: the map pass reaches it.
     std::size_t unjoinedLinks = 0; // The sizes of links and linkGaps before tiles are joined, and openSides, so a join can run again.
     std::size_t unjoinedLinkGaps = 0;
@@ -4957,6 +5047,54 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
     {
         ++(floor.kept ? result.narrowFloors : result.marginFloors);
     }
+    // A flight point is reached on the node nearest to it on its floor: its own sample may have been peeled off or have no node.
+    for (const FlightSeed& seed : seeds)
+    {
+        const double pointX = (seed.worldY - originX) / kRasterStep - 0.5;
+        const double pointZ = (seed.worldX - originZ) / kRasterStep - 0.5;
+        const int reach = static_cast<int>(kFlightPointReach / kRasterStep);
+        const int middleX = static_cast<int>(std::lround(pointX));
+        const int middleZ = static_cast<int>(std::lround(pointZ));
+        double nearest = std::numeric_limits<double>::infinity();
+        FlightFloor place;
+        for (int sampleZ = std::max(0, middleZ - reach); sampleZ <= std::min(kRasterSide - 1, middleZ + reach); ++sampleZ)
+        {
+            for (int sampleX = std::max(0, middleX - reach); sampleX <= std::min(kRasterSide - 1, middleX + reach); ++sampleX)
+            {
+                const double apart = std::hypot(sampleX - pointX, sampleZ - pointZ);
+                if (apart > reach || apart >= nearest)
+                {
+                    continue;
+                }
+                const std::size_t column = static_cast<std::size_t>(sampleZ) * kRasterSide + sampleX;
+                const int cell = sampleZ / kRasterPerCell * kCellsPerAxis + sampleX / kRasterPerCell;
+                const int sample = sampleZ % kRasterPerCell * kRasterPerCell + sampleX % kRasterPerCell;
+                // The runtime may put a ground sample on a cell's diagonal in either triangle.
+                const bool diagonal = sampleX % kRasterPerCell == sampleZ % kRasterPerCell
+                    || sampleX % kRasterPerCell + sampleZ % kRasterPerCell == kRasterPerCell - 1;
+                floorsOf(column, here);
+                for (const SurfaceFloor& floor : here)
+                {
+                    if (std::abs(floor.height - seed.height) > kStepHeight || isSlide(column, floor.height))
+                    {
+                        continue;
+                    }
+                    const std::uint32_t node = nodeOf(column, floor);
+                    if (node == kNoSurfaceNode || (node < static_cast<std::uint32_t>(kLayerNodeBase) && (diagonal || groundAbsent(cell, sample))))
+                    {
+                        continue;
+                    }
+                    nearest = apart;
+                    place = {seed.id, cell, sample, node};
+                }
+            }
+        }
+        if (nearest < std::numeric_limits<double>::infinity())
+        {
+            out.flightFloors.push_back(place);
+        }
+    }
+
     // The component of each sample's walkable terrain-level floor, where slides start and land.
     out.cellComponents.assign(kTrianglesPerType, -1);
     out.sampleComponents.clear();
@@ -5831,6 +5969,7 @@ struct CompiledTile
     std::vector<std::uint8_t> clusterGraph;
     std::vector<std::uint8_t> clusterPaths;
     std::vector<std::uint8_t> landmarkTimes;
+    std::vector<FlightFloor> flightFloors; // Where walks to the tile's flight points end.
 
     // The surface encoding, the terrain inputs kept until tiles are joined, and the packed fields.
     SurfaceEncoding surfaceData;
@@ -6101,6 +6240,72 @@ void WriteMapTiles(const Options& options, const std::vector<CompiledTile>& tile
         std::cout << "Output: " << output.string() << '\n';
     }
     std::cout << std::flush;
+}
+
+/// A map's flights as they are written (see docs/NAVMESH_COMPILER.md#flights).
+struct FlightData
+{
+    struct Point
+    {
+        int id = 0;
+        double worldX = 0.0;
+        double worldY = 0.0;
+        std::int64_t floor = 0; // Leaf key of the layer piece it is on, or 0 on the ground.
+    };
+    std::vector<Point> points; // In order of their IDs.
+    std::vector<Flight> flights;
+    int timeUnit = 0; // Milliseconds per unit of the times.
+    std::vector<std::uint8_t> landmarkTimes;
+    std::vector<std::uint8_t> walkTimes;
+};
+
+// Write a map's flights, if it has any.
+void WriteFlights(const Options& options, const FlightData& data)
+{
+    if (data.points.empty())
+    {
+        return;
+    }
+    std::string output;
+    output.append("-- Generated by navmesh_compile. Do not edit by hand.\n"
+        "local LibNavMesh = LibStub(\"LibNavMesh\")\n"
+        "local success, errorCode, errorMessage = LibNavMesh.RegisterFlights({\n"
+        "    schemaVersion = ").append(std::to_string(kSchemaVersion)).append(",\n"
+        "    sourceProduct = ").append(LuaQuote(options.sourceProduct)).append(",\n"
+        "    sourceBuild = ").append(LuaQuote(options.sourceBuild)).append(",\n"
+        "    mapID = ").append(std::to_string(options.mapID)).append(",\n"
+        "    encoding = ").append(LuaQuote(kByteEncoding)).append(",\n"
+        "    flightPoints = {\n");
+    for (const FlightData::Point& point : data.points)
+    {
+        output.append("        ").append(std::to_string(point.id)).append(", ").append(FormatNumber(point.worldX)).append(", ")
+            .append(FormatNumber(point.worldY)).append(", ").append(std::to_string(point.floor)).append(",\n");
+    }
+    output.append("    },\n    flights = {\n");
+    for (const Flight& flight : data.flights)
+    {
+        output.append("        ").append(std::to_string(flight.from)).append(", ").append(std::to_string(flight.to)).append(", ")
+            .append(std::to_string(std::lround(flight.yards))).append(",\n");
+    }
+    output.append("    },\n    timeUnit = ").append(std::to_string(data.timeUnit)).append(",\n");
+    WriteByteString(output, "landmarkTimes", data.landmarkTimes);
+    WriteByteString(output, "walkTimes", data.walkTimes);
+    output += "})\n"
+        "if not success then\n"
+        "    error(\"LibNavMesh flight registration failed: \" .. tostring(errorCode) .. \": \" .. tostring(errorMessage))\n"
+        "end\n";
+
+    const fs::path outputPath = options.mapOutput / "flights.lua";
+    const fs::path temporary = outputPath.string() + ".tmp";
+    std::ofstream file(temporary, std::ios::binary);
+    file.write(output.data(), static_cast<std::streamsize>(output.size()));
+    file.close();
+    if (!file)
+    {
+        Fail("error writing output Lua file: " + outputPath.string());
+    }
+    fs::rename(temporary, outputPath);
+    std::cout << "Output: " << outputPath.string() << '\n' << std::flush;
 }
 
 void PutUnsigned(std::vector<std::uint8_t>& bytes, std::uint32_t value, int count)
@@ -7236,6 +7441,27 @@ void FinishJoinedTiles(std::vector<CompiledTile>& tiles, const std::vector<std::
     }
 }
 
+// Keep where walks to the flight points end, by the final numbers of the layer pieces, once the tiles are joined for the last time.
+void KeepFlightFloors(std::vector<CompiledTile>& tiles)
+{
+    for (CompiledTile& tile : tiles)
+    {
+        for (FlightFloor floor : tile.surfaceData.flightFloors)
+        {
+            if (floor.node >= static_cast<std::uint32_t>(kLayerNodeBase))
+            {
+                const std::int32_t node = tile.surfaceData.pieceNode[floor.node - kLayerNodeBase];
+                if (node < 0)
+                {
+                    continue; // Unreached, so it was dropped; reported as a flight point without a place.
+                }
+                floor.node = static_cast<std::uint32_t>(node);
+            }
+            tile.flightFloors.push_back(floor);
+        }
+    }
+}
+
 // Free what the tiles held only to be joined and finished.
 void ReleaseSurfaceData(std::vector<CompiledTile>& tiles)
 {
@@ -7841,16 +8067,19 @@ public:
         }
     }
 
-    void Build()
+    // Build the search graph, and the flights between the flight points given.
+    FlightData Build(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights)
     {
+        FlightData flightData;
         RunTimedStep("Collecting leaves", [&]() { CollectLeaves(); });
         RunTimedStep("Collecting portals", [&]() { CollectPortals(); });
         RunTimedStep("Choosing slides", [&]() { ChooseSlides(); });
         RunTimedStep("Grouping cluster entrances", [&]() { CollectEntrances(); });
         RunTimedStep("Computing intra-cluster costs", [&]() { ComputeIntraClusterCosts(); });
         RunTimedStep("Computing hub reachability", [&]() { ComputeHubReachability(); });
-        RunTimedStep("Choosing landmarks", [&]() { ChooseLandmarks(); });
+        RunTimedStep("Choosing landmarks", [&]() { ChooseLandmarks(seeds, flights, flightData); });
         RunTimedStep("Encoding cluster graphs", [&]() { EncodeTiles(); });
+        return flightData;
     }
 
 private:
@@ -10648,11 +10877,21 @@ private:
     // Find the travel time from an entrance to every other along a graph's arcs, infinite where there is no way.
     static void FindLandmarkTimes(const LandmarkGraph& graph, int source, std::vector<double>& times)
     {
+        FindLandmarkTimes(graph, std::vector<std::pair<double, int>>{{0.0, source}}, times);
+    }
+
+    // Find the least travel time to every entrance from any of several, each after the seconds it is given with.
+    static void FindLandmarkTimes(const LandmarkGraph& graph, const std::vector<std::pair<double, int>>& sources, std::vector<double>& times)
+    {
         thread_local std::vector<std::pair<double, int>> queue; // Kept between searches, so that it grows once per thread.
         const std::greater<> later;
         times.assign(graph.start.size() - 1, std::numeric_limits<double>::infinity());
-        times[source] = 0.0;
-        queue.assign(1, {0.0, source});
+        queue = sources;
+        for (const auto& [seconds, source] : sources)
+        {
+            times[source] = std::min(times[source], seconds);
+        }
+        std::make_heap(queue.begin(), queue.end(), later);
         while (!queue.empty())
         {
             const auto [seconds, node] = queue.front();
@@ -10678,7 +10917,7 @@ private:
 
     // Choose the map's landmarks and store every entrance's travel times from and to them. Candidates are spread over the largest
     // hub, and those are kept that save the most expansions on random training routes, every route counting the same.
-    void ChooseLandmarks()
+    void ChooseLandmarks(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights, FlightData& flightData)
     {
         std::vector<int> nodeOf(portals_.size(), -1);
         std::vector<int> entrances; // Portal of each numbered entrance.
@@ -10804,6 +11043,237 @@ private:
         }
         std::cout << '\n';
         EncodeLandmarkTimes(nodeOf, chosen, times);
+        EncodeFlights(seeds, flights, nodeOf, chosen, times, graphs[0], flightData);
+    }
+
+    /// A flight point on the graph, with its travel times to and from the entrances of its cluster.
+    struct FlightStop
+    {
+        int cluster = 0;
+        std::vector<std::pair<double, int>> leave; // Seconds to an entrance, and its number.
+        std::vector<std::pair<double, int>> arrive; // Seconds from an entrance, and its number.
+    };
+
+    // Find the travel times between a point on a leaf and the entrances of its cluster, as the runtime's flood of an endpoint's cluster
+    // does, over the slides of every fall tier: from the point, or to it in reverse. Entrances without a way are left out.
+    std::vector<std::pair<double, int>> FloodFlightStop(int leafIndex, double worldX, double worldY, bool reverse, const std::vector<int>& nodeOf) const
+    {
+        using QueueEntry = std::pair<double, int>;
+        const int cluster = leaves_[leafIndex].cluster;
+        std::vector<int> local;
+        CollectClusterPortals(cluster, local);
+        std::vector<double> times(local.size(), std::numeric_limits<double>::infinity());
+        std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> queue;
+        GraphPortal stop{};
+        stop.worldX = worldX;
+        stop.worldY = worldY;
+        // Step from a portal, or the flight point, over one leaf to its portals.
+        const auto cross = [&](const GraphPortal& portal, int leaf, int enteredSide, double seconds)
+        {
+            const double pace = kLandmarkPaces[leaves_[leaf].moveClass];
+            for (std::size_t link = leafPortalStart_[leaf]; link < leafPortalStart_[leaf + 1]; ++link)
+            {
+                const LeafPortal& next = leafPortals_[link];
+                if (next.side == enteredSide || next.side == (reverse ? kSlideOutSide : kSlideInSide))
+                {
+                    continue;
+                }
+                const GraphPortal& target = portals_[next.portal];
+                const GraphPortal& start = reverse ? target : portal;
+                const GraphPortal& end = reverse ? portal : target;
+                const double reached = seconds + WalkLength(start, end) * pace + SlideLength(end) * kLandmarkPaces[0];
+                const int index = LocalIndex(local, next.portal);
+                if (reached < times[index])
+                {
+                    times[index] = reached;
+                    queue.push({reached, index});
+                }
+            }
+        };
+        cross(stop, leafIndex, kNoSurface, 0.0);
+        while (!queue.empty())
+        {
+            const auto [seconds, current] = queue.top();
+            queue.pop();
+            if (seconds > times[current])
+            {
+                continue;
+            }
+            const GraphPortal& portal = portals_[local[current]];
+            for (int which = 0; which < 2; ++which)
+            {
+                const int leaf = which == 0 ? portal.leafA : portal.leafB;
+                if (leaves_[leaf].cluster == cluster && (portal.slide < 0 || which == (reverse ? 0 : 1)))
+                {
+                    cross(portal, leaf, which == 0 ? portal.sideA : portal.sideB, seconds);
+                }
+            }
+        }
+        std::vector<std::pair<double, int>> entrances;
+        const auto found = clusterEntrances_.find(cluster);
+        if (found != clusterEntrances_.end())
+        {
+            for (const int portal : found->second)
+            {
+                const double seconds = times[LocalIndex(local, portal)];
+                if (seconds < std::numeric_limits<double>::infinity())
+                {
+                    entrances.emplace_back(seconds, nodeOf[portal]);
+                }
+            }
+        }
+        return entrances;
+    }
+
+    // Place the flight points that have flights on the graph, and store what bounds a walk to or from each: its times from and to the
+    // landmarks, and the walking times between every two (see docs/NAVMESH_COMPILER.md#flights). graph holds the edges along the way.
+    void EncodeFlights(const std::vector<FlightSeed>& seeds, const std::vector<Flight>& flights, const std::vector<int>& nodeOf,
+        const std::vector<std::size_t>& chosen, const std::array<std::vector<std::vector<double>>, 2>& times, const LandmarkGraph& graph, FlightData& data) const
+    {
+        constexpr double kNever = std::numeric_limits<double>::infinity();
+        std::map<int, const FlightSeed*> used; // Flight points with a flight, by ID.
+        for (const FlightSeed& seed : seeds)
+        {
+            if (std::any_of(flights.begin(), flights.end(), [&](const Flight& flight) { return flight.from == seed.id || flight.to == seed.id; }))
+            {
+                used[seed.id] = &seed;
+            }
+        }
+        std::map<int, std::pair<FlightData::Point, int>> placed; // Each with its leaf.
+        for (const GraphTileView& view : views_)
+        {
+            for (const FlightFloor& floor : view.tile->flightFloors)
+            {
+                if (!used.contains(floor.id))
+                {
+                    continue;
+                }
+                const int sampleX = floor.cell % kCellsPerAxis * kRasterPerCell + floor.sample % kRasterPerCell;
+                const int sampleZ = floor.cell / kCellsPerAxis * kRasterPerCell + floor.sample / kRasterPerCell;
+                const bool ground = floor.node < static_cast<std::uint32_t>(kLayerNodeBase);
+                const int leaf = ground ? LeafAtSample(view, sampleX, sampleZ) : LeafOfNode(view, floor.cell, static_cast<int>(floor.node));
+                if (leaf >= 0)
+                {
+                    const FlightData::Point point{floor.id, view.tile->originZ + (sampleZ + 0.5) * kRuntimeRasterStep,
+                        view.tile->originX + (sampleX + 0.5) * kRuntimeRasterStep, ground ? 0 : KeyOf(leaves_[leaf])};
+                    placed[floor.id] = {point, leaf};
+                }
+            }
+        }
+        double farthest = 0.0;
+        for (const auto& [id, seed] : used)
+        {
+            const auto found = placed.find(id);
+            if (found == placed.end())
+            {
+                std::cout << "Flights: no way to flight point " << id << " " << seed->name << ", so its flights are left out\n";
+                continue;
+            }
+            farthest = std::max(farthest, std::hypot(found->second.first.worldX - seed->worldX, found->second.first.worldY - seed->worldY));
+        }
+        for (const Flight& flight : flights)
+        {
+            if (placed.contains(flight.from) && placed.contains(flight.to))
+            {
+                data.flights.push_back(flight);
+            }
+        }
+        if (data.flights.empty())
+        {
+            return;
+        }
+
+        std::vector<FlightStop> stops;
+        std::size_t layered = 0;
+        for (const auto& [id, place] : placed)
+        {
+            const auto& [point, leaf] = place;
+            data.points.push_back(point);
+            layered += point.floor != 0 ? 1 : 0;
+            stops.push_back({leaves_[leaf].cluster, FloodFlightStop(leaf, point.worldX, point.worldY, false, nodeOf),
+                FloodFlightStop(leaf, point.worldX, point.worldY, true, nodeOf)});
+        }
+
+        // Walking times between flight points. Two in one cluster may be joined without passing an entrance, so theirs is the straight line's.
+        const std::size_t count = stops.size();
+        std::vector<double> walks(count * count, kNever);
+        std::size_t apart = 0;
+        ParallelFor(count, [&](std::size_t from)
+        {
+            thread_local std::vector<double> reached;
+            FindLandmarkTimes(graph, stops[from].leave, reached);
+            for (std::size_t to = 0; to < count; ++to)
+            {
+                double& walk = walks[from * count + to];
+                if (stops[from].cluster == stops[to].cluster)
+                {
+                    walk = std::hypot(data.points[to].worldX - data.points[from].worldX, data.points[to].worldY - data.points[from].worldY) * kLandmarkWalkPace;
+                    continue;
+                }
+                for (const auto& [seconds, node] : stops[to].arrive)
+                {
+                    walk = std::min(walk, reached[node] + seconds);
+                }
+            }
+        });
+        // Per flight point and landmark: the least time from the landmark to the point, and the most the way from there to the landmark can
+        // save; then for a walk that starts at the point, the most time from the landmark and the least to it. Infinite where nothing holds.
+        std::vector<std::array<double, 4>> bounds;
+        for (const FlightStop& stop : stops)
+        {
+            for (const std::size_t landmark : chosen)
+            {
+                const std::vector<double>& from = times[0][landmark];
+                const std::vector<double>& to = times[1][landmark];
+                std::array<double, 4> bound = {kNever, stop.arrive.empty() ? kNever : 0.0, stop.leave.empty() ? kNever : 0.0, kNever};
+                for (const auto& [seconds, node] : stop.arrive)
+                {
+                    bound[0] = std::min(bound[0], from[node] + seconds);
+                    bound[1] = std::max(bound[1], to[node] - seconds);
+                }
+                for (const auto& [seconds, node] : stop.leave)
+                {
+                    bound[2] = std::max(bound[2], from[node] - seconds);
+                    bound[3] = std::min(bound[3], to[node] + seconds);
+                }
+                bounds.push_back(bound);
+            }
+        }
+
+        double longest = 0.0;
+        for (const double walk : walks)
+        {
+            longest = walk < kNever ? std::max(longest, walk) : longest;
+            apart += walk < kNever ? 0 : 1;
+        }
+        for (const std::array<double, 4>& bound : bounds)
+        {
+            for (const double seconds : bound)
+            {
+                longest = seconds < kNever ? std::max(longest, seconds) : longest;
+            }
+        }
+        data.timeUnit = std::max(1, static_cast<int>(std::ceil(longest * 1000.0 / (kLandmarkNoTime - 1))));
+        // Rounded so that a bound made from them never exceeds the walk.
+        const auto put = [&](std::vector<std::uint8_t>& bytes, double seconds, bool up)
+        {
+            const double units = seconds * 1000.0 / data.timeUnit;
+            PutU16(bytes, seconds < kNever ? static_cast<unsigned int>(up ? std::ceil(units) : std::floor(units)) : kLandmarkNoTime);
+        };
+        for (const std::array<double, 4>& bound : bounds)
+        {
+            put(data.landmarkTimes, bound[0], false);
+            put(data.landmarkTimes, bound[1], true);
+            put(data.landmarkTimes, bound[2], true);
+            put(data.landmarkTimes, bound[3], false);
+        }
+        for (const double walk : walks)
+        {
+            put(data.walkTimes, walk, false);
+        }
+        std::cout << "Flights: " << data.flights.size() << " between " << count << " flight points, " << layered << " of them on layer pieces, at most "
+            << std::round(farthest * 100.0) / 100.0 << " yd from the flight master's position; " << apart << " pairs have no walk; longest time "
+            << std::lround(longest) << " s, in units of " << data.timeUnit << " ms\n";
     }
 
     // Record which candidates would save each entrance that the search of a route expands. A* expands an entrance when its time from the
@@ -11720,6 +12190,7 @@ void CompileMap(const Options& options)
     LoadWmoLiquids(*obstacles, liquids);
     const std::vector<FlightSeed> seeds = ReadFlightSeeds(VersionRootOfMap(options.mapInput), options.mapID);
     std::cout << "Reachability: " << seeds.size() << " flight points of flight masters on the map\n";
+    const std::vector<Flight> flights = ReadFlights(VersionRootOfMap(options.mapInput), seeds);
     // Each tile's surfaces at the cull point, cached on disk until the map-wide pass knows what to cull.
     const fs::path cacheDirectory = fs::temp_directory_path() / ("navmesh_compile_" + std::to_string(options.mapID) + "_"
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -11920,6 +12391,7 @@ void CompileMap(const Options& options)
     RunTimedStep("Joining tiles", [&]() { JoinSurfaceTiles(compiled, &reached); });
     RunTimedStep("Finishing tiles", [&]() { FinishJoinedTiles(compiled, &refinish); });
     RunTimedStep("Dropping unreached slides", [&]() { DropUnreachedSlides(compiled, reached); });
+    KeepFlightFloors(compiled);
     ReleaseSurfaceData(compiled);
     // Only with --report: nothing in the data needs it, and it searches around millions of carved triangles.
     if (options.report)
@@ -11928,8 +12400,9 @@ void CompileMap(const Options& options)
     }
     PrintSurfaceSummary(compiled, options.report);
     PrintLiquidSummary(compiled, liquids);
-    MapGraphBuilder(compiled).Build();
+    const FlightData flightData = MapGraphBuilder(compiled).Build(seeds, flights);
     WriteMapTiles(options, compiled);
+    WriteFlights(options, flightData);
     std::cout << "Compiled " << compiled.size() << " tiles in "
         << FormatDuration(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()) << '\n';
 }

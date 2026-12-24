@@ -6,9 +6,9 @@ How the compiled data models the parts of the world beyond bare terrain: placed 
 
 1. **Walkable surfaces**: done.
 2. **Costs in time, and liquids**: done.
-3. **[Off-mesh links](#step-3-off-mesh-links)**: flight paths first, then portals and the hearthstone. Not started.
+3. **[Travel links](#step-3-travel-links)**: flight links first, then transport links, teleport links and the hearthstone link. The flight data is compiled; the search does not use it yet.
 
-[Jumps and drops](#jumps-and-drops) are not numbered: they build on steps 1 and 2 and can come before or after step 3.
+[Jumps and drops](#jumps-and-drops) are not numbered: they build on steps 1 and 2 and come after step 3.
 
 Correctness comes first and search speed is tuned afterward. Every change is measured before and after on the four axes of [AGENTS.md](../AGENTS.md#performance-measurements), with the disk and memory cost recorded in the [field budget](NAVMESH_COMPILER.md#field-budget). Agents do not bump the schema, LibStub or TOC versions; nothing has been released, so the format changes in place at schema version 1 and the user decides when that ends.
 
@@ -45,7 +45,7 @@ The terrain runs on under placed models and whole cities, and much of a map is s
 - **Flight points seed reachability.** Each flight master's flight point, a `TaxiNodes` row with the Alliance or Horde bit in `Flags`, seeds the walkable floor nearest to it in its column, within step height. Every one lies within 0.61 yd of a floor, and the compiler reports any that has none. Nodes without either bit are transport markers, quest-path waypoints and unused nodes, and some lie on unreachable ground (`Generic, World target` is on the terrain buried under Stormwind), so they do not seed. A map without flight masters, such as map 2991 or an instance, is seeded by open ground instead: the ground of a column without collision at any height.
 - **Walking joins floors both ways** within step height, inside tiles and across their seams. Steep terrain, 50° or more, joins nothing: nobody walks on it. It stays unless it touches only dropped ground, such as steep terrain sealed under a ramp, where a bare steep sample would keep the ramp from covering a [buried cliff](#buried-cliffs) and cut the ramp off from the ground above.
 - **Slides lead one way,** from the floors at a stored [slide](#slides)'s mouth to those where it lands, whatever fall limit a query uses.
-- **Links are not modeled yet** (boats, zeppelins, elevators, portals), so ground that only a link reaches is dropped. The top of Teldrassil, reached only by the portal from Rut'theran Village, is dropped for now.
+- **[Travel links](#step-3-travel-links) are not modeled yet**, so ground that only a travel link reaches is dropped. The top of Teldrassil, reached only by the portal from Rut'theran Village, is dropped for now.
 - **Everything the flood misses is dropped,** ground and layer pieces alike. Interiors reached through doors or stairs, such as Karazhan and the Undercity, stay. The terrain buried under city streets is dropped.
 
 Compared with seeding from open sky, this drops about 9.3 million yd² more on Azeroth and 14.0 million on Kalimdor, two thirds of it in regions under 10,000 yd². The large regions were checked in game: on Azeroth the ocean, Gilneas, the range between Tirisfal and Silverpine and other mountain ranges; on Kalimdor the land around Razorfen Kraul, the range between Orgrimmar and Azshara, the Azshara bowl and other mountains. All of them are unreachable.
@@ -89,7 +89,7 @@ This recodes 1,788 triangles on Azeroth, 2,197 on Kalimdor and 46 on map 2991. N
 
 Places to check after a change to the surfaces:
 
-- **Blackrock Mountain.** The stormwind-blackrock destination (worldX −7952.6, worldY −1139.6) is on the ramp into the mountain (WMO `md_cavetunnel01`), 8.3 yd above the terrain sealed under it. The ramp joins the terrain at its foot, near −7959.9, −1157.7.
+- **Blackrock Mountain.** The ramp into the mountain (WMO `md_cavetunnel01`) is, at worldX −7952.6, worldY −1139.6, 8.3 yd above the terrain sealed under it. The ramp joins the terrain at its foot, near −7959.9, −1157.7.
 - **Burning Steppes lavabridge** (M2, worldX −8507, worldY −2560). The deck, about 2.3 yd above the ground, is joined to the road at both ends.
 - **Redridge road doorway** (worldX −8545, worldY −2560). About 10 yd wide, with low rubble that counts as ground at a 1.15 yd step height.
 - **Thandol Span and Dun Algaz.** The plaguelands-stranglethorn route crosses both; neither is passable on terrain alone.
@@ -152,13 +152,57 @@ The rules are in [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#rules), with the measur
 
 Jumps that rely on movement exploits, such as climbing steep slopes by repeated jumping, are out of scope. Values still to measure are listed in [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md#still-to-measure).
 
-## Step 3: Off-Mesh Links
+## Step 3: Travel Links
 
-Flight paths need the `TaxiNodes`, `TaxiPath` and `TaxiPathNode` DB2 tables, which the [export](EXPORTED_ASSETS.md#re-exporting-the-source-data) includes but the compiler does not read yet.
+Travel links do not enter the cluster graph. A query that can use some builds a small graph of its own over the walking search, described under [Search](#travel-link-search), so the cluster graph, its landmarks and its heuristic stay those of walking, and a query without travel links costs what it did.
 
-Each flight master becomes a link between the leaves at its position, with an edge per `TaxiPath` route. Flight time is not stored in the data and speed varies along a flight; a model fitted from logged flights, for example a fixed takeoff and landing overhead plus the flown length from `TaxiPathNode` over a cruise speed, or a cost per path segment if speed follows segment length, may avoid measuring every route. Which flight paths a character knows is only visible in game while the flight map is open, so the runtime needs the caller or a recorder to supply the usable nodes. Faction comes from the node data.
+### Flight Links
 
-Links can make a route cheaper than the straight line, which breaks the current heuristic. Landmark distances computed offline over the graph with every possible link stay admissible for any subset of links. The hearthstone's destination depends on the character's bind point, so it needs its own bound.
+Each `TaxiPath` row between two flight points of a map is a flight link.
+
+- **Flight time** is the straight-line length through the route's `TaxiPathNode` points at 30 yd/s, without a fixed part for takeoff and landing. Timed in game, Lakeshire to Darkshire took 60.8 s against 60.4 s from its length, and Darkshire to Sentinel Hill 93.3 s against 93.1 s, and Ironforge to Thelsamar 101.5 s against 101.2 s. The excess does not grow with the length, so it is likely a delay at landing, and is left out. No flight on Kalimdor has been timed; Mount Hyjal's may be faster.
+- **Connected flights** are flown as one, without landing between them. No row of the taxi tables holds such a route; the game seems to join the points of its flights and, at some flight points, to leave out those around the one in the middle. Timed in game, Sentinel Hill to Ironforge circled at Stormwind's gate and took 325.4 s, 14.6 s less than its two flights together, and Thelsamar to Stormwind passed in front of Ironforge's gate and took 278.6 s, 40.6 s less. The saving seems to belong to the flight point in the middle: large at Stormwind, Ironforge and the Undercity, none at most others, though this rests on timers of unknown origin. No rule tried on the route points gives it everywhere, neither a fixed number of points left out, nor a distance from the flight point, nor joining where the two routes come close. So the times are added up, which makes a flight through those cities seem 15 to 75 s slow.
+- **The caller chooses the flights.** Which flight points a character knows is only visible in game while the flight map is open, so the caller passes them with every query: `options.flightPoints = { [nodeID] = true }`, by `TaxiNodes` ID, the `nodeID` that the game's taxi API returns. A flight is used only when both its ends are in the table. Without the table, or with an empty one, a route uses no flights; unknown IDs are ignored. The library reads the table when the search starts and neither records nor saves it.
+- **No rules of its own.** No flight joins opposing factions, so the library checks no faction, and it checks no class either. The druids' flights out of Moonglade leave from nodes of their own, 62 to Rut'theran Village and 63 to Thunder Bluff, and are sometimes a druid's only way out, so a caller adds the node when the player is a druid. The Eastern Plaguelands towers, 84 to 87, are likewise up to the caller. These nodes have a `CharacterBitNumber` of 0, so the game may not report them as known (not checked in game).
+- **Cost** is the flight time alone. Players often prefer a flight to a shorter walk, so nothing is added to discourage one.
+- **Left out:** the four flights to and from Alterac Valley, which cross maps, and the second of two identical rows from Plaguewood Tower to Northpass Tower.
+
+**Data.** One generated file per map, [`flights.lua`](NAVMESH_COMPILER.md#flights), since no flight joins the two continents: per flight point its ID, position, floor and landmark times; per flight its two IDs and its length, so that the speed stays a constant of the library; and the walking time between every two flight points, as a lower bound. Azeroth has 131 flights between 34 flight points and Kalimdor 160 between 37.
+
+**Route.** Waypoints stay a flat list. The waypoint at the boarding point has `travelLink = { type = "flight", from = nodeID, to = nodeID }`, and the next waypoint is the arrival point. The map shows a flight as a straight line in a color of its own, since its real curve would need the route's points in memory. Flights taken one after another become one travel link, from the first flight point to the last, since the game flies them as one.
+
+### Travel Link Search
+
+The nodes of the small graph are the origin, the destination and the ends of the usable travel links. Its edges are the travel links, whose times are known, and the walks between nodes, which start as lower bounds: from [landmarks](PATH_SEARCH.md#landmarks) and the straight line for a walk from the origin or to the destination, and from the stored times between flight points, scaled to the query's speeds as landmark times are.
+
+1. Find the fastest route through the small graph.
+2. If one of its walks is still a lower bound, run the cluster search for that walk, put its cost in the graph and go back to 1. A walk without a route is removed.
+3. Otherwise the route is the fastest: every other was slower even by its lower bounds. Only its walks are then refined and smoothed.
+
+A landmark bound holds only for a walk that leaves its cluster, so two nodes in one cluster use the straight line. Endpoints with other floors under them use it too.
+
+A walk leads to a flight or to the destination, never to another walk. Two walks are no faster than the one between their ends, but by the rounding of costs could seem so, and the route would then pass a flight point for no reason.
+
+The walks of a query share one search context, and each endpoint is located and flooded once. Walks to and from a flight point on a layer piece start on its stored floor.
+
+**Walks that do not exist** are ruled out by the [hubs](PATH_SEARCH.md#reachability-hubs) where possible: a walk between two clusters leaves by an entrance that reaches every hub the arrival entrance reaches, and every hub that reaches the first reaches the second. The search looks for such a pair among the entrances around both ends, or, at an end already flooded, only those its flood reached. It checks every walk of a route this way before it searches any of them, so a walk that does not exist needs no flood at its flight point, the largest cost of a walk that fails, and wastes no search of the route's other walks.
+
+Checked on the desktop with 64 random long queries per map, each with half or all of one faction's flight points, at 7 and at 14 yd/s:
+
+- **Correctness:** every fourth query was also searched with every walk exact, and gave the same time. No walk was faster than its lower bound, no walk that the hubs ruled out exists, and no route was slower than walking by more than 0.5 s.
+- **Walking searches:** 2 in the median, at most 4 for 90% of the queries with a route, and at most 12. A short query, about 265 yd, needed only the plain walking search.
+- **Work:** over the queries with a route, 29 to 51% fewer Lua instructions in total than without flights, as two short walks often replace one long one. Single long queries took up to 2.6 times as many.
+- **No route:** the hubs rule out most walks. The no-route [benchmark route](PATH_SEARCH_OPTIMIZATION.md#benchmark-routes) with every flight point runs no walking search, for 1.9 times the instructions of the walking query that fails, where checking only which hubs reach each end took 17 times. Over 96 long queries per map, one without a route takes at most 2.8 M instructions, instead of 23.6 M.
+
+**Thunder Bluff** can be reached only by flight, since its lifts are not modeled. Its flight point accordingly has no stored walk to it, which accounts for every missing pair in `walkTimes`.
+
+Transport, teleport and hearthstone links fit the same graph as more edges, also between maps, since each walk stays on one map.
+
+### Transport and Teleport Links
+
+Transport links can come from the same tables: the boat and zeppelin routes are `TaxiPath` rows too, and the nodes where they stop have a `Delay`, 30 or 60 s. Some routes run between maps. A stop is the position of the vehicle, not where players board, and the tables checked do not show which routes are in service.
+
+Teleport links come later because the client tables give only their entrance. An `AreaTrigger` row holds the position and size of the area that teleports, but no destination: its `AreaTriggerActionSetID` leads to a table with only an ID and flags. Every table that could be exported was searched for the two triggers of the portal between Rut'theran Village (542) and Darnassus (527), and none links a trigger to its exit or marks it as a teleport; the `Waypoint` tables, which might have, are empty. The hotfix cache has nothing either. Search again only if the game build changes. The exits would have to be recorded in game.
 
 ## Backlog
 
