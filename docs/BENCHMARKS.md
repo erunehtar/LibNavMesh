@@ -508,3 +508,38 @@ A correctness fix to the lengths of cluster edges. Where a segment crossed layer
 - **Other routes barely change:** `quality.lua` loses no route. On Azeroth, one random query is over 0.5% slower, by 0.4 s: two dry routes tie to within 0.03 s in the cluster search, and smoothing shortens the other one more. Travel times on Kalimdor are unchanged, and the data of map 2991 is byte-identical.
 - **Data changes** in 272 files of Azeroth and 9 of Kalimdor. `validate_map.lua` now fails when an edge stores no swimming but its path swims more than 5 yd; it rejects 15 tiles of the old Azeroth data.
 - **Compile time** of the three maps is 6:04 instead of 6:03, from one run each.
+
+## Endpoints Snapped to Building Floors (2026-12-24)
+
+A correctness fix to locating endpoints. An endpoint that no floor holds moved only to terrain; it now moves to the nearest walkable surface, terrain or layer piece. The distance to a sample, of a layer piece or of a masked triangle, is measured to its edge instead of its center, and the moved point also offers the other floors there. The figures before are those of [Swum Layer Pieces in Edge Lengths](#swum-layer-pieces-in-edge-lengths-2026-12-24), and in game those of [Boats, Zeppelins and Skyboats](#boats-zeppelins-and-skyboats-2026-12-24). Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds. In game, each time is the median of 12 synchronous calls of `/libnavmesh benchmark`.
+
+| Axis | Before | Fixed | Before in game | Fixed in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 69 points | 119 ms, 3.84 MiB | 118 ms, 3.84 MiB | 214 ms | 217 ms |
+| stratholme-thandol, 164 points | 152 ms, 4.38 MiB | 152 ms, 4.38 MiB | 279 ms | 281 ms |
+| plaguelands-stranglethorn, 390 points | 502 ms, 14.31 MiB | 504 ms, 14.31 MiB | 915 ms | 917 ms |
+| goldshire-westfall, 22 points before and 25 now | 66 ms, 3.70 MiB | 70 ms, 3.51 MiB | 118 ms | 125 ms |
+| no-route | 13 ms, 1.51 MiB | 13 ms, 1.51 MiB | 24 ms | 24 ms |
+| stormwind-diremaul, walking and transports | 291 ms, 8.13 MiB | 292 ms, 8.13 MiB | 562 ms | 544 ms |
+| undercity-gromgol, walking and transports | 74 ms, 4.23 MiB | 74 ms, 4.23 MiB | 138 ms | 140 ms |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 87.7 / 97.1 / 5.0 MiB | 87.7 / 97.1 / 5.0 MiB | 190 MiB, all three | 189 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 37.9 / 42.2 / 1.9 MiB | 37.9 / 42.2 / 1.9 MiB | | |
+| Disk, all data | 82.02 MiB | 82.02 MiB | | |
+
+With every flight point of both factions, in game, without and with the transports of both factions:
+
+| Route | Flights before | Flights | Flights, `faction all` before | Flights, `faction all` |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock | 149 ms | 149 ms | 151 ms | 152 ms |
+| stratholme-thandol | 147 ms | 144 ms | 148 ms | 147 ms |
+| plaguelands-stranglethorn | 222 ms | 220 ms | 227 ms | 227 ms |
+| goldshire-westfall | 119 ms | 124 ms | 120 ms | 127 ms |
+| no-route | 30 ms | 29 ms | 38 ms | 37 ms |
+| stormwind-diremaul | 334 ms | 303 ms | | 311 ms |
+| undercity-gromgol | 143 ms | 143 ms | | 144 ms |
+
+- **More endpoints have a route:** `quality.lua` gains 51 routes on Azeroth and 11 on Kalimdor in the random sets and loses none. From -8878.443, 667.429 in Stormwind, 0.35 yd off the floor, every route used to fail.
+- **goldshire-westfall is slower, 6% on the desktop and 4 to 6% in game, because its route changed:** its destination is on no walkable surface, and moves 1.4 yd to a layer piece instead of 13.3 yd to terrain. The route is longer, 218.4 s instead of 212.2 s of travel. It is the only benchmark route with a moved endpoint.
+- **A snap costs more:** reading the layer pieces adds 0.2 to 1.0 ms on the desktop at three points with a surface within 1.5 yd, and 6.4 ms, 6.9 instead of 0.5 ms, at one whose nearest surface is about 30 yd away.
+- **Some routes start or end elsewhere:** between ground and a floor on the two sides of a barrier, the nearer one is taken even when the way from it is longer, as in one random query on map 2991, 16.5 s instead of 1.6 s.
+- **stormwind-diremaul in game** is faster for the earlier fix to its route's edge lengths, which was not measured in game.

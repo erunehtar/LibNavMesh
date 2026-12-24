@@ -57,7 +57,7 @@ Every field of the optional `options` table is optional too:
 | `groundSpeed` | Speed on the ground, in yards per second | The player's current run speed |
 | `swimSpeed` | Swim speed, in yards per second | The player's current swim speed |
 | `deepWaterPenalty` | How many times more than other water the search counts deep water, where the player fatigues; at least 1 | 4 |
-| `snapRadius` | How far, in yards, an endpoint off walkable ground may move to reach it; 0 never moves it | 40 |
+| `snapRadius` | How far, in yards, an endpoint on no walkable surface may move to reach one; 0 never moves it | 40 |
 | `maxFallHeight` | Fall limit, in yards: a route slides down a steep slope only where the fall is shorter than this; at least 13 | 13 |
 | `flightPoints` | Flight points the route may fly between, as a table with their `TaxiNodes` IDs as keys: `{ [2] = true, [12] = true }` | None: the route uses no flights |
 | `faction` | `"Alliance"` or `"Horde"`, the faction of the player: the route may take that faction's boats, zeppelins and skyboats, and the neutral ones | None: the route uses no transports |
@@ -99,7 +99,7 @@ The time of a transport includes the average wait, half the time it takes to com
 | --- | --- |
 | `INVALID_ARGUMENT` | A position, option or handle is not valid |
 | `NO_COVERAGE` | The data does not cover an endpoint, or the endpoints are on different maps and no transport allowed joins them |
-| `NO_PATH` | No route exists, or no walkable ground lies within `snapRadius` of an endpoint |
+| `NO_PATH` | No route exists, or no walkable surface lies within `snapRadius` of an endpoint |
 | `SEARCH_FAILED` | `FindPathAsync` only: the search stopped on an error, such as a script timeout; a route may still exist |
 | `UI_UNAVAILABLE` | `ShowPath` only: the World Map is not available |
 
@@ -109,7 +109,7 @@ The time of a transport includes the average wait, half the time it takes to com
 - **Slopes.** Nobody can walk on surfaces of 50 degrees or more. A route never climbs or crosses them, and goes down one only where the player slides to the bottom in a fall shorter than `maxFallHeight`.
 - **Objects.** Trees, fences, walls and buildings block the way, and their floors, stairs, bridges and ramps can be walked on. The data suits the largest player character, so every race fits.
 - **Floors.** A position has no height. Where floors overlap, an endpoint is on the ground, and on the floors above it only if the ground has no route.
-- **Endpoints off walkable ground,** for example inside a tree or on a cliff, move to the nearest walkable ground within `snapRadius`, and the route starts or ends there.
+- **Endpoints on no walkable surface,** for example inside a tree, on a cliff or just off a bridge, move to the nearest one within `snapRadius`, whether ground or the floor of a building, bridge or dock, and the route starts or ends there.
 
 Every segment of a route is checked against these rules before it is returned.
 

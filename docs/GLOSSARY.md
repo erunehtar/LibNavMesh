@@ -76,7 +76,7 @@ The search uses flight and transport links; the others are planned. See [WORLD_F
 ## Query Phases
 
 - **Endpoint location**: finding the leaf under the origin and the destination.
-- **Endpoint snap**: moving an endpoint that lies on no floor to the nearest walkable ground within the snap radius, so a route can start inside a tree or a wall.
+- **Endpoint snap**: moving an endpoint that lies on no floor to the nearest walkable ground or layer piece within the snap radius, so a route can start inside a tree or a wall.
 - **Endpoint flood**: a portal search inside the origin's cluster (forward) and the destination's cluster (backward) that connects each endpoint to the entrances it can use.
 - **Abstract search**: A\* over the cluster graph from the origin's entrances to the destination's entrances.
 - **Refinement**: turning each abstract hop into real portals, by a portal search limited to that hop's cluster.

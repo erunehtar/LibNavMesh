@@ -277,8 +277,8 @@ local TRANSPORT = {
 local TILE_ENDPOINT_GRID_TOLERANCE = 0.002 -- Grid units a route endpoint may lie outside its tile grid; covers seam gaps from tile origins up to 0.0013 yd off the tile grid.
 local PARALLEL_EPSILON = 0.000000000001 -- Below this, a denominator or slope difference counts as zero.
 local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floating-point rounding.
-local ENDPOINT_SNAP_RADIUS = 40 -- Default yards searched for present terrain around an endpoint that is not on it, such as one inside a placed object.
-local ENDPOINT_SNAP_INSET = 0.01 -- Yards a snapped endpoint is moved from the nearest triangle's edge toward its centroid.
+local ENDPOINT_SNAP_RADIUS = 40 -- Default yards searched for a walkable surface around an endpoint that is on none, such as one inside a placed object.
+local ENDPOINT_SNAP_INSET = 0.01 -- Yards a snapped endpoint is moved from the edge of the nearest triangle or sample toward its center.
 
 -- Leaf triangle geometry
 -- Vertices of each triangle type as {x, z}, in units of half its leaf side.
@@ -387,7 +387,7 @@ local PATH_OVERLAY = {
 --- @field groundSpeed number? Yards per second on the ground.
 --- @field swimSpeed number? Yards per second in water the player swims in.
 --- @field deepWaterPenalty number? Cost of deep water, where the player fatigues, as a multiple of swimming elsewhere; at least 1, default 4.
---- @field snapRadius number? Yards an endpoint off walkable ground may move to reach it; default 40, and 0 fails such a query instead.
+--- @field snapRadius number? Yards an endpoint on no walkable surface may move to reach one; default 40, and 0 fails such a query instead.
 --- @field maxFallHeight number? Yards; a route slides down steep ground only where each single fall is shorter. At least 13, the default.
 --- @field flightPoints table<integer, boolean>? Flight points the route may fly between, by TaxiNodes ID; without any, it uses no flights.
 --- @field faction "Alliance"|"Horde"? Faction of the player: the route may use its boats, zeppelins and skyboats and the neutral ones; when nil, it uses none.
@@ -2329,7 +2329,7 @@ end
 --- Locate an endpoint's leaf: the ground triangle or layer piece under it, or the nearest one within the snap radius.
 --- Where floors overlap, an endpoint stands on the ground, or without walkable ground on the lowest layer piece, and the caller may
 --- try the other pieces. Placed objects block the ground under them, and nobody can stand on steep ground, so an endpoint inside a
---- building, against a tree or on a cliff may lie on no floor: it then moves to the nearest walkable ground.
+--- building, against a tree or on a cliff may lie on no floor: it then moves to the nearest walkable ground or layer piece.
 --- @param context LibNavMesh.SearchContext Query state, for its tiles and caches.
 --- @param tile LibNavMesh.CompiledTile Compiled tile containing the endpoint.
 --- @param worldPosition LibNavMesh.WorldPosition Endpoint to locate.
@@ -2407,12 +2407,21 @@ local function LocateEndpoint(context, tile, worldPosition, snapRadius)
     local bestTile, bestKey, bestX, bestY, bestCenterX, bestCenterY
     local bestDistance = snapRadius * snapRadius
 
-    --- Keep a candidate point if it is the nearest so far; a center, when given, is where to move it off the leaf's edge.
+    --- Keep a leaf's nearest point if it is the nearest so far, with a center toward which to move it off the edge.
     local function Consider(candidateTile, leafKey, x, y, centerX, centerY)
         local distance = (x - worldX) ^ 2 + (y - worldY) ^ 2
-        if distance < bestDistance or (distance == bestDistance and not bestKey) then
+        -- The ground wins a tie with a layer piece.
+        local winsTie = distance == bestDistance and (not bestKey or bestKey >= SURFACE.PIECE_LEAF_BASE and leafKey < SURFACE.PIECE_LEAF_BASE)
+        if distance < bestDistance or winsTie then
             bestTile, bestKey, bestDistance, bestX, bestY, bestCenterX, bestCenterY = candidateTile, leafKey, distance, x, y, centerX, centerY
         end
+    end
+
+    --- Consider the nearest point of a sample's square, given by its place in the tile.
+    local function ConsiderSample(candidateTile, leafKey, tileSampleX, tileSampleZ)
+        local lowX, lowY = candidateTile.originZ + tileSampleZ * SURFACE.STEP, candidateTile.originX + tileSampleX * SURFACE.STEP
+        Consider(candidateTile, leafKey, max(lowX, min(lowX + SURFACE.STEP, worldX)), max(lowY, min(lowY + SURFACE.STEP, worldY)),
+            lowX + SURFACE.STEP / 2, lowY + SURFACE.STEP / 2)
     end
 
     for radius = 0, floor(snapRadius / cellSide) + 1 do
@@ -2430,7 +2439,7 @@ local function LocateEndpoint(context, tile, worldPosition, snapRadius)
                     if nearbyTile then
                         local nearbyTileIndex = nearbyTile.tileY * WORLD_TILES_PER_AXIS + nearbyTile.tileX
                         local _, leafX, leafZ, size = GetAdaptiveCell(nearbyTile, nearbyCellX, nearbyCellZ)
-                        local nearbyMask = Surface.GetCellSurface(nearbyTile, nearbyCellX, nearbyCellZ)
+                        local nearbyMask, nearbyLayer = Surface.GetCellSurface(nearbyTile, nearbyCellX, nearbyCellZ)
                         local gridX = (worldY - nearbyTile.originX) / TILE_GRID_STEP
                         local gridZ = (worldX - nearbyTile.originZ) / TILE_GRID_STEP
                         for triangleType = 0, 3 do
@@ -2444,8 +2453,7 @@ local function LocateEndpoint(context, tile, worldPosition, snapRadius)
                                     for pieceSample = 0, side * side - 1 do
                                         if piece[pieceSample] then
                                             local pieceX = pieceSample % side
-                                            Consider(nearbyTile, leafKey, nearbyTile.originZ + (leafZ * side + (pieceSample - pieceX) / side + 0.5) * SURFACE.STEP,
-                                                nearbyTile.originX + (leafX * side + pieceX + 0.5) * SURFACE.STEP)
+                                            ConsiderSample(nearbyTile, leafKey, leafX * side + pieceX, leafZ * side + (pieceSample - pieceX) / side)
                                         end
                                     end
                                 else
@@ -2460,6 +2468,19 @@ local function LocateEndpoint(context, tile, worldPosition, snapRadius)
                                 end
                             end
                         end
+
+                        if nearbyLayer > 0 then
+                            local firstPiece, pieceCount = Surface.ReadLayerCell(nearbyTile, nearbyLayer)
+                            for piece = 0, pieceCount - 1 do
+                                local leafKey = Surface.GetNodeLeafKey(nearbyTileIndex, nearbyCellX, nearbyCellZ, SURFACE.NODE_BASE + piece)
+                                for pieceSample = 0, side * side - 1 do
+                                    if Surface.PieceHas(nearbyTile, firstPiece + piece, pieceSample) then
+                                        local pieceX = pieceSample % side
+                                        ConsiderSample(nearbyTile, leafKey, nearbyCellX * side + pieceX, nearbyCellZ * side + (pieceSample - pieceX) / side)
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -2467,18 +2488,17 @@ local function LocateEndpoint(context, tile, worldPosition, snapRadius)
     end
     if not bestKey then
         return nil
-    end
+    end --- @cast bestTile -nil
 
-    -- Move a point on a triangle's edge inside it, so the search and verification see it there; a sample's center is inside.
-    if bestCenterX then
-        local towardX, towardY = bestCenterX - bestX, bestCenterY - bestY
-        local length = sqrt(towardX * towardX + towardY * towardY)
-        if length > 0 then
-            local step = min(ENDPOINT_SNAP_INSET, length / 2) / length
-            bestX, bestY = bestX + towardX * step, bestY + towardY * step
-        end
+    -- Move a point on a leaf's edge inside it, so the search and verification see it there.
+    local towardX, towardY = bestCenterX - bestX, bestCenterY - bestY
+    local length = sqrt(towardX * towardX + towardY * towardY)
+    if length > 0 then
+        local step = min(ENDPOINT_SNAP_INSET, length / 2) / length
+        bestX, bestY = bestX + towardX * step, bestY + towardY * step
     end
-    return bestTile, bestKey, bestX, bestY
+    -- Locate the moved point as any other, which finds the other floors there too.
+    return LocateEndpoint(context, bestTile, { mapID = worldPosition.mapID, worldX = bestX, worldY = bestY }, 0)
 end
 
 -- The A* searches keep a binary min-heap as two parallel arrays, node keys and their scores, plus a size in a local of their own.
@@ -5845,7 +5865,8 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
     if originFloor and originFloor > 0 then
         originLeafKey, originX, originY = originFloor, origin.worldX, origin.worldY
         if trip then
-            Surface.LocatePlace(trip, tile, origin, snapRadius) -- Its floods are kept with the place.
+            local _, _, placeX, placeY = Surface.LocatePlace(trip, tile, origin, snapRadius) -- Its floods are kept with the place, which may have moved.
+            originX, originY = placeX, placeY
         end
     elseif trip then
         tile, originLeafKey, originX, originY, originFloors = Surface.LocatePlace(trip, tile, origin, snapRadius)
@@ -5853,12 +5874,13 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
         tile, originLeafKey, originX, originY, originFloors = LocateEndpoint(context, tile, origin, snapRadius)
     end
     if not tile then
-        return nil, "NO_PATH", format("no walkable terrain within %g yd of the origin", snapRadius)
+        return nil, "NO_PATH", format("no walkable surface within %g yd of the origin", snapRadius)
     end --- @cast originLeafKey -nil
     if destinationFloor and destinationFloor > 0 then
         destinationLeafKey, destinationX, destinationY = destinationFloor, destination.worldX, destination.worldY
         if trip then
-            Surface.LocatePlace(trip, destinationTile, destination, snapRadius)
+            local _, _, placeX, placeY = Surface.LocatePlace(trip, destinationTile, destination, snapRadius)
+            destinationX, destinationY = placeX, placeY
         end
     elseif trip then
         destinationTile, destinationLeafKey, destinationX, destinationY, destinationFloors = Surface.LocatePlace(trip, destinationTile, destination, snapRadius)
@@ -5866,13 +5888,16 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
         destinationTile, destinationLeafKey, destinationX, destinationY, destinationFloors = LocateEndpoint(context, destinationTile, destination, snapRadius)
     end
     if not destinationTile then
-        return nil, "NO_PATH", format("no walkable terrain within %g yd of the destination", snapRadius)
+        return nil, "NO_PATH", format("no walkable surface within %g yd of the destination", snapRadius)
     end --- @cast destinationLeafKey -nil
     if originX ~= origin.worldX or originY ~= origin.worldY then
         origin = { mapID = origin.mapID, worldX = originX, worldY = originY }
     end
     if destinationX ~= destination.worldX or destinationY ~= destination.worldY then
         destination = { mapID = destination.mapID, worldX = destinationX, worldY = destinationY }
+    end
+    if not trip then
+        requestedOrigin, requestedDestination = origin, destination -- A retry on other floors starts from the moved endpoints, which lie on them.
     end
     context.destination = destination
     local originEndpoint = { worldX = origin.worldX, worldY = origin.worldY, leafKey = originLeafKey } --- @type LibNavMesh.SearchEndpoint
@@ -5978,7 +6003,7 @@ local function FindPathCore(origin, destination, options, sliced, reportProgress
             local _, parent = SearchPortalGraph(context, nil, false, FIND_PATH_ORIGIN, FIND_PATH_DESTINATION)
             if not parent[FIND_PATH_DESTINATION] then
                 if hasOtherFloors then --- @cast options -nil
-                    local path, errorCode, message = Surface.SearchOtherFloors(FindPathCore, requestedOrigin, requestedDestination, originFloors, destinationFloors,
+                    local path, errorCode, message = Surface.SearchOtherFloors(FindPathCore, origin, destination, originFloors, destinationFloors,
                         sliced, reportProgress, options, "no permitted walking route connects the terrain triangles")
                     return path --[[@as LibNavMesh.PathHandle?]], errorCode, message
                 end
@@ -6339,7 +6364,7 @@ function Surface.StartTravelSearch(origin, destination, options, sliced, reportP
     }
     for which = 1, 2 do
         if not Surface.LocatePlace(trip, which == 1 and originTile or destinationTile, which == 1 and origin or destination, snapRadius) then
-            return nil, "NO_PATH", format("no walkable terrain within %g yd of the %s", snapRadius, which == 1 and "origin" or "destination")
+            return nil, "NO_PATH", format("no walkable surface within %g yd of the %s", snapRadius, which == 1 and "origin" or "destination")
         end
     end
 

@@ -137,7 +137,7 @@ end
 -- A triangle with a missing height is absent.
 assert(library.RegisterTile(makeTile(4, 0, { 32768 }, true)))
 local path, code, message = library.FindPath(point(4, 0.3, 0.9), point(4, 0.4, 1))
-assert(path == nil and code == "NO_PATH" and message:find("no walkable terrain within", 1, true) and message:find("origin", 1, true))
+assert(path == nil and code == "NO_PATH" and message:find("no walkable surface within", 1, true) and message:find("origin", 1, true))
 
 local function peak(gridX, gridZ)
     if gridX == 1 and gridZ == 1 then
@@ -571,6 +571,63 @@ do
     assert(library.FindPath(rampFoot, underRamp, { deepWaterPenalty = 3 }))
     surface.GetPaces = getPaces
     assert(searches > 1, "no retry was made")
+end
+
+-- An endpoint off every floor moves to the nearest surface, ground or layer piece. Cell 0 is open ground, cell 1 a ramp, and cell 2 two
+-- floors of which only the upper joins the ramp; cells 5 and 40 are ground cut off from the rest.
+do
+    local groundCells = { triangleID(1, 3, 1) } -- Gives the floors' group a record, farther from every point tested than what they move to.
+    for _, cellX in ipairs({ 0, 5, 40 }) do
+        for triangleType = 0, 3 do
+            groundCells[#groundCells + 1] = triangleID(triangleType, cellX, 0)
+        end
+    end
+    local deck = makeTile(97, 0, groundCells)
+    deck.groupExtras = record("22222222", 0, 0, 0, 0, 1, 2, 0, 0) .. record("22222222", 0, 0, 0, 0, 3, 0, 0, 0)
+    deck.groundMasks, deck.layerMasks = "", ""
+    deck.layerCells = record("22132", 0, 0, 0, 0, 1) .. record("22132", 1, 0, 1, 1, 2) .. record("22132", 2, 1, 2, 3, 1)
+    deck.layerPieces = record("2", 0) .. record("2", 0) .. record("2", 0)
+    deck.layerLinks = record("121", 0, 4 * 8 + 1, 127) .. record("121", 4, 0 * 8 + 3, 112) .. record("121", 4, 5 * 8 + 1, 127) .. record("121", 5, 4 * 8 + 3, 112)
+    assert(library.RegisterTile(deck))
+    local locate, surface = upvalue(core, "LocateEndpoint"), upvalue(core, "Surface")
+    local context = surface.CreateContext(point(97, 0, 0), { 1, 1, 1 }, 13, 1, false)
+    local tileIndex = deck.tileY * 64 + deck.tileX
+    local lowerFloor, upperFloor = surface.GetNodeLeafKey(tileIndex, 2, 0, 4), surface.GetNodeLeafKey(tileIndex, 2, 0, 5)
+    local floorEdge = 6 -- Grid X of the edge of the floors.
+
+    -- Just off the floors, the endpoint moves inside their edge and still offers the floor above.
+    local offFloor = point(97, 6.4, 0.6)
+    local _, leafKey, _, worldY, otherFloors = locate(context, deck, offFloor, 40)
+    assert(leafKey == lowerFloor and math.abs(worldY - floorEdge * gridStep) < 0.02)
+    assert(#otherFloors == 1 and otherFloors[1] == upperFloor)
+    -- Between the edges of the floors and of the ground in cell 5, at 6 and 10, the nearer one wins.
+    assert(select(2, locate(context, deck, point(97, 7.99, 0.6), 40)) == lowerFloor)
+    _, leafKey, _, worldY = locate(context, deck, point(97, 8.01, 0.6), 40)
+    assert(leafKey < lowerFloor and math.abs(worldY - 10 * gridStep) < 0.02)
+    -- The snap radius limits the move to a floor too.
+    assert(not locate(context, deck, offFloor, 0.39 * gridStep) and locate(context, deck, offFloor, 0.41 * gridStep))
+
+    -- Routes start and end at the moved point, on the floor that has a route.
+    local function expectAtFloor(waypoint)
+        assert(math.abs(waypoint.worldY - floorEdge * gridStep) < 0.02)
+    end
+    local ground = point(97, 1, 0.6)
+    expectAtFloor(assert(library.GetPathWaypoints(assert(library.FindPath(offFloor, ground))))[1])
+    local toFloor = assert(library.GetPathWaypoints(assert(library.FindPath(ground, offFloor))))
+    expectAtFloor(toFloor[#toFloor])
+
+    -- So do the walks of a route that flies, from cell 40 to cell 0 and back.
+    local far = point(97, 81, 0.6)
+    assert(library.RegisterTravelLinks({
+        schemaVersion = deck.schemaVersion, sourceProduct = deck.sourceProduct, sourceBuild = deck.sourceBuild, mapID = 97,
+        flightPoints = { 2, far.worldX, far.worldY, 0, 5, ground.worldX, ground.worldY, 0 }, flights = { 2, 5, 100, 5, 2, 100 }, transportStops = {},
+        timeUnit = 100, landmarkTimes = string.rep("\0", 16), walkTimes = string.rep("\0", 8),
+    }))
+    local flying = { groundSpeed = 5, swimSpeed = 5, flightPoints = { [2] = true, [5] = true } }
+    local flown = assert(library.GetPathWaypoints(assert(library.FindPath(far, offFloor, flying))))
+    expectAtFloor(flown[#flown])
+    flown = assert(library.GetPathWaypoints(assert(library.FindPath(offFloor, far, flying))))
+    expectAtFloor(flown[1])
 end
 
 -- A link point lies on both its pieces, so a segment may reach or leave it on either, and on no other piece.
