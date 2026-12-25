@@ -169,14 +169,26 @@ command("path close")
 assert(messages[#messages - 1]:find("^LibNavMesh path 2: takes transport 241 from stop 1 to 2, boarding on map %d+ at "))
 command("path faction none")
 
+-- World coordinates are taken as they are, on the player's map unless one is given.
+command("path new")
+command("path add world -8878.443 667.429")
+assert(messages[#messages] == "LibNavMesh path 3: waypoint 1 = map 0 worldX=-8878.443 worldY=667.429 tile=adt_30_48")
+command("path add world 2991 3641.478 1720.853")
+assert(messages[#messages] == "LibNavMesh path 3: waypoint 2 = map 2991 worldX=3641.478 worldY=1720.853 tile=adt_28_25")
+for _, invalid in ipairs({ "world", "world 1", "world 0 x 1", "world 0 1 2 3" }) do
+    command("path add " .. invalid)
+    assert(messages[#messages]:find("^Usage: /libnavmesh path add world"))
+end
+command("path delete")
+
 library.FindPath, library.GetPathWaypoints = realFindPath, realGetPathWaypoints
 assert(library.RegisterTile(support.flatTile()))
 command("path new")
 command("path mode sync")
 command("path add 1 0.1 0.2")
 command("path add 1 0.2 0.3")
-command("path close 3")
-command("path dump 3")
+command("path close 4")
+command("path dump 4")
 assert(messages[#messages]:find("^route %d+:"))
 
 -- The movement recorder prints swimming transitions, window speeds and mirror timers.

@@ -6916,7 +6916,7 @@ if LibNavMesh.DEBUG then
             nextDebugPathID = nextDebugPathID + 1
             debugPaths[debugPath.id] = debugPath
             currentDebugPath = debugPath
-            print(format("LibNavMesh path %d created and selected. Add waypoints with /libnavmesh path add [uiMapId] [x] [y].", debugPath.id))
+            print(format("LibNavMesh path %d created and selected. Add waypoints with /libnavmesh path add [uiMapId] [x] [y] or add world [mapID] <worldX> <worldY>.", debugPath.id))
         elseif action == "add" then
             local debugPath = currentDebugPath
             if not debugPath then
@@ -6929,53 +6929,70 @@ if LibNavMesh.DEBUG then
                 return
             end
 
-            local uiMapID, x, y
-            if #arguments == 1 or #arguments == 3 then
-                -- Without a map ID, use the map the player is currently in.
-                uiMapID = GetBestMapForUnit("player")
-                if not uiMapID then
-                    print("LibNavMesh path: the player's current map is unavailable.")
+            local mapID, worldX, worldY
+            if lower(arguments[2] or "") == "world" then
+                worldX, worldY = tonumber(arguments[#arguments - 1]), tonumber(arguments[#arguments])
+                if #arguments == 4 then
+                    -- Without a map ID, use the world map the player is on.
+                    local _, _, _, playerMapID = UnitPosition("player")
+                    mapID = playerMapID
+                elseif #arguments == 5 then
+                    mapID = tonumber(arguments[3])
+                end
+                if not mapID or not worldX or not worldY then
+                    print("Usage: /libnavmesh path add world [mapID] <worldX> <worldY>  (mapID is the world map's, such as 0 or 1, not a uiMapId)")
+                    return
+                end
+            else
+                local uiMapID, x, y
+                if #arguments == 1 or #arguments == 3 then
+                    -- Without a map ID, use the map the player is currently in.
+                    uiMapID = GetBestMapForUnit("player")
+                    if not uiMapID then
+                        print("LibNavMesh path: the player's current map is unavailable.")
+                        return
+                    end
+
+                    if #arguments == 1 then
+                        local playerPosition = GetPlayerMapPosition(uiMapID, "player")
+                        if not playerPosition then
+                            print("LibNavMesh path: the player's map position is unavailable.")
+                            return
+                        end
+                        x, y = playerPosition.x, playerPosition.y
+                    else
+                        x, y = tonumber(arguments[2]), tonumber(arguments[3])
+                    end
+                else
+                    uiMapID, x, y = tonumber(arguments[2]), tonumber(arguments[3]), tonumber(arguments[4])
+                end
+                if not uiMapID or not x or not y or #arguments == 2 or #arguments > 4 then
+                    print("Usage: /libnavmesh path add [uiMapId] [x] [y]  (uiMapId optional; x and y are map-local, 0-1 or 0-100), or add world [mapID] <worldX> <worldY>")
                     return
                 end
 
-                if #arguments == 1 then
-                    local playerPosition = GetPlayerMapPosition(uiMapID, "player")
-                    if not playerPosition then
-                        print("LibNavMesh path: the player's map position is unavailable.")
-                        return
-                    end
-                    x, y = playerPosition.x, playerPosition.y
-                else
-                    x, y = tonumber(arguments[2]), tonumber(arguments[3])
+                -- Accept coordinates as fractions or as the percentages shown on the map.
+                if x > 1 or y > 1 then
+                    x, y = x / 100, y / 100
                 end
-            else
-                uiMapID, x, y = tonumber(arguments[2]), tonumber(arguments[3]), tonumber(arguments[4])
-            end
-            if not uiMapID or not x or not y or #arguments == 2 or #arguments > 4 then
-                print("Usage: /libnavmesh path add [uiMapId] [x] [y]  (uiMapId optional; x and y are map-local, 0-1 or 0-100)")
-                return
+                if x < 0 or x > 1 or y < 0 or y > 1 then
+                    print("LibNavMesh path: x and y must be within the map (0-1 or 0-100).")
+                    return
+                end
+
+                local worldPosition
+                mapID, worldPosition = GetWorldPosFromMapPos(uiMapID, CreateVector2D(x, y))
+                if not mapID or not worldPosition then
+                    print(format("LibNavMesh path: UI map %d has no world position for (%.4f, %.4f).", uiMapID, x, y))
+                    return
+                end
+                worldX, worldY = worldPosition.x, worldPosition.y
             end
 
-            -- Accept coordinates as fractions or as the percentages shown on the map.
-            if x > 1 or y > 1 then
-                x, y = x / 100, y / 100
-            end
-            if x < 0 or x > 1 or y < 0 or y > 1 then
-                print("LibNavMesh path: x and y must be within the map (0-1 or 0-100).")
-                return
-            end
-
-            local mapID, worldPosition = GetWorldPosFromMapPos(uiMapID, CreateVector2D(x, y))
-            if not mapID or not worldPosition then
-                print(format("LibNavMesh path: UI map %d has no world position for (%.4f, %.4f).", uiMapID, x, y))
-                return
-            end
-
-            local waypoint = { mapID = mapID, worldX = worldPosition.x, worldY = worldPosition.y }
-            debugPath.waypoints[#debugPath.waypoints + 1] = waypoint
+            debugPath.waypoints[#debugPath.waypoints + 1] = { mapID = mapID, worldX = worldX, worldY = worldY }
             print(format("LibNavMesh path %d: waypoint %d = map %d worldX=%.3f worldY=%.3f tile=adt_%d_%d",
-                debugPath.id, #debugPath.waypoints, mapID, waypoint.worldX, waypoint.worldY,
-                floor(WORLD_TILE_CENTER - waypoint.worldY / TILE_SIZE), floor(WORLD_TILE_CENTER - waypoint.worldX / TILE_SIZE)))
+                debugPath.id, #debugPath.waypoints, mapID, worldX, worldY,
+                floor(WORLD_TILE_CENTER - worldY / TILE_SIZE), floor(WORLD_TILE_CENTER - worldX / TILE_SIZE)))
         elseif action == "mode" then
             local mode = lower(arguments[2] or "")
             if (mode ~= "async" and mode ~= "sync") or #arguments ~= 2 then
@@ -7084,7 +7101,7 @@ if LibNavMesh.DEBUG then
                 print("LibNavMesh path: no paths.")
             end
         else
-            print("Usage: /libnavmesh path new | mode <async|sync> | flights <all|none|nodeID ...> | faction <alliance|horde|all|none> | add [uiMapId] [x] [y] | remove [index]"
+            print("Usage: /libnavmesh path new | mode <async|sync> | flights <all|none|nodeID ...> | faction <alliance|horde|all|none> | add [uiMapId] [x] [y] | add world [mapID] <worldX> <worldY> | remove [index]"
                 .. " | close [id] | select [id] | delete [id] | dump [id] | list")
         end
     end
