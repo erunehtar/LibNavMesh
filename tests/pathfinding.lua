@@ -346,8 +346,8 @@ assert(walkable(3, 2, 1, 1.5, 1.5))
 assert(walkable(3, 1.5, 1.5, 2, 1))
 assert(not walkable(3, 2, 1, 1.4, 1.6))
 
--- Neighboring tile grids can leave a hair-wide gap at a seam; a segment crossing it is checked in the tile it enters.
-local seamGap = 0.00065
+-- Rounding can leave a gap between neighboring tile grids; a segment crossing it is checked in the tile it enters.
+local seamGap = 0.0000005
 local function makeSeamTile(mapID, tileY, originShift, heightAt)
     local tile = makeTile(mapID, 0, "all", false, heightAt)
     tile.tileY, tile.tileX = tileY, 31
@@ -395,11 +395,11 @@ local gapPoint = { mapID = 83, worldX = 100.6 * gridStep, worldY = 256 * gridSte
 assert(library.FindPath(gapPoint, point(83, 260, 100.6)))
 assert(library.FindPath(point(83, 250, 100.6), gapPoint))
 
--- So does an endpoint just outside a tile whose origin is off the nominal tile grid.
+-- So does an endpoint just outside a tile whose origin is rounded off the tile grid.
 local offsetTile = makeTile(80, 0, "all")
-offsetTile.originX = 0.001
+offsetTile.originX = 0.0000005
 assert(library.RegisterTile(offsetTile))
-assert(library.FindPath({ mapID = 80, worldX = 10, worldY = 0.0009 }, { mapID = 80, worldX = 10, worldY = 20 }))
+assert(library.FindPath({ mapID = 80, worldX = 10, worldY = 0.0000004 }, { mapID = 80, worldX = 10, worldY = 20 }))
 
 -- On a shared edge, an endpoint takes the present containing triangle, even if an absent one's centroid is nearer.
 local incomplete = makeTile(81, 0, "all", true)

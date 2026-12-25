@@ -11,12 +11,12 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTravelLinks({
     flights = {
     },
     transportStops = {
-        11398, 2, 2, 1856.9010416666667, 573.82747395833326, 8440940804, 3036, 60,
-        11457, 2, 2, 1961.5885416666667, 1014.9733072916667, 8441787140, 3778, 60,
+        11398, 2, 2, 1856.9010416666665, 573.82812499999989, 8440940804, 3036, 60,
+        11457, 2, 2, 1961.5885416666665, 1014.9739583333333, 8441787140, 3778, 60,
     },
-    timeUnit = 8,
-    landmarkTimes = "eNoBgAB//1k6MjpaOTA7vdc+6pfWPeuIjoqRiY2JktZX4FuvVt5c/58ypNmeMKUCSPld3Eb3Xk8TtA1wEtsOM1N8TDRSe014P/Q5qjnYP0XCP9I7vEDYSoJHfzp8VoVhN9o1UjHcO3yC/39sfACGgC0ZSXYnKU9+Li0lEimZKkpS10k7TONPJQE4QQ==",
-    walkTimes = "eNpjYAjWYtRiYAAAA04AqQ==",
+    timeUnit = 7,
+    landmarkTimes = "eNoBgAB///gVpw/4FPgQWOao6Qjly+pBZBdp8GI6aqq2s7tZtda84KKBpr2hpKevQoJCjEGlQ59tt3FObNpyFV8/V/NdYlgCNW0q0i6dMCTLNc5BxCLVTT+QPWA4fURdlUKScI4vmdeUe5HqjWiYmUgkQvlB40irSCBIvkENTxteNlQuVyNbUzw7+Q==",
+    walkTimes = "eNpjYAg3+KnPwAAAB3MBsA==",
 })
 if not success then
     error("LibNavMesh travel link registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

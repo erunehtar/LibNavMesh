@@ -7,14 +7,14 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     mapID = 0,
     tileY = 41,
     tileX = 51,
-    originX = -5333.333333333333,
-    originZ = -10666.665364583334,
+    originX = -5333.3333333333321,
+    originZ = -10666.666666666664,
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
     clusterGraph = "eNrt0D1r20AYB/Dn9Ga9Wbo7GyWSnUSWlOCEEIw/gQr9Bl0zlAyePGQypRQjiimlmCL8CYyHEDp1CJ0E7RRKalKPHTuFYiiULJ1K+0+75xNU8APd/3nuueNyIhqpRE/gKTyDMRTwHCbwAl7CK5jCayhhBo2Y0XWXxdCDHB5DAXN4Cx/gI6zgC3yFb/AD6NM+Y0Cf4Xqfmc4ji/1890B5/53R71//1/evNWKx6mtdseTyJNOJYlUJFH+xK0ZC5qlOLFBUdESZ6Es5T3RSYlU70Px1R5w35LpjkHqg6QjyHT5pir1ADpChw8Cu2zZfchGEfzM9VmsYXbT4oSeKlqyQGYFilsy/iPjUFb0tGeOAWsksm/n9iA8dOUZg2sxGcBPyypaXCFB2EJyFvG3LJi6JsovgNOSlJYcIUK4jeBjyTUtepRqh7JWMV6Y8ylSq43dgylXGibQuW+wqUaauO1q+o9+2jaJVu4jMfmTdhPZZ6JyGLua84eI4kQvpkTZp6ktuHHq1qWsOHauy7bbtlJa7adUr0xuY/r9ed9shWnI2EkpfqucNbS/Qg/Buem/LP044WmYbkugkY3mqzJO7Cww6Op6q6tTixBwn1mViN1NnmLpXaf0o81aZv5Dc3RazDbr3+wNnqtzd",
     clusterPaths = "eNpzYGBgmMFIPu4B6p8CxPOAeAUQbwLifUB8CoivAfEjIH4DxN+AmAGonguIRYBYBoiVgNgJiOOAuISRYRQgAQCDsBLq",
-    landmarkTimes = "eNqdy+9LE2EAwPEZoYFkSr0wa7AkJmYoe26bW5pDLUiokDScMgy8Z2ni2vY825nnvHV75mZNE2yxQpx3ev6gBI2KSKIyDFKUyrIkLVmQGkRWZCCWtL+hF99XH77bZOdlR2QymbTl/8vE7Zjxy70lbkVTnrZKexWUghBcgrWMEU1KEWF/1Cn/V1LkXnV90+zUjoALoC3qSiYN+aQRIQbb8YovSJTukEvSjGpCoALUwudwwfnCnisZBYincKz/E2lxf3ZZNH7NBngMpmGqed0pR+VSf9THcJVPjLrkeqKeUedQm1FPNp92Ltjv9ZqFXdiC55pPEr272KVTO9UFVDzVBMfhlKPFntGbJKgxh4817yZG916XSN2h+igL1QXfwFxHqb2z50P3GsrHxGvypLjPNM6DX8BDFVGV8DqsxyHbW1HRHUSLaI3M8g+4OfYEYEA6tQL+0lr4BSXaisQb4VOoDw2RS3w918puBengBxgFD+k/tIDGrTLxePggYtAVUs0Xc7XskioOLAARXKOnaQ/qsUaEjDBATQiRMr6Mq2AnVGuqjejfSb+mzajD+kzYEzagFmQiWh5yOvau6p0qnpoAg/QiXYxs1mFhvasajSCelPOtnImNqDZUB6hl8JKOg04UtM4K8vAMSsTL5BH/mxtjDaASDFBmKgeehfNo3XpI5MN+7hUXaJMHhi4rvMm6JF2JIcnw3Zpm41zGho83IwP9zCqT6d/0TnpiOKjhNeeyldk7ao7WpDJ6zEtPRYmNbUxpvx+Y8I169+UdzivQb9cn1JnqErifDZahxkE98ZJg0NZR2Y4DynxFfl1hVmGP473DT25dXL6tHv4H4eEirQ==",
+    landmarkTimes = "eNrjYEhgcGFgYFjCRD6uCHoU5FHlUHp3YkK/pJGTUf6EL10P7K74rWhnbU6czj45Byj/q5K99OJE9X5roywjpQl7uibbzfGLbj/TJDL9/CSXoANBSysXl6yceLhPzsjd6Gx/eJetnbkfa3tG0/5pWZO2BqkHH6/8UyI1SaZ/gtEuo3f9G7ri7Sb4qbcfbHow7fCknUECwdyVm0rkJl3qu2nEbGzUn9a12NbNL7utvEllWuWk2KANQbkVQSWHJxb2PTISNJ7Sx9bFavvM92yrWFP7VMlJTUGHgk6Ui5U8n2jWF2zcZPyh91Rnos0qX43W242PptydaBVUG/SszLZ4/sTYXi3jSGO+3o8d9dYXfdxamBoZprBMPB3IFeRStqjIYOKhnqNGL42ye8I67liZ+SxpTm+InZw5oSHweODHUu+ipxOye1qMthpJ9Pxv77S67x3YLNDANVloQnDgxMBzpSpFOya49OQazTD62n2zPc1qh7de88v655Ne90cHzghcWypUdGCCUc8Eoy1GV7qPtbtaLfPmbb5ef2zSzf6swAWBU0pfF56fwN2zyOiY0Z7uBe26Vg3eX5o21K+btLl/euDZwP2lIkV/Jpj0HDN6YfS8+2R7uNVKb/nmm/U3J93uFwiyDjIpay8qnbi8J9S40ji6x6bjjJWMz5Rmnwbfyf4TauI3xds3utY+nJc6favDDYf06T8n3XC9GTa/j6s7ch7P7JKwVWFfKx3Lbk1NnLDE/Ji5zIRv3b12V/1D29la+KZzTGGNzo/mbP5amzVLdMYhy++WBjNXTV7o3hmeOWFXt9KCPbPvpkin+neubHVacnJ+uusE17L5cbOf+9rGr5+WNzljWcFiADOzKRQ=",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

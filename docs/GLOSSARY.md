@@ -6,7 +6,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 - **Map**: one world coordinate space with its own map ID, such as Azeroth or Kalimdor. A route leads to another map only by a transport link.
 - **Tile**: a 533⅓ by 533⅓ yd square of a map, compiled from one exported ADT terrain file and named by its `tileY_tileX` position. The tile index is `tileY * 64 + tileX`.
-- **Seam**: the shared border between two neighboring tiles. Tile origins can be up to 0.0013 yd off the ideal grid, so the search tolerates a tiny gap or overlap there.
+- **Seam**: the shared border between two neighboring tiles. Tile origins lie exactly on the tile grid; the search tolerates only a gap or overlap from rounding there.
 - **Grid**: the 257 by 257 terrain sample positions of a tile, 533⅓/256 yd (about 2.08 yd, the grid step) apart. Heights exist at these points in the export, but are used only by the compiler.
 - **Cell**: a square of 2 by 2 grid steps (about 4.17 yd); a tile has 128 by 128 cells. Its two diagonals split it into four triangles that meet at its center.
 - **Triangle type**: which of a cell's four triangles is meant, 0 to 3, one per cell side.

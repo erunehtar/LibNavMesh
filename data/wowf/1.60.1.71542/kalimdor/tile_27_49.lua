@@ -7,17 +7,17 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     mapID = 1,
     tileY = 27,
     tileX = 49,
-    originX = 2133.3336588541665,
-    originZ = -9599.9993489583339,
+    originX = 2133.333333333333,
+    originZ = -9599.9999999999982,
     encoding = "zlib-base64",
     cellMap = "eNrt0VcKQkEQRNH7dmHOOeecw/635CxAEUR8ivf8NAw0RdfAIwmSvFOBIiXKVKhSo06D5pON1N3X9Iv5Ldp06NKjz4CIISPGfNaEKbMw5yyQvl/GCiR9hewf357z+yVJkoK8FUiSJEk/YEnEKrb0NZuQv40tf8eeA8eY0k+cuXANDdwAVvIIYA==",
     fineTriangles = "eNp9jjEOwDAIAx0p7B3S/yRDdiLh/3+lhnauB0Tw4QD8yyi5ZyeRN3f455QXJ7LH0qijvbww1W0A5dREIZeQRUzGxMwI7VSWJcYuOr8QrDwlmefekLn1RuM4FFM3Pd+fGk0=",
-    clusterGraph = "eNq1z79KA0EQBvBvZvb21j9YWEhILAyBlOIDHBJCCBJExNJCooVoKhELQQlpfQMhjVhYqaWV4IGSFGKT3nR5BcVGnNydBxJBLZyPX/GxOwtbAlBWFVVVAQGLqqTKqqKqaknV1LJaUatqTcXjt66om3tSA8XhQ3s7fGzvqF1FJ8Dwat4BBTXaN/cJR3d59/xaUKP9p/2vXZJQk3nOyLrHMFF4g+VUuMhSF0IcuUh/ke454j5LxjCS9CHznB4fJg/h2xlr0UsnS++d7IDuc28KYbdNalxNqMlh/+Of/rv7cFFohviSJSCzwF4Pdkr8A3K35MFGwTRxRqQBc872WFyom3EQMt2w7LGpiVcUewa/zvbzMCBqgGfFXLNtir8F18Nv5wPCq1QQ",
-    clusterPaths = "eNqVUL1KA0EYnFs9cxdf4nsCK6sIksJCBAsRO4uAiIlgkguaM/42PkhKH8DGF7BUwReYJxDSWjl3q3Dx1iIsA7sz33zf7NcG0K5gK1oMh/K8Cmu6r/+gJWwKMfhEZy3GfGbDNizFLqLVGssXJrbNhG9Mp3udJj+Y8sCaOF6oeoRkBZrQCPX5R5FHKd/puG9JtT7AqlafypBqUXOnK/pRoLDjgIcAJN3hahnI1WGgc4ILHGECOM9d4rTYWE3v4VbrLfz3GMg/xnDeHxVcP64rpXMJuufK3heTxeWLnzy3oY05Yz4ddSZh1nnnGTLfg1/s2g17ZcpAfZFS+a41vZLCecYn/KP9/u0bQM6kNw==",
-    landmarkTimes = "eNqV0T0oxHEcx/ETeVowMMjiYbguj/VHMTDIkUEMnsqR6xS5c448dGejSP2TzvAf3IJIcTkZTlmUlMWGWbJgMODK8PEeLGRg+E6vvu/vr37ptqCtyWb7NiVJ/xvpNSqtmJLTLW0GJK8hnVhS65SUOS9d4R68CJ/Hnfg6XozfhyKxWHTCbDF7PSnul7HBQK3hMAojs1bYnzo1HLwInca2o6tmvTnreR/K8nYGuowCozEyah35E5OLwXhIuqM/R7+a/ir9Pvq79Gvov+NneA+ei/vxOnwJz8Nv8FvchzvwRbwd38BL8Wd8a4+dZemtX+rwSgUV0khYSvik+Iy0htvxe7wBz8C78Qd8B7fwCvwRb8azcRf+hO//sp/5Y/8Yb8PTXJIbL8ODeMa4dIkf4k48GXfhdnwaT8HPv+5X4k/0nXgOPoA/0z/4w/sX8Hz8Gq/CP8r5W/wWt2Y+AUUtaP8=",
+    clusterGraph = "eNq1zz1LwmEUBfBz733+L73Q0BCiDYrg3AcQEREJiYiGhoaoJcopmoJCnIK+geAiDU3V3CAkFDpESzhWm1+haImOLwlhUA3dw284PM8dbhZAjvJUoLQAGcpSjvJUoEUq0hIt0wqt0mCCyoW0Y/fUJW3e1rabd7Ud2iU5AXpfEyGQpPG+tS84vE6ET69JGu8/7X/tNoyUVePO1j2F60c31KqmKbVNEwxiZ6MrRntx0We1iFMM8wjL6Oj5AFpUOzZ8OxMVeWlF5b0V7cpN7I3QbNeEJmmKpnv9jzf9dw8Q9iNzoudqaXEL6j3An7GgKmFDPPj9YFY0YlaCO1X/yMIGNwdBR+VKbU9d0byU+XUEa+p/PqZFStB5c5fqly2oI+zgt/MB53dUfA==",
+    clusterPaths = "eNqVUTtOw0AUHG/ixDaX2IKaigqaFBRQUCBERxERITAS+VgkIZBAzylyCBok6pSAxAXmBBSUVIy9FAYvoMiap/W8N/NmtS0ArRIeg+VwKM2TsKbz+hduhDshBO9p7AZDPrBpN22MXQQrFZYLRnabEZ8Zz/faCV8Z88AmOF5qOkPUgDY0fT6/dKRRyhca7tuoPO9hNatLDRCrbqERFfWv7P9MOL8j1FX7SFR3UNNej5OHlZqSrBq9gbAQUKsifw5c1YGxkvf0nWCIDiaAcdwlzvKXqvRTzKQdYlZ43KInj5FyfvMIcq4bVjtprtP6jnwzdDFFFhZ/fOOF7duRfed4nrUnftY45TkGzoMfPLVTpkVSz7zuCuW71vZSCuMYl/BHzyUEPgFfYM/c",
+    landmarkTimes = "eNqVz88rw3Ecx/HNzzkg5Ud+FGl+G6G+imRsfm9rTdvKDiSS8qN8yxxWHBxwWE5y9a/IBSUHpRThIJQf5aChvTwPuzg6fE6PXs93H5tl3+K2WP48u/V/Twr6pZm4tGlIE6Y0EJP2vNK5S9qISAY+gM/i3XgtvoYf4dORtEClf2vXEfcZPmPQtJv30fxYlm/Ke+i+dT2ERiPlgUL/wW51fM5wGZNmqfkdTY9V+oLeK/elKxnqpT9EP0R/lb6Hfif9bfoX9FfwZrwLj+BteDm+iL/gYbwH9+ALeD/uwNfxU3wet3mk4h3+0S7lLkufUWlkRDobkjrCUmJMysbr8OSS9Ih34Te4HU/iubgDz2D/ijvxBN6Y2tvw+tT+KbW/S+2LuG/H3XgZ+8w1/osf4068AK/CnXgJbsXH8RO8Bxf9PLwFz8Tf6Pfh2cNSE/6F5+ANuLj/jHfjVrwGf8V/tqUK/AO/xlvxd/ql4V/UglCH",
     groupExtras = "eNpjZGBiYGBgZkAAFiBmReKzMbAzoAIOBk44m4uBG02WhwEd8CKx+dDkABqEAGo=",
     groundMasks = "eNptkLERwjAMRRVcpHTBAO4YgTYLMAqXFRyOBiZgnVAyA41HcIfv0PkjO8kRdOgV9tmW5KcMRkJEwIgBVMjElChSoJHo6pJjx5ZtbgswOOMk3CUhCLcg2YVUYSEL33g3NGEU7cxu2ViFm+mnpfvBV5w8M3TMYJ987IIb7WCllKENreLS1H62VvHFshGRFhYOHTywh/xZTWI9h+ExV4pyxHIlT4p/rMpFdytXvPbW8YJfJvEPooP+g27xhFcWyqP/AMhY3WQ=",
-    slides = "eNpjYIAALhzwsliMqKSUs3gKj7bcdcUFjPd5D5ux8KvKPbd7wsrNJu1uw8rItt/vgaSilL2/Ajsrm7+/Bgcz1+2IK2ysbO8FtRV/S/62/C/6UfC1+2pWTrb+wt9A8en14iy8fLOnOzNxsx2f/55BkOv6fHYWZb7dy5cDzTy+fzczL9v699e5hMWu/3/+n4/t+//93M5yAGboLlY=",
+    slides = "eNpjYIAAThzwsliMqKSUs3gKj7bcdcUFjPd5D5ux8KvKPbd7wsrNJu1uw8rIZu+vwM7K5u+vwcHMdSNuAwsn23tBbcXfkr8t/4t+FHztvpqVk62/8DcbK9uMenFmXr7Z052ZuNlOzH//X4Dr+nx2FmW+3cuXA007sX83Ey/b+vfXuYTFTvxnZ+Tn+vF/P5ezHABN9isB",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

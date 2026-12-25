@@ -274,7 +274,7 @@ local TRANSPORT = {
 }
 
 -- Terrain sampling and walkability
-local TILE_ENDPOINT_GRID_TOLERANCE = 0.002 -- Grid units a route endpoint may lie outside its tile grid; covers seam gaps from tile origins up to 0.0013 yd off the tile grid.
+local TILE_ENDPOINT_GRID_TOLERANCE = 0.000001 -- Grid units a route endpoint may lie outside its tile grid; covers rounding at seams.
 local PARALLEL_EPSILON = 0.000000000001 -- Below this, a denominator or slope difference counts as zero.
 local TRIANGLE_WEIGHT_EPSILON = 0.0000001 -- Include edge points despite floating-point rounding.
 local ENDPOINT_SNAP_RADIUS = 40 -- Default yards searched for a walkable surface around an endpoint that is on none, such as one inside a placed object.
@@ -336,10 +336,10 @@ local PATH_SMOOTH_PROBE_STEP = 0.0001 -- Yards past a leaf boundary used to iden
 local PATH_SMOOTH_TIE_TOLERANCE = 0.000001 -- Treat a segment this close to a triangle diagonal as lying on both triangles.
 local PATH_SMOOTH_DIAGONAL_BAND = 2 * PATH_SMOOTH_TIE_TOLERANCE -- Farther than this from a diagonal, a point is in one triangle only.
 local PATH_SMOOTH_CROSSING_TOLERANCE = 0.000001 -- Yards within which a segment ending on a diagonal or leaf boundary only touches it.
-local PATH_SMOOTH_EDGE_TOLERANCE = 0.01 -- Yards a segment may extend past loaded terrain and still count as walkable.
-local PATH_SMOOTH_SEAM_TOLERANCE = 0.01 -- Grid units a probe may overshoot a tile edge and still count as inside it.
-local PATH_BOUNDARY_TOLERANCE = 0.003 -- Yards within which a segment is treated as lying on a leaf boundary line; covers tile origins up to 0.0013 yd off the grid.
-local PATH_BOUNDARY_OFFSET = 0.005 -- Yards to each side at which a segment on a leaf boundary is also checked; must clear the widest seam gap.
+local PATH_SMOOTH_EDGE_TOLERANCE = 0.000001 -- Yards a segment may extend past loaded terrain and still count as walkable; covers rounding.
+local PATH_SMOOTH_SEAM_TOLERANCE = 0.000001 -- Grid units a probe may overshoot a tile edge and still count as inside it; covers rounding.
+local PATH_BOUNDARY_TOLERANCE = 0.000001 -- Yards within which a segment is treated as lying on a leaf boundary line; covers rounding.
+local PATH_BOUNDARY_OFFSET = 0.005 -- Yards to each side at which a segment on a leaf boundary is also checked; must exceed PATH_BOUNDARY_TOLERANCE.
 local PATH_SMOOTH_YIELD_INTERVAL = 500 -- Segment tests between yields of a sliced search.
 local PATH_SMOOTH_LOOK_AHEAD = 16 -- Most waypoints the second smoothing pass looks ahead.
 local PATH_PULL = { -- Moving the corners of a route to where it is shortest.
@@ -2242,7 +2242,7 @@ local function FindContainingTerrainTriangle(tile, worldPosition)
     if gridX < -tolerance or gridX > TILE_GRID_LAST + tolerance or gridZ < -tolerance or gridZ > TILE_GRID_LAST + tolerance then
         return nil
     end
-    -- An endpoint in the seam gap between neighboring tile grids lies on the nearest edge of this grid.
+    -- An endpoint that rounding puts just outside this grid lies on its nearest edge.
     gridX = max(0, min(TILE_GRID_LAST, gridX))
     gridZ = max(0, min(TILE_GRID_LAST, gridZ))
 
@@ -3409,7 +3409,7 @@ end
 --- @param sampleX integer Sample X, from the tile's corner.
 --- @param sampleZ integer Sample Z, from the tile's corner.
 --- @return integer? leafKey Triangle leaf, or nil when the sample's tile is not registered.
---- @return number worldX Sample center on the vertical-on-map axis, by the sample's own tile, whose origin can be a hair off the other's.
+--- @return number worldX Sample center on the vertical-on-map axis, by the sample's own tile.
 --- @return number worldY Sample center on the horizontal-on-map axis.
 function Surface.GetSampleLeaf(tiles, tileIndex, sampleX, sampleZ)
     -- Increasing grid X is decreasing tileY; increasing grid Z is decreasing tileX.
@@ -4120,7 +4120,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                 gridX, gridZ = (worldY - tile.originX) / TILE_GRID_STEP, (worldX - tile.originZ) / TILE_GRID_STEP
             end
 
-            -- Neighboring tile grids leave a hair-wide gap at seams, which only touches the seam: resume where the segment enters this grid.
+            -- Rounding can leave a gap between neighboring tile grids, which only touches the seam: resume where the segment enters this grid.
             local gridDeltaX, gridDeltaZ = deltaY / TILE_GRID_STEP, deltaX / TILE_GRID_STEP
             -- Seam handling runs once per tile entered, so it keeps the clearer math functions.
             local enter = progress
@@ -4144,7 +4144,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                 gridX, gridZ = (worldY - tile.originX) / TILE_GRID_STEP, (worldX - tile.originZ) / TILE_GRID_STEP
             end
 
-            -- Seam points can fall a hair outside the tile that owns them, so clamp tiny overshoots.
+            -- Rounding can put a seam point just outside the tile that owns it.
             if gridX < 0 and gridX > -PATH_SMOOTH_SEAM_TOLERANCE then
                 gridX = 0
             elseif gridX >= TILE_GRID_LAST and gridX < TILE_GRID_LAST + PATH_SMOOTH_SEAM_TOLERANCE then
@@ -4588,7 +4588,7 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
     local baseTileY, baseTileX = tile.tileY, tile.tileX
     local slopeX, slopeZ = deltaY / SURFACE.STEP, deltaX / SURFACE.STEP
     local originX, originZ = (startY - tile.originX) / SURFACE.STEP, (startX - tile.originZ) / SURFACE.STEP
-    -- A link crossing on a tile seam can lie a hair inside the neighboring tile's raster, so the ends are skipped by the seam tolerance.
+    -- Rounding can put a link crossing on a tile seam inside the neighboring tile's raster, so the ends are skipped by the boundary tolerance.
     local first, last = PATH_BOUNDARY_TOLERANCE / length, 1 - PATH_BOUNDARY_TOLERANCE / length
     if first > last then
         first, last = 0.5, 0.5

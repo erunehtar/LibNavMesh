@@ -7,14 +7,14 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     mapID = 1,
     tileY = 42,
     tileX = 44,
-    originX = -5866.667317708333,
-    originZ = -6933.333333333333,
+    originX = -5866.6666666666661,
+    originZ = -6933.3333333333321,
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
     clusterGraph = "eNrVzz9Lw0AYBvD3ksv9SVLUBlIaC/GaEjBDx86Z/Aji4KAiRYKIFBFRkVAXXZ1Kp+LUqYLQTVDR0a+g4FqcXFx9+gXcPfgN99x773uXE9GuRdSFPShgHw7gEHpwBMdwAqdwDhdQgr/C6H6V5bAFJYzgCegus8tpZj9Ps8vPafYCqM3Y9XaP0dmjUe8/Cfy3vSSWCzEwcqOu2hXdl+6Ye8NEEeXCyrhYb8hwWa0t6tR3R643M7iQcRsnYV1+N1Qn0B8LXhcxqjniNJR5rK5C/RogFoRSBxPGgZwZFUXo4BBH0F6SRaoeYgzziAaGrTessG6nIR8HDg43m2pg9FfT3Wl5NzVNtFFn4bL13bDzmKNJkQqUlL53W3WJ2hW2tmh1Avsq5FHkPMTzL5W+zoU3ifCZvmSpb30s2K+B+GqqXLgZ995ih2jM2cgVOy2NoJg/ZZiwmbG6xu6a+ZxhIm5q8raqJpF+i90ioT/XL+QPnTU=",
     clusterPaths = "eNpzYGBg0GEkHxcA9dcBcR8QzwHiVUC8DYgPAPE1IH4BxH+AmAeoVgyIhzIAAAEqCfo=",
-    landmarkTimes = "eNrjYKhmcGFgYDjCSD6WWXh80Yp80VJVgzDdtZ5PfPwDTwTO7+nt0XWwdqiJ3ByTPJ9v4bvc6GJd/TCdL+5a3g/8jwc867rcVWzXaHc4/FdU3zyTBVK5TUWb9J5qy7sHePH4hwcIdv3snGa7wvZdmEKU2ryr8zfmKBVl6E3X3u720XOxH0fAys5ZnXq2nrZtYQcjl8/zWWCUO7Povh6fjoV7hpeKf0OAVpdg13rbA7bs4RZRhgseLtybp1+yx+CF7iGPv97rA6KCtnQv67axD7WfGHE22mj59RX7SlWrs81nmRz2/xK0IZw7cuukuZOs3LzdJsUfTlJZfXLN+krx+odWMhZbg5+FLYzujVk2rX+atpetV0vy1rSyZYorGEvzqhabMhiz+9sGfQ4rCv858dnENtcprtfieJMSlnAve10UUfHayNPgo496gHPIrpDH/Rf6C5zrnQ/EfI9XWnx2ybpC6fIwwy16m71f+a0LUg1e2je5z9jJ0akpemfc6jVR68yqlze8tZGxsgkti9CI7Y3TnSE/Y5P3WW/uVLcMAFcPtiA=",
+    landmarkTimes = "eNrjYJjB4MLAwHCEkXz8VW2DSkzTzmZHxw7HyKg9cX+TF+REBGYH/wz3iYix+mqjq/ZA+XtDcJOEww6HLxFhsdOTrLM/+88Oyg/fE/7dYoL1KdVWZe+GxY059rEOHhHLYl4ndme5+zsE8YanhHtbPLDqVXVT/lYf1ihhL+fwOTwyZnqiXdYnP8agK2HG4d/MJ1u9U12mHN+wvbHBvs4hJmJXzP/EeVnR/olBNuGTw+MtPlvlq6upzmv837Tf4Z/j7EimOLvkZ9kzAx4GH4mQjpxraW1zQ2eClmf7wo5stwx3t/glyS8zOgpdw7wj1eLq4jzt7zou1U/Xreq61D3b096rPOlqmlTOrpLSSKWY33HsCZVOfK7p2q6aG9t4Oy65yrqtixNIDsz4WrAmlCFCLKY4ZoOdp6OJppA6Q2ts21LnV85/YxISF6a55v8JPhsqHZUfxWA70/6N+mlVhpaY1linRU5/o+MTFqS65P0Oag25HKEe+d96hp2vIZv+tm6x3hted703J0tmhOf+K90UdSB2StLnpG3OQW4AzYWv2g==",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

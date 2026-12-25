@@ -7,14 +7,14 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     mapID = 1,
     tileY = 44,
     tileX = 20,
-    originX = -6933.333333333333,
-    originZ = 5866.666666666667,
+    originX = -6933.3333333333321,
+    originZ = 5866.6666666666661,
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
     clusterGraph = "eNrNzTFrwkAUwPF3d8nlroYaRaRGkVxMqlizOjtkFBqEBglZ6uAsxa1LpFP9BJk7dvATiKV0cXB2skPpVxC79rUfoHMPfsPdn/duAADnFMBCZVRBVXSBbNRATeQgF3noEnVQF505BEZXZIAyBNc9lt302AKRKHhYRMHbaxR8fkQBeby9I3D/osT7Vwv9t7sAEguWK21c00eS58oIfTHvyGFXAsSCZiZb2dqxrvPiT0xdMfHkxscxLE9lLWnpic1D38iVmCq5VjiWK7KyKcbU1VOXm01jXxG7kjxZAmBcI8c6TVoM47PFtwVjVhVxA8dGkvAiTWwsGpbENpaOOHiy3zZ+d+aKhj4zm9q2gH8amYnbQp+kLs0V21e0WVVfOhyfBxzLvEMmHp0qtitpcUM/eMaAS4dxgGGXbHy6Vuxk6f22cBj8eb4BdY5/JQ==",
     clusterPaths = "eNpzYGBg4GAkH2cA9VcAcRcQzwLiNUC8B4jPAfEdIH4DxH8YBj8AAKDkB8Y=",
-    landmarkTimes = "eNrjYKhmcGFgYGhhJB//aE1rfWp20Uy91LFCw0c6MCzfraYyUiUyPUumJMRIw+RGm3vbG/M35mLlqlXifv+DXAu16yKjWKPCchjLnE14zPa167a3m7Wbba3sq1UIzAh7Wjy50T76TdS3vMzKaealljf63ftt9G30zzcub7WMbIr7V722MzKZNZm/vLlxg32f498JWRN+6//WX1b1vrzL/1TAtZKv1XUpminP808XdxldN2btKu4MNAs0u1bBWHXD/3YQWzFbXVusUax43p3SpSYvTCdPYZxyR+uO1tH6GTUrQ4pDv1bOaxDJ2J/OVlpSsdK8weL4VPOp7JrsmuktjY3ekdFR0+vaWj0yv2asqIyp9bbJsHWetmmqtIa0xt62L813os/HvGn41X4kszDzb/WF+tt2d+wzpt2Yelf9rnpdu2yreez32LWNyp0vM6dl7qv52WDuwOIIAPzzmW4=",
+    landmarkTimes = "eNrjYJjB4MLAwNDCSD4+E+efmJHzMVsqIjUpRydG515QbbK9T0/o3skrZ1yyP+USm3A9SSZ3ec6qyHfJjrqOuvkhrKnnfUXC/aYazkp2DHKrSZqZej03MfdU9IY0BR0Fnb6w4+nv/a9F5k7/PKfJWcSTK1M9J7XkfXFEkl2upZqlmkxsaF5tWErC77mNiwW8FvnbJ/MmBpXeLumNUUm6onZFLTDcOnlTgFeowYz0Ga4uHS4nEncmrc+3yBeNvpD8RfuL9q3Q5ynW/t/Cdk4TnnXOycQtJf1SimXFofJNCS9T1yutVyqLZki/HsIfGTpHZ06Wh6+HSvbpDOPKvRWFKY8yjRWNFc3if2ZNj+CIFV2gukDLx82HPfd41vRKxcrQtHvZJQolCpKJX3OqoljifyxUXMTr5+S3JHd79tZK+8qPaedynBScFLYlPs0Vi/4SP2WR4OJVfkb+AJ/ckOE=",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

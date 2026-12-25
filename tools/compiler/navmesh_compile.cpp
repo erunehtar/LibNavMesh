@@ -177,10 +177,10 @@ constexpr double kWalkProbe = 0.0001; // Yards past a leaf boundary at which a s
 constexpr double kWalkTieTolerance = 0.000001; // PATH_SMOOTH_TIE_TOLERANCE.
 constexpr double kWalkDiagonalBand = 2.0 * kWalkTieTolerance; // PATH_SMOOTH_DIAGONAL_BAND.
 constexpr double kWalkCrossingTolerance = 0.000001; // PATH_SMOOTH_CROSSING_TOLERANCE.
-constexpr double kWalkEdgeTolerance = 0.01; // PATH_SMOOTH_EDGE_TOLERANCE.
-constexpr double kWalkSeamTolerance = 0.01; // PATH_SMOOTH_SEAM_TOLERANCE.
+constexpr double kWalkEdgeTolerance = 0.000001; // PATH_SMOOTH_EDGE_TOLERANCE.
+constexpr double kWalkSeamTolerance = 0.000001; // PATH_SMOOTH_SEAM_TOLERANCE.
 constexpr double kWalkParallelEpsilon = 0.000000000001; // PARALLEL_EPSILON.
-constexpr double kBoundaryTolerance = 0.003; // Yards within which a segment lies on a cell line, as in the runtime.
+constexpr double kBoundaryTolerance = 0.000001; // Yards within which a segment lies on a cell line; PATH_BOUNDARY_TOLERANCE.
 constexpr double kBoundaryOffset = 0.005; // Yards to each side at which a segment on a cell line is also checked, as in the runtime.
 constexpr int kReachabilityHubs = 16; // Largest strongly connected entrance groups whose reachability each entrance records.
 
@@ -7708,12 +7708,9 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles
     {
         Fail("input terrain bounds exceed the supported 533.333-unit tile size");
     }
-    // Tiles missing terrain chunks span less than a full tile, so place the lattice by the tile index.
-    // Full tiles keep their own minimum as the origin.
-    const double nominalX = (31 - tile.tileY) * kTileSize;
-    const double nominalZ = (31 - tile.tileX) * kTileSize;
-    minimumX -= std::llround((minimumX - nominalX) / kGridStep) * kGridStep;
-    minimumZ -= std::llround((minimumZ - nominalZ) / kGridStep) * kGridStep;
+    // The tile index gives the exact origin; exported vertices are rounded, and tiles missing terrain chunks span less than a tile.
+    const double originX = (31 - tile.tileY) * kTileSize;
+    const double originZ = (31 - tile.tileX) * kTileSize;
     if (faces.size() > static_cast<std::size_t>(kTriangleSlotCount))
     {
         Fail("input has more triangles than the supported tile topology");
@@ -7725,8 +7722,8 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles
     double maximumGridError = 0.0;
     for (const Vec3& vertex : vertices)
     {
-        const double gridXValue = (vertex.x - minimumX) / kGridStep;
-        const double gridZValue = (vertex.z - minimumZ) / kGridStep;
+        const double gridXValue = (vertex.x - originX) / kGridStep;
+        const double gridZValue = (vertex.z - originZ) / kGridStep;
         const int gridX = static_cast<int>(std::llround(gridXValue));
         const int gridZ = static_cast<int>(std::llround(gridZValue));
         if (gridX < 0 || gridX >= kGridSide || gridZ < 0 || gridZ >= kGridSide)
@@ -7735,8 +7732,8 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles
         }
         maximumGridError = std::max({
             maximumGridError,
-            std::abs(vertex.x - (minimumX + gridX * kGridStep)),
-            std::abs(vertex.z - (minimumZ + gridZ * kGridStep)),
+            std::abs(vertex.x - (originX + gridX * kGridStep)),
+            std::abs(vertex.z - (originZ + gridZ * kGridStep)),
         });
         if (maximumGridError > kGridTolerance)
         {
@@ -7881,10 +7878,10 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles
     timer.Mark(kStageTopology);
     tile.liquids = ClassifyLiquids(inputPath, tile.tileY, tile.tileX, liquids, occupiedSlots, heightBytes, minimumHeight, heightScale,
         liquidColumns);
-    SampleWmoLiquids(obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, liquidColumns);
+    SampleWmoLiquids(obstacles, tile.tileY, tile.tileX, originX, originZ, liquidColumns);
     timer.Mark(kStageLiquids);
     SurfaceState state(obstacles.player.height);
-    tile.cullPointSurfaces = BuildSurfaces(obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, occupiedSlots, heightBytes,
+    tile.cullPointSurfaces = BuildSurfaces(obstacles, tile.tileY, tile.tileX, originX, originZ, occupiedSlots, heightBytes,
         minimumHeight, heightScale, state, liquidColumns);
     if (cacheFile != nullptr)
     {
@@ -7892,15 +7889,15 @@ CompiledTile CompileTile(const fs::path& inputPath, const ObstacleSet& obstacles
         state.Write(*cacheFile);
         cacheTimer.Mark(kStageCache);
     }
-    tile.surfaces = CullSurfaces(state, tile.cullPointSurfaces, obstacles, tile.tileY, tile.tileX, minimumX, minimumZ, occupiedSlots,
+    tile.surfaces = CullSurfaces(state, tile.cullPointSurfaces, obstacles, tile.tileY, tile.tileX, originX, originZ, occupiedSlots,
         heightBytes, minimumHeight, heightScale, tile.surfaceData, nullptr, TileSeeds(seeds, tile.tileY, tile.tileX));
     // The triangles are coded once the tiles are joined (see FinishSurfaceTile).
     tile.occupiedSlots = std::move(occupiedSlots);
     tile.heightBytes = std::move(heightBytes);
     tile.heightMinimum = minimumHeight;
     tile.heightScale = heightScale;
-    tile.originX = minimumX;
-    tile.originZ = minimumZ;
+    tile.originX = originX;
+    tile.originZ = originZ;
     tile.maximumGridError = maximumGridError;
     tile.maximumHeightError = maximumHeightError;
     tile.vertexCount = vertices.size();
@@ -9462,7 +9459,7 @@ private:
                     }
                 }
 
-                // Neighboring tile grids leave a hair-wide gap at seams, which only touches the seam: resume where the segment enters this grid.
+                // Rounding can leave a gap between neighboring tile grids, which only touches the seam: resume where the segment enters this grid.
                 double enter = progress;
                 if (gridX < 0.0 && gridDeltaX > 0.0)
                 {
@@ -9494,7 +9491,7 @@ private:
                     gridZ = (worldX - view->tile->originZ) / kRuntimeGridStep;
                 }
 
-                // Seam points can fall a hair outside the tile that owns them, so clamp tiny overshoots.
+                // Rounding can put a seam point just outside the tile that owns it.
                 if (gridX < 0.0 && gridX > -kWalkSeamTolerance)
                 {
                     gridX = 0.0;
@@ -9883,7 +9880,7 @@ private:
         }
         const CompiledTile& base = *startView->tile;
         const TieLine tie = TieLineOn(base, ties);
-        const double skip = std::min(0.5, kBoundaryTolerance / length); // A link crossing on a seam can lie a hair inside the neighboring raster.
+        const double skip = std::min(0.5, kBoundaryTolerance / length); // Rounding can put a link crossing on a seam inside the neighboring raster.
         int surface = startSurface;
         int node = surface == kGroundSurface ? -1 : leaves_[surface].node;
         double groundStart = 0.0;

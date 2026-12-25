@@ -50,7 +50,7 @@ The generated data has schema version 1. Each tile file calls `LibNavMesh.Regist
 
 - `schemaVersion`, `sourceProduct` and `sourceBuild`: the data format and the client product and build the tile was compiled from. The runtime rejects another schema version, and the first registered tile sets the data source: a tile from another product or build is refused with `DATA_SOURCE_CONFLICT`, so embedded copies of different data versions cannot mix. Registering the same tile again succeeds, so several embedded copies can coexist; different data for a registered tile is refused.
 - `mapID`, `tileY` and `tileX`: the exported map ID and tile `Y_X` identity.
-- `originX` and `originZ`: the exported `X,Z` grid origin. WoW planar `worldX` maps to exported `Z`; `worldY` maps to exported `X`. The grid spacing is the constant 533⅓/256 yd.
+- `originX` and `originZ`: the exported `X,Z` grid origin, exactly `(31 - tileY) * 533⅓` and `(31 - tileX) * 533⅓`. It comes from the tile index, as exported vertices are rounded. WoW planar `worldX` maps to exported `Z`; `worldY` maps to exported `X`. The grid spacing is the constant 533⅓/256 yd.
 - `encoding`: `"zlib-base64"`, how the packed fields that follow are encoded. Without it, `RegisterTile` takes the fields as plain bytes, as the tests do.
 - The packed fields below.
 

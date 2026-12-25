@@ -7,14 +7,14 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     mapID = 1,
     tileY = 43,
     tileX = 44,
-    originX = -6399.999348958333,
-    originZ = -6933.333333333333,
+    originX = -6399.9999999999991,
+    originZ = -6933.3333333333321,
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
     clusterGraph = "eNpzYGBgKAHiMiCuAOIqIK4B4jogbgDiJiBuAeI2IO4A4i4g7gHiPiCeAMRMCowMm7QYGTZrM3YmFjEyVO9X5Lj7XRmIMfgMjJPEGRkYJokz4AUAD1IYOg==",
     clusterPaths = "eNpzYGBg8KEAewCxFwMEAADc7AVH",
-    landmarkTimes = "eNrjYKhmcGFgYGihAK9eE7XOrHp5w1sbGSub0LIIjdjeON0Z8jM2eZ/15k51y3i1beaO0tZnXfGOpg7V8VuTelMep+Quilv0MZQ3zCu/tQgA9okluQ==",
+    landmarkTimes = "eNrjYJjB4MLAwNBCAfY1ZNPf1i3We8PrrvfmZMmM8Nx/pZuiDsROSfqctM05yO2ZyVdjximJUy8H/Av4l51SsLDUo+5X4sOkxqSeZAafuX4AKoUnUw==",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

@@ -52,7 +52,7 @@ local destination = {
     worldY = tonumber(arguments[coordinateStart + 3]) or -1133.700,
 }
 local FINE_VALIDATION_STEP = 0.25
-local SEAM_NUDGES = { { 0.005, 0.005 }, { 0.005, -0.005 }, { -0.005, 0.005 }, { -0.005, -0.005 } } -- Diagonal offsets that clear any seam gap or corner on every side.
+local SEAM_NUDGES = { { 0.005, 0.005 }, { 0.005, -0.005 }, { -0.005, 0.005 }, { -0.005, -0.005 } } -- Diagonal offsets that clear a seam or corner on every side.
 
 local support = dofile(arg[0]:match("^(.-)[^/\\]*$") .. "../../tests/support.lua")
 local library = support.loadLibrary()
@@ -255,7 +255,7 @@ do
                 end
             end
             if allowed == nil then
-                -- Tile origins are up to 0.0013 yd off the 533⅓ yd grid, so a sample on a seam can fall a hair outside its tile;
+                -- Rounding can put a sample on a seam just outside its tile;
                 -- such a sample counts only when every point 0.005 yd away diagonally is present and allowed.
                 local seamCovered = true
                 for _, nudge in ipairs(SEAM_NUDGES) do

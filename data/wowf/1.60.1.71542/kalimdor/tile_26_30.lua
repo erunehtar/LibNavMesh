@@ -7,14 +7,14 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     mapID = 1,
     tileY = 26,
     tileX = 30,
-    originX = 2666.6666666666665,
-    originZ = 533.33268229166663,
+    originX = 2666.6666666666661,
+    originZ = 533.33333333333326,
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
     clusterGraph = "eNrNzbtOAkEUBuAzO5edkUWXS1b2ksCwCQXFloRybaioNxQ0NhSUNhINCYZKSqvJljwAT0CCxnegM7GgoqRQY4zx4ANYO5kvmTnnnzMpALwRgA/0ib7QNwILN2JIIIlOkINOkYvKx1qDwI1P4Dqgj9Ng/joNnhF9wvMRmYTzi0lI7yYhub+8InC70fLlPUb/7a6APJxbRtMsYp7Pt1WRlOw8lkarYVMBYDOP6V6zkeZGizy2jZarQC3LAsBogs1U2Dsuk6Ia+DZAFpG9tlLB2szuFmTPVV6IZc8nI03bjGO6fSY7FXWIcMK2SoxmqRCZlP2aWjQ4QFLCqRwL67oatzCUxxiydpx2CwzfZlL9fr0KrKRIey7rVHi/JtZ1GzszRwIMm2RZtgY+9UJ2iPiiIcYtOXPgz/UDiV19gw==",
     clusterPaths = "eNpzYGBg+EEBzgDiKiDuAeIZQLwMiLcA8QEgPgXE14D4BcPgAwDCGBVx",
-    landmarkTimes = "eNrjYKhmcGFgYGhhJB/vnPCsX6VgaYFr5rGkR6Hvw6Q8wj1salZXtqVrp8bHKcdLdEh3yJUYljrkBqXfiayOPujD7MtQElHUkL09MzJpffLJ1sWtS1J3px2LuxOR5M3qW2W31m5j4cF8tljH6PvBVqFfWze3JqQWpTXGTYmQ897rw2yXZFdRWJl/KOZn1OzgjyFlbf9aH6TuTWOKvxcx35vd18Guzu5n4eF851jnaJkQ69BV7dfbRNOnpZsnbI+87PPAl9vew163eE5BeZxMTECoSFhOZ0fH9Qz3zB+JGdFT/Sb673b47vC+xLfIMuFsrFD40XDLZpHm/+nemQqJOdF7faf6cznaOCrmB+Ymxl+MtQo7Gc7c/LRpU6ZxzuWkkLgC/9oga2cNl9d5SrkiiTsT3oZvjDrZdKCJJ6cnTzd1bcKpwGshU10b3Tbm/c3JSxZKdo/ijgUAanuTYQ==",
+    landmarkTimes = "eNrjYJjB4MLAwNDCSD7WC33rL1WaX7LCfL75gSjV6NKYwCRWEVaRiPryOnNXCbe0iNnBSnkKeTnWadY/Yi/HsUT8S50qMFVAptm+Kd/jmOd6nxfuLjmKOff1z+s7BikEfwv2jpKWlZbtL19atsNGyK7CZ617So5+Tp3+JH2uoKdB+4MFopplmmX0yjPKGm1u2D7weel+Jic7Z73+cv2iIMVg9RDfqFCZUJmE8vqylzYidrd8Z3ocy5XODTbwMsgJvhisEPonKlI6UpqlQrn8se1hOzf/755G+ZV5GwyXG14P0Q/tCYuKEZASkEqsrK/ws1dymO73y9Mwiz/rk+FDQ80Qo1DhkLiYdJl0mYWV2ysW2Kk6fPMP8WHNepG519jepCO0J/x58I64H5I/JNOrRar/29c73Qu09rueeTpziamqWX54ceSO4HkJyuLK4n61v2ueOaa6AACtXIWx",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

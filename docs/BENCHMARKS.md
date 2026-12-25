@@ -543,3 +543,37 @@ With every flight point of both factions, in game, without and with the transpor
 - **A snap costs more:** reading the layer pieces adds 0.2 to 1.0 ms on the desktop at three points with a surface within 1.5 yd, and 6.4 ms, 6.9 instead of 0.5 ms, at one whose nearest surface is about 30 yd away.
 - **Some routes start or end elsewhere:** between ground and a floor on the two sides of a barrier, the nearer one is taken even when the way from it is longer, as in one random query on map 2991, 16.5 s instead of 1.6 s.
 - **stormwind-diremaul in game** is faster for the earlier fix to its route's edge lengths, which was not measured in game.
+
+## Exact Tile Origins (2026-12-25)
+
+A correctness fix to the data and the search. A tile's origin came from its exported vertices, which are rounded, so it could lie up to 0.0013 yd off the 533⅓ yd grid, and the search tolerated gaps of up to 0.01 yd at tile borders to cover it. The origin now comes from the tile's index, and the tolerances only cover rounding, 0.000001 yd or grid units. The in-game figures before are those of [Endpoints Snapped to Building Floors](#endpoints-snapped-to-building-floors-2026-12-24). Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds that alternate the two versions. In game, each time is the median of 12 synchronous calls.
+
+| Axis | Before | Exact origins | Before in game | Exact origins in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 69 points before and 68 now | 118 ms, 3.84 MiB | 116 ms, 3.83 MiB | 217 ms | 211 ms |
+| stratholme-thandol, 164 and 163 points | 152 ms, 4.38 MiB | 154 ms, 4.38 MiB | 281 ms | 282 ms |
+| plaguelands-stranglethorn, 390 and 392 points | 502 ms, 14.31 MiB | 515 ms, 14.91 MiB | 917 ms | 948 ms |
+| goldshire-westfall, 25 points | 69 ms, 3.51 MiB | 72 ms, 3.64 MiB | 125 ms | 128 ms |
+| no-route | 13 ms, 1.51 MiB | 13 ms, 1.51 MiB | 24 ms | 24 ms |
+| stormwind-diremaul, walking and transports | 290 ms, 8.13 MiB | 294 ms, 8.14 MiB | 544 ms | 548 ms |
+| undercity-gromgol, walking and transports | 74 ms, 4.23 MiB | 76 ms, 4.23 MiB | 140 ms | 143 ms |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 87.7 / 97.1 / 4.9 MiB | 88.2 / 97.6 / 5.0 MiB | 189 MiB, all three | 190 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 37.9 / 42.2 / 1.9 MiB | 38.0 / 42.3 / 1.9 MiB | | |
+| Disk, all data | 82.02 MiB | 82.21 MiB | | |
+
+With every flight point of both factions, in game:
+
+| Route | Flights before | Flights |
+| --- | --- | --- |
+| stormwind-blackrock | 149 ms | 148 ms |
+| stratholme-thandol | 144 ms | 139 ms |
+| plaguelands-stranglethorn | 220 ms | 217 ms |
+| goldshire-westfall | 124 ms | 129 ms |
+| no-route | 29 ms | 29 ms |
+| stormwind-diremaul | 303 ms | 315 ms |
+| undercity-gromgol | 143 ms | 146 ms |
+
+- **Two routes are slower on the desktop beyond noise:** plaguelands-stranglethorn by 3%, as its search expands 7% more nodes, which also allocates 4% more, and goldshire-westfall by 4%, with 4% more allocated, for a route of the same time. Edge costs shift slightly with the origins, and with them the order of the search.
+- **Data and footprint grow** by 0.2% and 0.5%.
+- **No route is lost or gained** over the 11,933 routed queries of `quality.lua`, and the total travel time of each set changes by 0.01% or less.
+- **Near ties can go to the slower route.** The search compares routes through portal midpoints, before they are straightened, so a shift of a few hundredths of a second can change its choice. The largest losses are 10.8 to 12.4 s on Azeroth and 11.8 to 14.3 s on Kalimdor, where the faster route can still be walked but its cost in the search is within about 0.03 s of the slower one's. On Azeroth, a slide's mouth moved by one raster sample, as the middle of its edge is equally far from two.
