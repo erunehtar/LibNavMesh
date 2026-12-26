@@ -6,12 +6,30 @@ C_Map = {
 CreateVector2D = function(x, y) return { x = x, y = y } end
 -- The library aliases these when it loads; the movement recorder samples them each frame.
 local frameScripts, frameEvents = {}, {}
-CreateFrame = function()
-    return {
+Minimap = {}
+local minimapView, minimapLines = nil, {}
+CreateFrame = function(_, _, parent)
+    local frame = {
+        SetAllPoints = function() end,
+        GetWidth = function() return 140 end,
+        CreateLine = function()
+            local line = {
+                SetThickness = function() end,
+                SetColorTexture = function() end,
+                SetStartPoint = function(self, _, _, x, y) self[1], self[2] = x, y end,
+                SetEndPoint = function(self, _, _, x, y) self[3], self[4] = x, y end,
+                Show = function(self) self.shown = true end,
+                Hide = function(self) self.shown = false end,
+            }
+            minimapLines[#minimapLines + 1] = line
+            return line
+        end,
         SetScript = function(_, name, handler) frameScripts[name] = handler end,
         RegisterEvent = function(_, event) frameEvents[event] = true end,
         UnregisterAllEvents = function() frameEvents = {} end,
     }
+    minimapView = parent and parent == Minimap and frame or minimapView
+    return frame
 end
 local playerX, playerY, playerZ, playerSwimming, playerSpeed = 0, 0, 10, false, 7
 UnitPosition = function() return playerX, playerY, playerZ, 0 end
@@ -22,6 +40,10 @@ C_Timer = { NewTicker = function(_, handler)
     ticker = { handler = handler, Cancel = function(self) self.cancelled = true end }
     return ticker
 end }
+local minimapRotates, facing = "0", 0
+GetCVar = function(name) assert(name == "rotateMinimap") return minimapRotates end
+GetPlayerFacing = function() return facing end
+C_Minimap = { GetViewRadius = function() return 100 end }
 local clock = 0
 debugprofilestop = function() return clock end
 
@@ -32,6 +54,7 @@ print = function(message)
 end
 
 local library = support.loadLibrary({ debug = true })
+local drawMinimap = frameScripts.OnUpdate
 local realFindPath, realGetPathWaypoints = library.FindPath, library.GetPathWaypoints
 
 local hidden = 0
@@ -190,6 +213,45 @@ command("path add 1 0.2 0.3")
 command("path close 4")
 command("path dump 4")
 assert(messages[#messages]:find("^route %d+:"))
+
+-- The minimap shows the part of a displayed route within its view radius of 100 yd, turned with the player when it rotates.
+command("path delete 2")
+command("path delete 4")
+library.FindPath = function(origin, destination) return { origin, destination } end
+library.GetPathWaypoints = function(path) return path end
+command("path new")
+command("path mode sync")
+command("path add world 0 50 0")
+command("path add world 0 50 300")
+command("path add world 0 500 300")
+command("path close")
+local function DrawnLine()
+    drawMinimap(minimapView)
+    local shown
+    for _, line in ipairs(minimapLines) do
+        if line.shown then
+            assert(not shown, "only one leg is in view")
+            shown = line
+        end
+    end
+    return shown
+end
+local function AssertLine(startX, startY, endX, endY)
+    local line = assert(DrawnLine())
+    for index, expected in ipairs({ startX, startY, endX, endY }) do
+        assert(math.abs(line[index] - expected) < 1e-9)
+    end
+end
+AssertLine(0, 35, -70 * math.sqrt(0.75), 35) -- North is up and west is left, at 0.7 units a yard.
+minimapRotates, facing = "1", math.pi / 2
+AssertLine(35, 0, 35, 70 * math.sqrt(0.75)) -- Facing west, west is up and north is right.
+minimapRotates = "0"
+playerX = -200
+assert(not DrawnLine())
+playerX = 0
+command("path delete")
+assert(not DrawnLine())
+library.FindPath, library.GetPathWaypoints = realFindPath, realGetPathWaypoints
 
 -- The movement recorder prints swimming transitions, window speeds and mirror timers.
 command("measure")

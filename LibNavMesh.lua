@@ -6757,6 +6757,74 @@ if LibNavMesh.DEBUG then
     local nextDebugPathID = 1   -- ID of the next debug path created.
     local currentDebugPath      --- @type LibNavMesh.DebugPath? Path that new waypoints are added to.
 
+    -- Displayed debug paths on the minimap. The block keeps its locals out of the main chunk's count, which is at Lua 5.1's limit of 200.
+    do
+        local cos = math.cos
+        local sin = math.sin
+        local GetCVar = _G.GetCVar
+        local GetPlayerFacing = _G.GetPlayerFacing
+        local GetViewRadius = C_Minimap and C_Minimap.GetViewRadius
+        local LINE_THICKNESS = 2 -- Width of the route lines, in UI units.
+        local lines = {} --- @type Line[] Reusable route lines.
+
+        --- Draw the part of every displayed debug path around the player on the minimap.
+        --- @param view Frame Frame covering the minimap.
+        local function DrawMinimap(view)
+            local lineCount = 0
+            local playerX, playerY, _, playerMapID = UnitPosition("player")
+            local radius = GetViewRadius()
+            local facing = GetCVar("rotateMinimap") == "1" and GetPlayerFacing() or 0
+            if playerX and radius and radius > 0 then
+                local scale = view:GetWidth() / 2 / radius
+                local cosFacing, sinFacing = cos(facing) * scale, sin(facing) * scale
+                for _, debugPath in pairs(debugPaths) do
+                    local route = debugPath.route or {}
+                    for index = 2, #route do
+                        local start, finish = route[index - 1], route[index]
+                        if start.mapID == playerMapID and finish.mapID == playerMapID then
+                            -- Clip the segment to the circle of the minimap's view, in yards north and west of the player.
+                            local north, west = start.worldX - playerX, start.worldY - playerY
+                            local deltaNorth, deltaWest = finish.worldX - start.worldX, finish.worldY - start.worldY
+                            local lengthSquared = deltaNorth * deltaNorth + deltaWest * deltaWest
+                            local half = north * deltaNorth + west * deltaWest
+                            local discriminant = half * half - lengthSquared * (north * north + west * west - radius * radius)
+                            if lengthSquared > 0 and discriminant > 0 then
+                                local root = sqrt(discriminant)
+                                local first, last = max(0, (-half - root) / lengthSquared), min(1, (-half + root) / lengthSquared)
+                                if first < last then
+                                    lineCount = lineCount + 1
+                                    local line = lines[lineCount]
+                                    if not line then
+                                        line = view:CreateLine(nil, "OVERLAY")
+                                        line:SetThickness(LINE_THICKNESS)
+                                        lines[lineCount] = line
+                                    end
+                                    line:SetColorTexture(unpack(start.travelLink and PATH_OVERLAY.TRAVEL_LINK_COLOR or PATH_OVERLAY.COLOR))
+                                    local startNorth, startWest = north + deltaNorth * first, west + deltaWest * first
+                                    local endNorth, endWest = north + deltaNorth * last, west + deltaWest * last
+                                    line:SetStartPoint("CENTER", view, startNorth * sinFacing - startWest * cosFacing, startNorth * cosFacing + startWest * sinFacing)
+                                    line:SetEndPoint("CENTER", view, endNorth * sinFacing - endWest * cosFacing, endNorth * cosFacing + endWest * sinFacing)
+                                    line:Show()
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            for index = lineCount + 1, #lines do
+                lines[index]:Hide()
+            end
+        end
+
+        local minimap = _G["Minimap"] --- @type Frame?
+        if minimap and GetViewRadius then
+            local view = CreateFrame("Frame", nil, minimap)
+            view:SetAllPoints(minimap)
+            view:SetScript("OnUpdate", DrawMinimap)
+        end
+    end
+
     --- Hide a debug path's overlay.
     --- @param debugPath LibNavMesh.DebugPath Path whose overlay is removed.
     local function HideDebugPath(debugPath)
