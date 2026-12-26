@@ -146,7 +146,7 @@ for record = 0, extendedRecords - 1 do
             for piece = firstPiece, firstPiece + pieceCount - 1 do
                 local value = u16(layerPieces, piece * 2)
                 local mask, moveClass = value % 16384, math.floor(value / 16384)
-                assert(mask <= #layerMasks / 32 and moveClass <= 1, "invalid layer piece")
+                assert(mask <= #layerMasks / 32 and moveClass <= 2, "invalid layer piece")
             end
             cellPieces[cell] = { firstPiece, pieceCount }
             local cellLinks = {}
@@ -162,7 +162,7 @@ for record = 0, extendedRecords - 1 do
                 linkedNodes[cell * 2 ^ 24 + source * 2 ^ 16 + target] = true
                 assert(direction ~= 0 or (node < 4 + pieceCount and node ~= source), "invalid link within a cell")
                 assert(source >= 4 or node >= 4, "a link between two ground triangles")
-                -- A ground triangle's link crosses at a point inside the triangle: half a sample toward the neighbor, which
+                -- A ground triangle's link crosses inside a present triangle of its cell: half a sample toward the neighbor, which
                 -- within the cell is the target's sample, named by its own record.
                 if source < 4 then
                     local offsetX, offsetZ = DIRECTION_X[direction] * 0.5, DIRECTION_Z[direction] * 0.5
@@ -177,9 +177,14 @@ for record = 0, extendedRecords - 1 do
                         end
                     end
                     local x, z = sample % 16 + 0.5 + offsetX - 8, math.floor(sample / 16) + 0.5 + offsetZ - 8
-                    local inside = source == 0 and x >= math.abs(z) or source == 1 and z >= math.abs(x)
-                        or source == 2 and -x >= math.abs(z) or source == 3 and -z >= math.abs(x)
-                    assert(inside, "a ground link crosses outside its triangle")
+                    local held = { [0] = x >= math.abs(z), z >= math.abs(x), -x >= math.abs(z), -z >= math.abs(x) }
+                    local codes = string.byte(tile.fineTriangles, record * 4 + quadrant + 1)
+                    local inside = held[source]
+                    for triangleType = 0, 3 do
+                        inside = inside or held[triangleType] and math.floor(codes / 4 ^ triangleType) % 4 > 0
+                    end
+                    assert(math.floor(codes / 4 ^ source) % 4 > 0, "a link names an absent ground triangle")
+                    assert(inside, "a ground link crosses in an absent triangle")
                 end
             end
             nextPiece, nextLink = firstPiece + pieceCount, firstLink + linkCount

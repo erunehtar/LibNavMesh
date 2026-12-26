@@ -22,9 +22,10 @@ Rules:
 - **Routes keep clear where there is room.** Floors within twice the player's radius of collision, or at a ledge of a placed object, are dropped unless the floors around them need them to connect (see [Clearance](#clearance)).
 - **Terrain is a surface, not a solid,** so a cave or a buried interior under it keeps its headroom. Overlapping collision merges, so a rock embedded in the ground replaces the ground with its own top. Terrain counts as collision only for floors away from terrain level, such as a deck against a hillside.
 - **A merged floor lies at its highest walkable surface,** and is hidden only when the collision merged with it rises more than step height above that. So a steep edge does not hide the deck or tread it borders, and does not lift it either. Recast puts the floor at the merged top instead, which let routes climb steep sides sample by sample, each within step height of the last.
-- **Floors join within step height.** A floor within step height of the terrain is ground, and the terrain triangles' codes govern its slopes. Every other floor belongs to a layer piece, the part of a floor inside one cell, which is walkable by its own slope.
+- **Floors join within step height.** A floor within step height of the terrain is ground, and the terrain triangles' codes govern its slopes. Every other floor belongs to a layer piece, the part of a floor inside one cell, which is walkable by its own slope. So does ground that a triangle cannot hold, as below.
 - **Walls are exact.** A cell that objects only partly block stores which of its 256 samples a player can stand on. Coarser masks were rejected: on Azeroth, 8×8 masks would have blocked 26% more samples and 4×4 masks 76% more.
-- **The graph is conservative.** A ground triangle is one node, reached only through its largest walkable piece, so every path in the graph is a real path. Smaller pieces can be walked on, but a route cannot start there: such an endpoint snaps.
+- **The graph holds real paths only.** A ground triangle is one node, reached only through its largest walkable piece. Objects can cut a triangle into several pieces, and a way can lead through a small one, such as a ledge beside a wall. A smaller piece that a route needs therefore becomes a layer piece with links of its own, joined with those of the cell's other triangles it touches, if they have the same movement class. Ground on a triangle too steep to stand on is left out, but a floor covering part of one counts as such a piece (see [Buried Cliffs](#buried-cliffs)).
+- **Pieces no route needs are dropped.** Most smaller pieces are scraps of a few samples that lead nowhere or double another way, and each costs data. One is dropped when its neighbors all connect without it in at most 6 more steps from node to node, the smallest first. Its samples go back to the ground mask: a route can cross them but not start there, so such an endpoint snaps. Pieces on a tile border stay, as they may lead into the next tile, and so do those that would change which piece of a triangle is the largest. On Azeroth this drops 215,078 of 270,047 pieces.
 
 On Azeroth 96.5% of samples hold one floor, and 406 of 736 tiles hold a column with more, up to 19 in Karazhan; on Kalimdor up to 13, on map 2991 up to 12.
 
@@ -37,7 +38,11 @@ The shortest route touches every corner it turns, and at exactly the player's ra
 - **Ledges.** A floor of a placed object beside a drop is peeled in the same way, by one sample.
 - **Steep terrain is left alone.** Nobody walks on it, and a [slide](PATH_SEARCH.md#slides) needs only the player's radius. The floors along its edge stay, because slides start and land there.
 - **Tile borders are left alone,** so that tiles still join the same, and a route may pass closer to an object there.
-- **Connections are checked in the encoding too.** It holds one piece of ground per triangle and nothing through the corner of a cell, so a line of samples can connect on the raster but not in the data. The compiler encodes each tile without and with the clearance, and where two triangles or pieces that connected no longer do within a few steps, the cells between them keep all their floors. That is about 36 cells per tile on Azeroth.
+- **Connections are checked in the encoding too.** Ground triangles open no side through the corner of a cell, so a line of samples can connect on the raster but not in the data. The compiler encodes each tile without and with the clearance, and where two triangles or pieces that connected no longer do within a few steps, the cells between them keep all their floors. That is about 15 cells per tile on Azeroth.
+
+### Corner Contacts
+
+Ground triangles open no side through the corner or the center of a cell, yet beside steep ground or an object, two of them may touch only there. Where nothing else connects the two within a cell's width, the touching sample becomes a [layer piece](NAVMESH_COMPILER.md#layerpieces), whose links can cross there. Both samples do when a link would otherwise leave the other's triangle to reach the crossing. Contacts within a tile are found before its slides are traced. Those across a tile border show only once the tiles are joined, so their tiles are encoded again, from the same cache as tiles with ground to cull. No slide starts or lands on such a sample.
 
 ### Unreachable Ground
 
@@ -60,7 +65,7 @@ Ground of 50 degrees or more cannot be walked in any direction. A player who ste
 - **Tracing.** From every edge where gentle ground meets a steep triangle that falls away from it, the compiler follows the steepest line down the terrain, in steps of 0.05 yd, to the first gentle ground. It does so from five points along the edge, since a player does not leave it at an exact spot, and keeps the slide only if all five land within 5 yd of the middle one. The largest of the five drops counts.
 - **Refused** are slides that drop 82 yd or more, which nobody survives, that meet an obstacle or a hole in the terrain, or that get stuck in a steep pit.
 - **Choosing.** Most edges of a cliff lead to the same place, so a slide is kept only when every other way from its mouth to its landing, over ground and the slides already kept, is longer than 1.25 times its length plus 10 yd. Lower falls are kept first, so a slide is never dropped in favor of a way that needs a higher fall. A slide that is the only way down always stays.
-- **Not covered:** slides that start from a layer piece, such as a bridge over a cliff, and slides down the steep sides of placed objects. Only a few were found at layer pieces.
+- **Not covered:** slides that start from a layer piece, such as a bridge over a cliff, and slides down the steep sides of placed objects. Only a few were found at layer pieces. Nor can a slide land on a layer piece, so one that ends on a floor covering part of a steep triangle counts as meeting an obstacle.
 
 | | Azeroth | Kalimdor | 2991 |
 | --- | --- | --- | --- |
@@ -84,7 +89,11 @@ Stairs and ramps often cover a cliff in the terrain. Where the cliff comes withi
 - **Gentle:** the plane fitted to the floor's heights is under the slope limit.
 - **Even:** no sample's floor is more than step height from a walkable neighboring sample's, within the tile.
 
-This recodes 766 triangles on Azeroth, 597 on Kalimdor and 26 on map 2991. Not solved: a triangle that is only partly covered, such as at the side of a staircase, stays steep over its whole area, so a floor may still be closed there (5,921 on Azeroth).
+This recodes 800 triangles on Azeroth, 583 on Kalimdor and 28 on map 2991.
+
+Where a floor covers only part of a steep triangle, as at the end of a bridge or the side of a staircase, the triangle stays steep and its covered samples become [layer pieces](GLOSSARY.md#walkable-surfaces) with links of their own where a route needs them (5,603 such triangles on Azeroth, 10,716 on Kalimdor and 472 on map 2991). They need no slope test: only collision under the slope limit raises a floor above the terrain, so a sample whose floor lies above it is walkable whatever the terrain's slope. The bare samples stay closed, and only [slides](#slides) cross them. Found at the end of the Redridge bridge near worldX −9473, worldY −2968, where the terrain drops at about 63° under the level deck.
+
+Not solved: a triangle that is covered whole by a floor that is not gentle or even, or has too few samples to tell, stays closed (1,346 on Azeroth, 662 on Kalimdor and 32 on map 2991).
 
 ### Known Places
 

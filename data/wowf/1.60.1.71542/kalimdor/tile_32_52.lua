@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNrFzr1Kw1AUB/Bzbu6XkAzNUpIM+bhODn2GPoVI6eTY0dUlFnyBTqGbmTqUvIIfBBEpVqqIiPoEHQNCJ/99AVcv/Ib7/x8OZ0hEd0zUwj08wCOs4AmeYQOv8Abv8AGf8A0HGdMm5RJugNYZ8zq7gFtgetn3GV9enTGdX+f268fBf/81cel7Iye7RLWRqUM7LixR6Ytj63WJbHpqF+ilb5rYVrkhRnwSyUGgpkYvpKlyO3eaaOS4SwSa0jfYUIeGqEu46YlB4JW+Gur9aBMjbiPeBWJq5FDrI2m2hV2linjpi4VUCE4P7cThhjrkJhZV7o0LWeVqW2g0sz6accFVLubOq0PZxGqV6okzsz79+X4BtQd+2A==",
+    clusterGraph = "eNrFzr9Kw1AUBvBzbu4/IQGbpSQZmj9ODn0DIS9RkdLJsaNPEItP0Cl0zFSx5BmsFBEpVmoRUXFz65ipLn59AVcv/Ib7fYfDyYnojokWcA8P8AhLeIJnWMMGXuEN3uETvuAgZlp3uIBboFXMvIovYQ5ML/s+5sP5N+cfJ9cXvaubn578778mLlynn8kmUovAVL4dpJaocMWpdZpI1i218/TMNXVoy8QQIz4LZNdTI6On0pSJnWSaqJ9xEwk0hWuwofINURNx3RJdzylclev9aB0iXgS888TIyFzrY2m2qV12FPHMFVOpEJwf2WGGGyqf61CUiTNIZZmobarRjNtoBimXiZhkTuXLOlTLjh5mZtymP98vDZGAow==",
     clusterPaths = "eNpzYGBgeEABTgHiAiBuAOI+IJ4FxCuAeBsQHwDiCwwDCwAQqxLL",
-    landmarkTimes = "eNrjYKhmcGFgYEhhJB+bXKm+xGX62fR4ZFUU8zrVZT4br+z8VXax7GBjQpNDv9/kl+c5zu0zaDBsCNEJ3bPi+gLWNW1bNhc2F5bWvq392fm/t/fM6VPJuk56DwJ6AmWWms9NXfFsg3De41ypqg1VkW0JXdZXTlwqNbU30wgXjkhZvX/x2nV526NLskp0mtY0Lex5PmHJ+T9nJxkUG04MSgw+u4xnvtiq3ZuO5O/I96x9WMvVYdqTe3bpaSc9Gf0NAQWBb5ZIzzVdcWrD49zjuT+ruqo121y6PpzWOHVMZ77uMf/cAMYlknO8lx9f/yPnSE5tJW+VXatjp8bt1Jv/rO/aVMerJWzbfGk1w/bG/etq6mq2dnh1fpnya4bt7YqbojbvbbTifsWlbVq6av3WkH2x1YHVZzpiOhdPPjcdAMB5m4E=",
+    landmarkTimes = "eNrjYGhkcGFgYEhhJB8vXFG+YXlIeqj13JWLzOL3JVifdDuxvepFtXTHrO4kz3yPmYszVs/3jwgwnjFrrlx0Q4zSUY4j88pWlQs3d7dFucQ7qyz4vFzL57HPvimqs16HZ0a+P/jxQHbx5JL59WLNTx1e2ysu01mnHiQTvGdW3IK58WyJuSf7T8hWG9bMafXvfOSm4nZw4aaVx30X+UVPezL7S1RJzI8jfw6XlM0rt2682tLktMrx2/yby/96n/SZOIVr1oEIy6gjhw4edChJLi2s/9O03eGCvfj8R8tkvS95b5wsMjM0/FxE5MGwA1eLfhRPrGNtumF/y05w3YOt4lEXolYvElpxPTU0/c75e+ciGhuaunuZJ17wAsI1B7dci9gYmbXw87J3qenpn86/P5fXOLHJq+dJ/2G3w24AN+adAw==",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

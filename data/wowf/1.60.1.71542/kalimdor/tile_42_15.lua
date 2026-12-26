@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNrFzT1KA0EYBuDvm9n5EdxiJZBkU2QnCwG3mAsIEvvUS4qcIKWtTUBsUqZattMDzAkWjSIiIiISFhu7HCFg6+sFbB14GOad72dCRA0T3cIGHuARnuAZXuAV3uAdPmALLXzCQcZ0eswTWAKdFHJzVlyCvMcN+C/46vqc6eLO2a/vHP77rYhLKyunfWx2yta5JSqtWB7KkEbNUE17OiTGx7ZyhhjxzVG0GKtVpvcDM+vb+QgNleOQCvzUucIolGLOuovZzVAsxhJxaa1PNPG0J1YZ9kWl1cjajiHyMYdE7AeIUWcQh1QT7RT7WMz6aP8trRw21TlXTsxHct2NfKLajg6pqRz9eX4A6hF4Vg==",
+    clusterGraph = "eNrFzT1KA0EYBuBvZnZ+BBdcCSTZFNnJQsAUcwFR1j5tlhQ5QUpPENAqZaphSzsR5gSLJCIiIiIii2Abb5DOxtcL2DrwMMw7309BRDUjuoU13ME9PMAjPMEzvMArvME7NPABexmj0yNWwALoeCTWZ6MLEBvcgP8RO9h8seLz5Pp8cnnzPYn++y2JlUZ4q1yst9JUuSEqDV/si5BGdV+OOyok2sXGW00M8dVhNB/KZaZ2PT3tmtkADd6ykHL8VLnEKJRizqqN2XWfz4cCcWmMSxSxcYcvM+yLSqOQNS1N5GIWEr7rIUadRhxSRbSVzMV82kX7b6m32FTlzFs+G4hVO3KJbFoqpNpb+vP8ADfZeiE=",
     clusterPaths = "eNpzYGBguEMBTgHiPCCuA+IeIJ4DxMuAeBMQHwDiMwwDBwCR8BKB",
-    landmarkTimes = "eNrjYKhmcGFgYEhhJB9fyK/Ot5gwefar9v09E+X3ylsWJvVr1U7riEiek+LkttyjudCoMHuy11zZ7q/9R5S+KL0pmjkptuFMN3dqcFqp511vudJ9JYunX1sQ2u825Y+aq3p72ctpU1tkJyzPuJ+51lcvQKb2dM2ZuY9X1E3ln6Wqy6fbWrd5zv6uZ1OXFLwpvBb8PfR96anSU/2Cc6vbr3cryV+Tiyiv7ttTs669PPN11hXX/e5BJTolzv1b5nxpq+qeLVcpt7tUrs+0JrD9drpvpq9rkvukouQio/51cx63lXZ3yxXL/S6W6FOp8WmXSmtJt3GNdd9VML2gvi99jkGbXvd1WR055aKLvYXVLO3OKTtSO1zE3BNrrWudpncu+dznP3mWmp/aqbrPU01a1PpfFsQUefua+wMARc+Oag==",
+    landmarkTimes = "eNrjYGhkcGFgYEhhJB+rZbu1W9Zvaqlzy3J7W57S5JT1MJMlrjpW1+mxM9ek5JlHcsK6vJsOtU/wrPL8X8XWcj+7OXthvFy8vetnN5mpxXNMC4r7AtsedE/1neHLUp/RHpD/NE8ouT7JxVPAW2nmxAWXy0umaPY8mJgXPDP4boto/7uySWUbsnSzZP0FA3/Nm7TsY8H9tlN13i38bixudeXTWnkK3uSfS25L3udY4zx74p8ZOfm9bT51P5snum50ZSh3aW3PS8rzTPqT6OCo5Sw7cdWMk7ntbbZ1X5obXde4fijTbH2SszxnWYJjgoGjqjPvxKUzOHJ2tU6pVWu+6XLPxaOsuFk5+0PWs7iuuA6HcKfUCden81f8633ZmtWt56vkO7dua49WOWv5m6z5WXc9ZnvtmiG9AACThovD",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

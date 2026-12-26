@@ -18,7 +18,7 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 - **Carved triangle**: a terrain triangle the compiler codes absent because it has no walkable sample, as under a wall or in ground sealed inside a model.
 - **Headroom band**: the heights above a floor, from the step height up to the player's height, where collision within the player's radius blocks a player standing there. Collision below the band can be stepped on; collision above it is walked under.
 - **Blocked sample**: a raster sample with terrain but no walkable floor at terrain level.
-- **Steep triangle**: a triangle sloped 50 degrees or more, unless the gentle floor of a placed object covers it. Nobody can stand on it, so the data codes it absent, and a route goes down it only by a [slide](#search-graph).
+- **Steep triangle**: a triangle sloped 50 degrees or more, unless the gentle floor of a placed object covers it whole. Nobody can stand on it, so the data codes it absent, and a route goes down it only by a [slide](#search-graph).
 - **Walkable triangle**: a present triangle that is not steep, or whose steep terrain is covered by a gentle floor; every direction is allowed.
 
 ## Adaptive Layout
@@ -35,8 +35,8 @@ Terms used by the navmesh compiler, the generated tile data and the path search.
 
 ## Walkable Surfaces
 
-- **Masked cell**: a fine cell that objects only partly block. Its ground mask holds one bit per raster sample, set where a player can stand at terrain level.
-- **Layer piece**: the connected floors away from terrain level within one cell, such as a piece of a bridge deck. Each has its own mask and is a leaf of its own.
+- **Masked cell**: a fine cell that objects only partly block. Its ground mask holds one bit per raster sample, set where a player can stand at terrain level, other than on layer pieces.
+- **Layer piece**: the connected floors away from terrain level within one cell, such as a piece of a bridge deck, ground that a route needs but that is cut off from the largest walkable piece of its triangle or touches other ground only at the corner of a cell, or a floor covering part of a steep triangle. Each has its own mask and is a leaf of its own.
 - **Layer link**: a stored connection between a layer piece and a neighboring piece or ground triangle, with the sample where the search crosses it.
 - **Link gap**: a pair of neighboring samples where two linked surfaces are a step too high apart, so that a segment cannot step across there.
 - **Unreachable ground**: ground and layer pieces that no walk or slide from a flight point reaches, such as terrain buried under a city, mountain ranges and the ocean floor. The compiler drops it.

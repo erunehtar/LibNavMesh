@@ -650,3 +650,38 @@ With every flight point of both factions, in game:
 - **Routes keep farther from collision, so they are longer:** the total travel time of each set of `quality.lua` grows by 0.04 to 0.07%.
 - **One route is lost and none gained** over the 11,933 routed queries. The one lost, on Kalimdor, ends beside an obstacle, where a single sample left at the corner of a cell now counts as a place to stand but connects to nothing, and the destination snaps to it. The ground around it is still reached.
 - **31 routes are slower by more than 2% and 0.5 s.** For 23 the ends are the same: of the 16 checked, 15 can still walk the old route within 0.5 s of its old time, but the search, which compares routes before they are straightened, picks another. For the other 8 an end snaps elsewhere; the largest loss, 20.1 s on map 2991, is a destination that now snaps to the other side of an obstacle.
+
+## Cut-Off Ground as Layer Pieces (2026-12-26)
+
+A correctness fix to the compiler. Ground cut off from the largest piece of its triangle, floors that cover part of a steep triangle, and ground that touches only at the corner of a cell were closed to routes. They now become layer pieces where a route needs them; those that lead nowhere or double another way are dropped. The figures before are those of [Clearance from the Foot of Steep Collision](#clearance-from-the-foot-of-steep-collision-2026-12-26), with the desktop times measured again. Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds that alternate the two versions. In game, each time is the median of 12 synchronous calls.
+
+| Axis | Before | Layer pieces | Before in game | Layer pieces in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 64 points before and 83 now | 102 ms, 3.49 MiB | 122 ms, 3.60 MiB | 188 ms | 220 ms |
+| stratholme-thandol, 163 and 162 points | 146 ms, 4.40 MiB | 157 ms, 4.45 MiB | 271 ms | 283 ms |
+| plaguelands-stranglethorn, 419 and 425 points | 434 ms, 11.48 MiB | 456 ms, 11.56 MiB | 809 ms | 827 ms |
+| goldshire-westfall, 25 points | 64 ms, 3.62 MiB | 70 ms, 3.61 MiB | 118 ms | 133 ms |
+| no-route | 12 ms, 1.49 MiB | 12 ms, 1.50 MiB | 22 ms | 23 ms |
+| stormwind-diremaul, walking and transports | 295 ms, 8.17 MiB | 298 ms, 8.10 MiB | 556 ms | 555 ms |
+| undercity-gromgol, walking and transports | 76 ms, 4.23 MiB | 76 ms, 4.23 MiB | 143 ms | 142 ms |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 85.9 / 95.4 / 4.8 MiB | 91.8 / 101.6 / 5.1 MiB | 186 MiB, all three | 198 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 37.0 / 41.5 / 1.8 MiB | 39.1 / 43.6 / 1.9 MiB | | |
+| Disk, all data | 80.36 MiB | 84.66 MiB | | |
+
+With every flight point of both factions, in game:
+
+| Route | Flights before | Flights |
+| --- | --- | --- |
+| stormwind-blackrock | 148 ms | 149 ms |
+| stratholme-thandol | 134 ms | 134 ms |
+| plaguelands-stranglethorn | 219 ms | 223 ms |
+| goldshire-westfall | 118 ms | 125 ms |
+| no-route | 27 ms | 28 ms |
+| stormwind-diremaul | 331 ms | 308 ms |
+| undercity-gromgol | 145 ms | 144 ms |
+
+- **The four walking routes are slower:** 5 to 20% on the desktop, 2 to 17% in game. By `profile.lua`, stormwind-blackrock takes 5.0 M more instructions, 4.2 M of them in segment tests, mostly while pulling the route tight. Most of that comes from its new way through eastern Elwynn, up to 75 yd from the old one and 1.5 s faster in all, which passes more obstacles. Walking the old route leg by leg takes 7% more instructions on the new data: 11% more cells on Azeroth are partly blocked, and a segment test reads those sample by sample.
+- **Data and footprint grow** by 5% and 7%. On Azeroth the reachable layer pieces grow from 336,023 to 391,084 and their links from 1.12 to 1.36 million. Keeping every piece instead, needed or not, took 92.5 MiB on disk and made stormwind-blackrock 37% slower in game.
+- **Six routes are gained and none lost** over the queries of `quality.lua`, three on Azeroth and three on Kalimdor, one of them the route the previous change lost. The total travel time falls by 1.9% and 1.1% over the random sets of Azeroth and Kalimdor, and by 0.1 to 0.2% over the others.
+- **Some routes are slower:** the largest losses are 7.8 s of 3,686 s between flight points and 7.2 s of 19.9 s in a random query. In six queries checked where dropping pieces made a route slower, every leg of the faster route can still be walked, but the search picks another.
+- **Kinks other than at slides grow** by 22% over all sets, from 6,223 to 7,615, most of them at a few places that many routes between flight points share.

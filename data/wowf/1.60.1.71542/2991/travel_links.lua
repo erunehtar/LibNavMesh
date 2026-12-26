@@ -14,9 +14,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTravelLinks({
         11398, 2, 2, 1856.9010416666665, 573.82812499999989, 8440940804, 3036, 60,
         11457, 2, 2, 1961.5885416666665, 1014.9739583333333, 8441787140, 3778, 60,
     },
-    timeUnit = 7,
-    landmarkTimes = "eNoBgAB//+8t4CzMLAMurOVM6Ynkb+r4vCa91btJvt1CfkK6QaFDoG4Scn1tNXN0tk+8UbVyvUxlHmkpZEFqaoVhikeEhIvhDPgG5gbzDB/LJs42xBPVia0Up5ymAa7DSCdCL0L7SJxIHkjNQQtPUZVtkoKOWplIP4s9ejh4RJV9o3aodpB9w8A7yQ==",
-    walkTimes = "eNpjYHA0cDZgYAAABBoA5Q==",
+    timeUnit = 8,
+    landmarkTimes = "eNoBgAB//61Tw0yvUsFNqp+mpKuepKV10CTxds8j8tpYE1zcVxJdmcINxpvBC8c5E68NWRKuDrCORJKyjUKT3kf2XeBG9V5jUrxJU0zLT5GCA4C8fNSFJsB+2Re6Tt+KN/U1tTHFO1mrZq5JpTe0oC5ZJVgptipRgnN/QXyDhbQtHkmkJy1PTjM9PA==",
+    walkTimes = "eNpjYOjSctRiYAAABZgBIA==",
 })
 if not success then
     error("LibNavMesh travel link registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

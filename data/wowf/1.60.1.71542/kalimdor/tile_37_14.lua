@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNrF0LtKA0EYBeB/dq6GQC6ESBLY7CW7RYq0BiGw4DtslcpyqmBrJWKT0iIs6UyZIqWIiImyiEgQsUgn+AApA7YefQBbh/kY5pwfBiYhomtGdAO3cAf3sIJHyOEJnuEF1vAKb/AOex6jww6jg4h/DqIjOF8NIv6AEzjrx/ysH7OLqxNGp0vffHyF8N93Q+xy37EhX7fFoik3NdWr6GFgsInQHHf4NhCZLzNfTUNddM2sKohsyNB0hZ4Yha9os23gdIVIlLYFkzeQLZos83miZGq0KpldC9mmhkykRiEb1c3Yk0S9CpuGP0Opa2yMR4cBK7rOxHBbEKokR3WFZl7Wv82syvOG2LXk2FM21vMy/bm+AccFdWA=",
+    clusterGraph = "eNrF0D1LQlEcBvD/uec1EbyKGCpc74vewcE1CS5c6DN4J6fGO0nfIGpybJCLo1sGjhERoXGJCIlocGlpaXN0a+mpD9Da4fw4nOf5w4ETE9E1I7qBW7iDe1jCA+TwCE/wDGt4gVd4gz2X0WGb0UGHf0SdIzhbRh2+wgmc9UN+2g+Zvfpk8Xt0eTI4v/oaiP++G2IX+1Ya8HVLLBpyU1W9sh76BpsIzXGbb32ReTLz1DTQRcfMKoIoDRiartATo/AVLbb1ra4QsdJpweR1ZIsGyzweK5kYrUpm10S2qSITiVHIRjUzdiVRr8ymwc9Q4pg0xKNDnxUda2J4WhCqJEc1hWZu699mVuF5XeyacuyqNNRzm/5c3woLdys=",
     clusterPaths = "eNpzYGBguEEBTgHiEiBuAeIeIJ4BxEuAeAMQ7wLiUwwDAwAbpBJB",
-    landmarkTimes = "eNrjYKhmcGFgYEhhJB8Lpyun7+2znpza79X31ILDsiaDscun/V7X7CiXmGnxnxIrcx1zladGzTw9NWPKWqs7Vo/yFCZs7v07gSkxKSku8ViyQRxv3M1Wta6mNpNWO+0E7Rnxbxoy60427gjUC34f6BUSGCce97vVoGtJm31rok6rzq74bw3ddZcbbwVaBAsF54Xej1se19G2v8uw/Vzrat2Luh4JrY0S9UlN6UEngmNCdoVlxIfHC7YXdO9qr2u7pv9L/0KCWdPCeuHmD0EVIe1hjyMiEwoSmDs6e9Z0TG+/YchhdCjRv3lyg07Lo+CJoZ0Rn6JaEsMS9Trzeq911nbM1T2r+zbJtGVfo2ArT2h5mF/ItrDDGVMzciasnSI6cU//IZOXJtpZxd1/OgJ6vGO2xRZHX44FAFyJi4A=",
+    landmarkTimes = "eNrjYGhkcGFgYEhhJB8/SnJp2t7+p9UlriruavmVqr+JQUn7Q9+Efo78HN0+K3L2nwypjou9F7u/x3skvK9d1SCeoZ5xM/pg9LLog7ELF+gtzIiaXWlbH1TrENgSGJ2vXdQSuSLSzdfJ973PXz++SesndUQtqYytj6kNDZodVJNvUrQkclNkmq+PL4ufSIDepJ2T+KN1q57UP62dEHw5mKlgb5F2lHXUW9+rvvb+PoFbJzlOnhR9tSqtobduYej10NaCtOK1UY+j8v1q/QICA4LNJ7+aXBHzsNq3cWZ9d/jZ8JzCwpIp0e+jw/w7/a2C3ULlpnybMjV2T01WU0lDM9D8jiKf0g0xp2KKAlICjIDmW029OLU2ZWlzUGdMe3bU7KjCStOamcmbkqPDfcKlwkQilOfsnAMA0kmM5g==",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

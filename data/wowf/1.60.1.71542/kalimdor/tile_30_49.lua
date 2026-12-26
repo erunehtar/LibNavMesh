@@ -14,7 +14,7 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     fineTriangles = "eNpjYBgFyAAAARAAAQ==",
     clusterGraph = "eNqFwwEGACAQRcF/tCTJSpIkK93/GL0bNEyQFJmYWWisbOwcnFzcdB5e/T07rwTx",
     clusterPaths = "eNpzYGBgcKAAAwCIQAQB",
-    landmarkTimes = "eNrjYKhmcGFgoAgDALKaBMQ=",
+    landmarkTimes = "eNrjYGhkcGFgoAgDALQmBMo=",
     groupExtras = "eNqVk4duAjEMhs2Gsjmgx2zZe7TsDWW8/yPVIAi2c5yEo//k7zzkRIkDrMzJyEV8N8pD2IvyafV+5QUsun9AkFBIi4eJHxGxqJYdQ8UJJ8DA9bAkyoAUq0jDJ2MTMqKftCzbj5fFchb5fMo8FBgXcVH7Ir7nfsZP+2ZUYrNazVy+i7KcLvNmfYXw1a8Srole+nx10r+BarJoS9yctlbfEUzvRNdmJ6//9QT3GQ1gqPwf1K9tR3l/R6ixoolWO0XN2J+5lmMqb4FaitOktkKtRfWGvCBT672FHewVHVB/Nu/3ePueFJ9RF5L5D6ZKDEU=",
     groundMasks = "eNqFVrFu1EAQnZULl1tRW6Ak/AHp2JYi/AlySxdvdEXK+wCKfAFfQHEOEgKEEDVKEdOTk9M5yOfH7No+eWdPezPSaWXPzL6ZNzM+gGWDG6xxjRWuWFd8WvOTDbxUMCigkSODAoEqMlSQppwyQlWmDRS9UzatJ8cMTvmHEuoiZDa32hbW2MrCyizOFUPJGVLB0CqGyEAzBqwZuOEE8AqyDhzHcDzNcTPG8BBXIqgDtgDV1FBLHfU0EIOo0aBFhx4De/92N+zwhEf8wa2v9C2fHvnJDpMMbNuxT8O+1pVy4Fgdx2yoBu4QSTWYvuh0mzdZfZCukIu/6QjK7tylgQp5L7MIuQAeSIiMcC7ppUCBZ8ciMFmUlG+SCymfokKJfhgkF5LNu4iqgCyFDwqhSrq5MYeqN13R6iavuccOZMGXbLqbdt1c1yt7JavyQzatNPgVGYhS30dzIbr6SKmBz9HoicE5PWZwkjaAfenLv9DQn+zbqCehBtWrTrWqUfU4vKm25zog0iDCR27Umo8tP+r5VcTmeXp4yX5HlVxibk8GXEQb5iyd5jK73HmOvqO3G36in/N7BsWQYj6/hEUaOB+XDefS+zzsbtoxbniMH6BR9az/pkO+0MzrXNaYCo6j523FiY/IR+x6ymCppdxqUi7GKga7PvNItAdrLn0GKZlDOWKyaUaWX4+zqF9G7P7X6XY+GJrzCXMq9QSy8AbVDHW/iMqpwIsPa7ilSiD9UdseKLTZ0+WiBi+riNGcb7hXXxML4GK5Rp9U67pENRkvNJ5nB6ukS3o9cjVOq5Q3+xZRh/498BXCgQfeDWPGmjes7XP5vvYY2rzVXdGZrnrRo5/W9mEZ/gO0KljH",
 })

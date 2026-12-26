@@ -38,7 +38,7 @@ Keep the debug folder outside `data/`.
 Kalimdor takes the longest and needs the most memory. The compiler prints each stage's time and, under `Thread time`, how long all threads together spent in each part of the tile compile. What to keep in mind when changing it:
 
 - **No C++ streams in threads.** Constructing a stream takes a lock shared by the whole process; one per OBJ line made 24 threads take over 20 s for tiles that 24 processes compiled in 0.7 s. Keep streams, and anything else that uses the C++ locale, out of code that runs per line or per value in the workers.
-- **Each tile is rasterized once.** Its state at the cull point (columns, spans, floors, components, liquids) is written to a folder `navmesh_compile_<map>_<n>` in the system temp folder, compressed with zstd at level 1, which is about 5 times faster than zlib at its fastest level for a cache about 40% larger. Held in memory instead, even packed but not compressed, it would take over 30 GB. After the map-wide flood, the tiles with unreached ground resume from it to cull and encode again, and each file is deleted once its tile is done; the folder is removed when the compile ends. The cache reaches about 8 GB for Azeroth and about 11 GB for Kalimdor, so the temp drive needs room for it.
+- **Each tile is rasterized once.** Its state at the cull point (columns, spans, floors, components, liquids) is written to a folder `navmesh_compile_<map>_<n>` in the system temp folder, compressed with zstd at level 1, which is about 5 times faster than zlib at its fastest level for a cache about 40% larger. Held in memory instead, even packed but not compressed, it would take over 30 GB. After the map-wide flood, the tiles with unreached ground or [corner contacts](WORLD_FEATURES.md#corner-contacts) across their borders resume from it to cull and encode again, and each file is deleted once its tile is done; the folder is removed when the compile ends. The cache reaches about 8 GB for Azeroth and about 11 GB for Kalimdor, so the temp drive needs room for it.
 - **Tiles with unreached ground are encoded twice,** before the flood, because slides are traced on encoded tiles, and after it. Tracing slides on the cached raster instead would remove that, but `SlideTracer` would need a rewrite.
 - **The [clearance](WORLD_FEATURES.md#clearance) encodes each tile several times,** once without it and again until every connection holds.
 
@@ -170,7 +170,7 @@ A number is the 1-based record in `groundMasks` or `layerCells`. Ground mask 0 m
 
 33 bytes per distinct mask of the tile; cells with the same mask share a record.
 
-**Bytes 0–31, standing room.** One bit per sample, set where a player can stand at terrain level. Sample (`sampleX`, `sampleZ`) is bit `sampleX % 8` of byte `sampleZ * 2 + floor(sampleX / 8)`, so each row of samples along X takes two bytes: the even byte holds `sampleX` 0–7 and the odd byte 8–15. A segment may cross the cell only over set samples, and an endpoint on a clear sample is moved.
+**Bytes 0–31, standing room.** One bit per sample, set where a player can stand at terrain level, other than on ground that is stored as a [layer piece](#layerpieces). Sample (`sampleX`, `sampleZ`) is bit `sampleX % 8` of byte `sampleZ * 2 + floor(sampleX / 8)`, so each row of samples along X takes two bytes: the even byte holds `sampleX` 0–7 and the odd byte 8–15. A segment may cross the cell only over set samples, and an endpoint on a clear sample is moved.
 
 **Byte 32, open sides.** One bit per pair of neighboring triangles, set where a player can walk between them: the largest walkable pieces of the two touch. The portal search reads this byte instead of the samples.
 
@@ -201,7 +201,7 @@ The cell is stored so that a link's cell can be found from the link's index alon
 
 #### layerPieces
 
-2 bytes per piece, a uint16: the mask number in bits 0–13 and the movement class in bits 14–15. Mask number 0 means that the piece covers every sample of its cell; any other number is the 1-based record in `layerMasks`, so a tile holds at most 16,383 partial masks. The class is 0 where the piece is walked and 1 where it is swum, on the swim floor of [WMO water](WORLD_FEATURES.md#water-in-the-data); 2, deep water, and 3 are not used. A piece is one connected floor of a cell away from terrain level, such as a bridge deck. The pieces of a cell are stored from the bottom up, and the k-th, from 0, is the cell's node `4 + k`. Pieces are walkable in every direction; their heights are not stored.
+2 bytes per piece, a uint16: the mask number in bits 0–13 and the movement class in bits 14–15. Mask number 0 means that the piece covers every sample of its cell; any other number is the 1-based record in `layerMasks`, so a tile holds at most 16,383 partial masks. The class is 0 where the piece is walked, 1 where it is swum and 2 in deep water; 3 is not used. Ground takes its triangle's class; the swim floor of [WMO water](WORLD_FEATURES.md#water-in-the-data) is always 1. A piece is one connected floor of a cell away from terrain level, such as a bridge deck, ground that a route needs outside its triangle's largest walkable piece or touching other ground only at a [corner](WORLD_FEATURES.md#corner-contacts), or a floor covering part of a steep triangle (see [Walkable Surfaces](WORLD_FEATURES.md#step-1-walkable-surfaces)). The pieces of a cell are stored from the bottom up, and the k-th, from 0, is the cell's node `4 + k`. Pieces are walkable in every direction; their heights are not stored.
 
 #### layerMasks
 
@@ -221,7 +221,7 @@ The cell is stored so that a link's cell can be found from the link's index alon
 | --- | --- | --- | --- | --- | --- |
 | Target's cell | same cell | +X | +Z | −X | −Z |
 
-Directions 5 to 7 are unused. The other sample of a crossing is the facing one in the target's cell. Both cells store the link, each as its own source, also across a tile border. A ground triangle's link crosses inside the triangle: half a sample from its sample's center toward the neighbor lies in the triangle's closed region.
+Directions 5 to 7 are unused. The other sample of a crossing is the facing one in the target's cell. Both cells store the link, each as its own source, also across a tile border. A ground triangle's link crosses in a triangle that is present: half a sample from its sample's center toward the neighbor lies in the closed region of the link's own triangle or, beside a diagonal of the cell, of another triangle with a code other than 0. The compiler takes a crossing in the link's own triangle where there is one.
 
 The sample is only where the search's portal lies. The nodes of a link touch wherever they hold neighboring samples, and a segment may step from one to the other at any of them, except at a [link gap](#linkgaps).
 
@@ -236,7 +236,7 @@ The sample is only where the search's portal lies. The nodes of a link touch whe
 | 3 | uint8 | Source node |
 | 4–5 | uint16 | Bits 0–2: side the neighboring sample lies on, 1 to 4 as the directions above, also within the cell. Bits 3–15: target node in the neighboring sample's cell |
 
-Each gap is stored twice, once from either side, also across a tile border. A ground node here means any ground of that triangle, not only its largest piece.
+Each gap is stored twice, once from either side, also across a tile border. A ground node here means any ground of that triangle in the mask, not only its largest piece.
 
 #### slides
 
