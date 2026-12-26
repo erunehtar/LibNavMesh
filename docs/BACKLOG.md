@@ -27,19 +27,16 @@ Work held for later, one section per item, written so it can be picked up withou
 
 ## Path search
 
-### Funnel over stored hop corridors
+### Funnel instead of the smoothing passes
 
-- **Area:** compiler, `clusterPaths` in [navmesh_compile.cpp](../tools/compiler/navmesh_compile.cpp); runtime, `SmoothPath`, `SmoothPass` and `Surface.PullTight` in [LibNavMesh.lua](../LibNavMesh.lua).
-- **Goal:** cut search time. The two smoothing passes and pulling tight take about 55 to 65% of a query's instructions on the benchmark routes, almost all of it segment tests (see `profile.lua`).
-- **Current behavior:** each hop between two entrances follows its stored path, the points the compiler kept after straightening it with the runtime's two smoothing passes (see [Cluster Paths](NAVMESH_COMPILER.md#cluster-paths)). Stored paths make up 96 to 99% of the length of the benchmark routes and 66 to 71% on the random sets of `quality.lua`, with fewer than 3 points per hop. The runtime then smooths the whole route again and pulls its corners tight, each step by trial segment tests. Skipping a step costs quality: without pulling tight, small kinks double or triple on every set and routes are 1 to 1.5% slower in total, the worst 2.6 times.
-- **Idea:** store each hop's corridor, the leaves it crosses, instead of its points, and straighten the whole route with the simple funnel algorithm ([Mononen](https://digestingduck.blogspot.com/2010/03/simple-stupid-funnel-algorithm.html)): one pass of 2D cross products over the portal edges, with no segment tests. Hops chain at their entrance's representative portal, so the corridors join into one, and the funnel may slide each crossing along that portal's edge. The endpoint hops already come as portal sequences from their floods.
+- **Area:** runtime, `SmoothPath`, `SmoothPass` and `Surface.PullTight` in [LibNavMesh.lua](../LibNavMesh.lua).
+- **Goal:** cut search time. The second smoothing pass takes 22 to 28% of a query's instructions on the benchmark routes, almost all of it segment tests (see `profile.lua`).
+- **Current behavior:** two smoothing passes drop points of the assembled route by trial segment tests, then [pulling tight](PATH_SEARCH.md#smoothing-and-verification) straightens the runs on the ground at one pace with a funnel, whose corridor it takes from the smoothed route at runtime.
+- **Idea:** run the funnel over the assembled route, then one pass of shortcuts over its corners.
 - **Risks:**
-  - The funnel never leaves its corridor, and the second smoothing pass does: dropping that pass made 97 random routes on Azeroth over 1% slower, the worst 60%. A shortcut check after the funnel may still be needed.
-  - A masked triangle is not wholly walkable, so its stretch needs a corridor of samples, or its stored points as anchors.
-  - Links are zero-width portals; slides and changes between ground and water pace must restart the funnel, which minimizes length, not time.
-  - Corridors are longer than stored paths, and `clusterPaths` is already the largest field: about 27% of the data on disk and 37% of its decoded size on Azeroth and Kalimdor. The footprint and the disk grow.
-  - Each final segment still passes the runtime's segment test once, as verification does now.
-- **Before starting:** prototype at runtime without changing the data: take each hop's corridor from the cluster's portal search instead of its stored path, run the funnel over the whole route, and compare routes with `quality.lua` on all five sets. In the same run, count the leaves per hop corridor and the share in masked cells, to estimate the data's growth.
+  - The funnel never leaves its corridor, and the second smoothing pass does: dropping that pass made 97 random routes on Azeroth over 1% slower, the worst 60%.
+  - Corners at layer pieces, slides and changes between ground and water still need the smoothing passes, as the funnel stops there. Moving them by trial is also the largest part of pulling tight that is left.
+- **Before starting:** prototype it in a copy of the library and compare routes with `quality.lua` on all five sets.
 - **Done when:** routes match the current quality on `quality.lua` and in game, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
 
 ### Move entrance crossings to the best point of the entrance

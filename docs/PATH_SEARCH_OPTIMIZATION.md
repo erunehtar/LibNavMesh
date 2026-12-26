@@ -87,6 +87,8 @@ Figures for stormwind-blackrock from the macro in [In-Game Reference](BENCHMARKS
 | Running the second smoothing pass again after pulling tight | Never slower and up to 9% faster on 40 routes, but 28 to 39% more instructions |
 | A second smoothing pass looking 8 waypoints ahead | Some routes up to 29% slower |
 | Pulling tight coarse to fine: the first pass to 0.5 yd, later passes to 0.05 yd | 14 to 30% more instructions for pulling tight: later passes have more corners than the first, and each takes more steps to settle from 0.5 yd |
+| A funnel without cutting loose corners first | Total time 0.03 to 0.06% more on every query set: once a run is tight around an obstacle, no line reaches past it to the faster side |
+| A funnel without merging corners | Total time 0.02 to 0.03% less, but 20 to 27% more waypoints than moving corners by trial |
 | Placing a pulled corner from where its trial line was blocked | No new place to try: the blocked point lies on the line just tested, so the line from the anchor through it is the same line |
 | Moving each entrance crossing to the best point of its entrance (kept for later) | Fixes routes that pass a representative portal, such as one going 25 yd past its goal; total time 0.05% less, but 11 to 23 routes per random set over 1% slower, and the second smoothing pass is still needed |
 | Landmark bounds from distances in yards instead of travel times | 1 to 15 points more of the expansions left, as water makes a yard take longer |

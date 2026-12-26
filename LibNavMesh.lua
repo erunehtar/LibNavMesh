@@ -165,6 +165,14 @@ local SURFACE = {
     -- sample on a diagonal belongs to the lower of its two triangles, as navmesh_compile assigns them.
     SAMPLE_TRIANGLE = {},
     SAMPLE_TRIANGLE_STEP = {}, -- TRIANGLE_CODE_STEPS of each sample's triangle type, by sampleZ * 16 + sampleX.
+    -- Convex parts of a cell that triangles of one code make up: 1 to 4 the two on one side of a diagonal, 5 to 8 a single one. Each is
+    -- bounded by signs in pairs, signX * x + signZ * z >= 0 from the cell's center.
+    SHAPE_BOUNDS = { { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 }, { 1, 1, 1, -1 }, { 1, 1, -1, 1 }, { -1, 1, -1, -1 }, { 1, -1, -1, -1 } },
+    SHAPE_FIRSTS = {}, -- First sample that a shape touches in each row of its cell, by shape and row; shape 0 is the whole cell.
+    SHAPE_LASTS = {}, -- Last sample, likewise.
+    SHAPE_SLOTS = 9, -- Shapes, with 0.
+    HEADING_SIDES = { [0] = { 3, 4, 1, 2 }, { 3, 2, 1, 4 }, { 1, 4, 3, 2 }, { 1, 2, 3, 4 } }, -- Sides (1 +X, 2 +Z, 3 -X, 4 -Z), those ahead first, by 2 toward +X and 1 toward +Z.
+    DIAGONAL = sqrt(0.5), -- Share of a diagonal step along each axis.
     -- Cluster paths: the compiler's straightened path of every edge (see docs/NAVMESH_COMPILER.md#cluster-paths).
     PATH_UNITS_PER_SAMPLE = 64, -- A stored path position is in these fractions of a raster sample from its cluster's corner.
     PATH_FLAG = 32768, -- Bit 15 of a path header (surfaces follow), of a point's X (a slide's mouth) or of its Z (surfaces follow).
@@ -186,6 +194,20 @@ for sampleZ = 0, SURFACE.LAST_SAMPLE do
         SURFACE.SAMPLE_TRIANGLE[sampleZ * SURFACE.SAMPLES_PER_CELL + sampleX] = triangleType
         SURFACE.SAMPLE_TRIANGLE_STEP[sampleZ * SURFACE.SAMPLES_PER_CELL + sampleX] = TRIANGLE_CODE_STEPS[triangleType]
     end
+end
+for shape = 0, SURFACE.SHAPE_SLOTS - 1 do
+    local bounds = SURFACE.SHAPE_BOUNDS[shape] or { 0, 0 }
+    local firsts, lasts = {}, {}
+    for sampleZ = 0, SURFACE.LAST_SAMPLE do
+        firsts[sampleZ], lasts[sampleZ] = SURFACE.SAMPLES_PER_CELL, -1
+        for sampleX = 0, SURFACE.LAST_SAMPLE do
+            local x, z = sampleX + 0.5 - SURFACE.SAMPLES_PER_CELL / 2, sampleZ + 0.5 - SURFACE.SAMPLES_PER_CELL / 2
+            if bounds[1] * x + bounds[2] * z >= 0 and (bounds[3] or 0) * x + (bounds[4] or 0) * z >= 0 then
+                firsts[sampleZ], lasts[sampleZ] = min(firsts[sampleZ], sampleX), sampleX
+            end
+        end
+    end
+    SURFACE.SHAPE_FIRSTS[shape], SURFACE.SHAPE_LASTS[shape] = firsts, lasts
 end
 
 -- Slides: one-way moves down steep ground, from a mouth to a landing (see docs/NAVMESH_COMPILER.md#slides).
@@ -338,7 +360,7 @@ local PATH_SMOOTH_EDGE_TOLERANCE = 0.000001 -- Yards a segment may extend past l
 local PATH_SMOOTH_SEAM_TOLERANCE = 0.000001 -- Grid units a probe may overshoot a tile edge and still count as inside it; covers rounding.
 local PATH_BOUNDARY_TOLERANCE = 0.000001 -- Yards within which a segment is treated as lying on a leaf boundary line; covers rounding.
 local PATH_BOUNDARY_OFFSET = 0.005 -- Yards to each side at which a segment on a leaf boundary is also checked; must exceed PATH_BOUNDARY_TOLERANCE.
-local PATH_SMOOTH_YIELD_INTERVAL = 500 -- Segment tests between yields of a sliced search.
+local PATH_SMOOTH_YIELD_INTERVAL = 125 -- Segment tests between yields of a sliced search.
 local PATH_SMOOTH_LOOK_AHEAD = 16 -- Most waypoints the second smoothing pass looks ahead.
 local PATH_PULL = { -- Moving the corners of a route to where it is shortest.
     NEAR_STEP = 0.1, -- Yards of the first move tried for a corner pulled before, which is mostly near its place; each that works doubles the next.
@@ -347,6 +369,12 @@ local PATH_PULL = { -- Moving the corners of a route to where it is shortest.
     SPLIT_GAIN = 0.05, -- Seconds splitting a corner in two must save, as it adds a waypoint.
     SPLIT_TOLERANCE = 0.5, -- Yards within which the two corners of a split are placed; most splits are not kept, and the next pass pulls those that are tight.
     MAX_PASSES = 12, -- Most times the corners of a route are gone through.
+    INSET = PATH_BOUNDARY_OFFSET, -- Yards a funnel's corners keep from the ends of an opening, as the segment test looks that far beside a boundary line.
+    MOVE_PAST = 1.5, -- Insets past the end of its opening that a corner is moved when nothing holds it.
+    CLEAR_SHARE = 0.38, -- Sine of 22.5 degrees: a corner facing an axis by less is clear of what holds it without an inset along it.
+    CUT_SHARE = 0.75, -- Share of a leg up to which a loose corner is first cut; each try that is blocked halves it.
+    CUT_PASSES = 2, -- Times the loose corners of a run are gone through.
+    MAX_ROUNDS = 200, -- Most times the corners of a run are moved and pulled straight again.
 }
 
 -- Asynchronous searches
@@ -2600,7 +2628,8 @@ end
 --- @field portalB table<integer, integer> Other leaf key * PORTAL_SIDE_SLOTS + its side, set only for registered portals, so test this, not portalX, for registration; the owner and its side are the portal key.
 --- @field majorPieces table<integer, table<integer, boolean>|false> Samples of each masked triangle's largest piece, or false when unmasked, by leaf key.
 --- @field blockedAt number? Fraction of the last ground segment tested that its test got to when it failed.
---- @field pullTests integer? Corner places tried while pulling the route tight.
+--- @field pullTests integer? Tests made while pulling the route tight, each of a corner place, a line or a leg.
+--- @field funnel LibNavMesh.Funnel Scratch of pulling the route tight with a funnel.
 --- @field segmentEnds table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint>? End of the last walkable segment tested from each route point.
 --- @field segmentCosts table<LibNavMesh.RoutePoint, number>? Cost of that segment, in seconds.
 --- @field groundRuns number[]? Scratch of the mixed segment walk: start and end of each run on the ground, as fractions of the segment.
@@ -5322,13 +5351,14 @@ end
 
 --- Let a sliced search yield now and then while it tests segments of its route.
 --- @param context LibNavMesh.SearchContext Query state.
---- @param from LibNavMesh.RoutePoint Waypoint worked on.
---- @param goal LibNavMesh.RoutePoint Destination.
-function Surface.YieldWhilePulling(context, from, goal)
+--- @param worldX number Place worked on, on the vertical-on-map axis.
+--- @param worldY number Place worked on, on the horizontal-on-map axis.
+function Surface.YieldWhilePulling(context, worldX, worldY)
     context.pullTests = (context.pullTests or 0) + 1
     if context.sliced and context.pullTests % PATH_SMOOTH_YIELD_INTERVAL == 0 then
         if context.reportProgress then
-            coyield(context.expanded, sqrt((goal.worldX - from.worldX) ^ 2 + (goal.worldY - from.worldY) ^ 2))
+            local destination = context.destination
+            coyield(context.expanded, sqrt((destination.worldX - worldX) ^ 2 + (destination.worldY - worldY) ^ 2))
         else
             coyield()
         end
@@ -5425,12 +5455,11 @@ end
 --- @param to LibNavMesh.RoutePoint Waypoint after the corner.
 --- @param forward boolean Whether it is pulled along the leg after it, not the one before it.
 --- @param cost number Cost of the two legs, in seconds.
---- @param goal LibNavMesh.RoutePoint Destination.
 --- @param near boolean Whether the corner was pulled before, so its place is likely near.
 --- @param exact boolean? Whether to check both legs at every place tried, not only the one that is not part of a leg walked before.
 --- @return LibNavMesh.RoutePoint corner The corner in its new place, or the same one.
 --- @return number cost Cost of its two legs.
-function Surface.PullCorner(context, from, corner, to, forward, cost, goal, near, exact)
+function Surface.PullCorner(context, from, corner, to, forward, cost, near, exact)
     local startX, startY = corner.worldX, corner.worldY
     local toward, anchor = forward and to or from, forward and from or to
     local deltaX, deltaY = toward.worldX - startX, toward.worldY - startY
@@ -5450,7 +5479,7 @@ function Surface.PullCorner(context, from, corner, to, forward, cost, goal, near
             distance = (low + high) / 2
         end
         local worldX, worldY = startX + deltaX * distance / length, startY + deltaY * distance / length
-        Surface.YieldWhilePulling(context, corner, goal)
+        Surface.YieldWhilePulling(context, corner.worldX, corner.worldY)
         local works = false
         if exact then
             local moved, movedCost = Surface.TryCorner(context, from, to, worldX, worldY, pulledCost)
@@ -5480,7 +5509,7 @@ function Surface.PullCorner(context, from, corner, to, forward, cost, goal, near
     if moved then
         return moved, movedCost
     end
-    return Surface.PullCorner(context, from, corner, to, forward, cost, goal, near, true)
+    return Surface.PullCorner(context, from, corner, to, forward, cost, near, true)
 end
 
 --- Cut a corner of a route: two corners as far along its legs as a straight walk between them allows. One corner cannot follow an
@@ -5490,10 +5519,9 @@ end
 --- @param corner LibNavMesh.RoutePoint The corner.
 --- @param to LibNavMesh.RoutePoint Waypoint after the corner.
 --- @param cost number Cost of its two legs, in seconds.
---- @param goal LibNavMesh.RoutePoint Destination.
 --- @return LibNavMesh.RoutePoint? first First new corner, or nil when a cut saves too little.
 --- @return LibNavMesh.RoutePoint? second Second new corner.
-function Surface.SplitCorner(context, from, corner, to, cost, goal)
+function Surface.SplitCorner(context, from, corner, to, cost)
     local x, y = corner.worldX, corner.worldY
     local inX, inY, outX, outY = from.worldX - x, from.worldY - y, to.worldX - x, to.worldY - y
     local inLength, outLength = sqrt(inX * inX + inY * inY), sqrt(outX * outX + outY * outY)
@@ -5504,7 +5532,7 @@ function Surface.SplitCorner(context, from, corner, to, cost, goal)
     local low, high = 0, inLength < outLength and inLength or outLength
     while high - low > PATH_PULL.SPLIT_TOLERANCE do
         local distance = (low + high) / 2
-        Surface.YieldWhilePulling(context, corner, goal)
+        Surface.YieldWhilePulling(context, corner.worldX, corner.worldY)
         local beforeCount = Surface.ListCorners(context, x + inX * distance / inLength, y + inY * distance / inLength, befores)
         local afterCount = Surface.ListCorners(context, x + outX * distance / outLength, y + outY * distance / outLength, afters)
         local works = false
@@ -5543,15 +5571,15 @@ function Surface.SplitCorner(context, from, corner, to, cost, goal)
     return nil
 end
 
---- Pull a route tight. Smoothing can only keep or drop the points the search passed, which lie in the middle of portals, so its corners
---- stand off what they go around. Here each corner is pulled along one leg to the last place seen from the far end of the other, then
---- along the other leg: that leaves it at the edge of what it goes around. A corner the route no longer needs is dropped, and one that
---- still stands off is split in two.
+--- Move each corner of a route that is not settled to where the route is fastest, by trial: along one leg to the last place seen from the
+--- far end of the other, then along the other leg, which leaves it at the edge of what it goes around. A corner the route no longer needs
+--- is dropped, and one that still stands off is split in two.
 --- @param route LibNavMesh.RoutePoint[] Route points, changed in place.
 --- @param context LibNavMesh.SearchContext Query state.
+--- @param settledFrom table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint> Neighbor before each corner that it was last settled with, if any.
+--- @param settledTo table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint> Neighbor after it.
 --- @return LibNavMesh.RoutePoint[] route The same table.
-function Surface.PullTight(route, context)
-    local settledFrom, settledTo = {}, {} --- @type table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint> Neighbors a corner was last settled between.
+function Surface.PullCorners(route, context, settledFrom, settledTo)
     for pass = 1, PATH_PULL.MAX_PASSES do
         local changed = false
         local index = 2
@@ -5569,13 +5597,12 @@ function Surface.PullTight(route, context)
                         tremove(route, index)
                         changed, advance = true, false
                     else
-                        local goal = route[#route]
                         local spanX, spanY = to.worldX - from.worldX, to.worldY - from.worldY
                         local least = sqrt(spanX * spanX + spanY * spanY) * context.fastestPace -- No corner can beat a straight line at the fastest pace.
                         local moved, cost = corner, before
                         if cost - least > PATH_PULL.LEAST_GAIN then
-                            moved, cost = Surface.PullCorner(context, from, moved, to, true, cost, goal, pass > 1)
-                            moved, cost = Surface.PullCorner(context, from, moved, to, false, cost, goal, pass > 1)
+                            moved, cost = Surface.PullCorner(context, from, moved, to, true, cost, pass > 1)
+                            moved, cost = Surface.PullCorner(context, from, moved, to, false, cost, pass > 1)
                         end
                         if before - cost > PATH_PULL.LEAST_GAIN then
                             corner, changed = moved, true
@@ -5583,7 +5610,7 @@ function Surface.PullTight(route, context)
                         end
                         local first, second
                         if cost - least > PATH_PULL.SPLIT_GAIN then
-                            first, second = Surface.SplitCorner(context, from, corner, to, cost, goal)
+                            first, second = Surface.SplitCorner(context, from, corner, to, cost)
                         end
                         if first then
                             route[index] = first
@@ -5603,6 +5630,906 @@ function Surface.PullTight(route, context)
         end
     end
     return route
+end
+
+--- Scratch of pulling a route tight with a funnel, reused through a query.
+--- @class LibNavMesh.Funnel
+--- @field leftX number[] Left end of each opening on the vertical-on-map axis. Left is a quarter turn from the way ahead, from grid X (worldY) to grid Z (worldX).
+--- @field leftY number[] Left end of each opening on the horizontal-on-map axis.
+--- @field rightX number[] Right end of each opening, likewise.
+--- @field rightY number[]
+--- @field pointX number[] Points of the legs walked, where they are not a route's own.
+--- @field pointY number[]
+--- @field bendOpenings integer[] Opening at which each bend of the last funnel lies.
+--- @field bendLefts boolean[] Whether each bend lies at its opening's left end.
+--- @field corners LibNavMesh.FunnelCorner[] Corners of the last funnel.
+--- @field regions table<integer, integer> Free regions of masked cells found, packed, or -1 where blocked.
+--- @field rows table<integer, integer> Mask rows of the cell being read.
+
+--- A corner of a run being straightened.
+--- @class LibNavMesh.FunnelCorner
+--- @field worldX number Position on the vertical-on-map axis.
+--- @field worldY number Position on the horizontal-on-map axis.
+--- @field holdX number The end of the opening that holds the corner; the corner keeps clear of it by PATH_PULL.INSET.
+--- @field holdY number
+--- @field left boolean Whether that is the opening's left end.
+--- @field settled boolean Whether moving it further would save too little.
+--- @field held boolean Whether moving it past what holds it was blocked, with the neighbors it has.
+--- @field shot boolean Whether lines past it were tried, with the neighbors it has.
+--- @field before LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner|false Neighbors it was last looked at with.
+--- @field after LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner|false
+--- @field moveX number|false Where to move it in this round, if anywhere.
+--- @field moveY number|false
+
+--- Find the tile of a position and the position in samples from its corner, kept inside the tile where rounding puts it on the edge.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param worldX number Position on the vertical-on-map axis.
+--- @param worldY number Position on the horizontal-on-map axis.
+--- @return LibNavMesh.CompiledTile? tile Its tile, or nil off the loaded tiles.
+--- @return number x Samples along grid X.
+--- @return number z Samples along grid Z.
+function Surface.GetTileSample(context, worldX, worldY)
+    local tile = GetTileAtWorldPosition(context.tiles, worldX, worldY)
+    if not tile then
+        return nil, 0, 0
+    end
+    local side = SURFACE.SAMPLES_PER_TILE
+    local x, z = (worldY - tile.originX) / SURFACE.STEP, (worldX - tile.originZ) / SURFACE.STEP
+    x = x < 0 and 0 or x >= side and side - PATH_SMOOTH_PROBE_STEP or x
+    z = z < 0 and 0 or z >= side and side - PATH_SMOOTH_PROBE_STEP or z
+    return tile, x, z
+end
+
+--- Find a convex region of ground around a position that a player crosses at one pace: a merged leaf, a fine cell or a part of one.
+--- @param context LibNavMesh.SearchContext Query state, whose funnel caches the regions of masked cells.
+--- @param tile LibNavMesh.CompiledTile Tile of the position.
+--- @param x number Position along grid X, in samples from the tile's corner.
+--- @param z number Position along grid Z, in samples from the tile's corner.
+--- @param code integer? Triangle code the region must have, or nil for the one at the position.
+--- @param headX number Way ahead along grid X, toward which the region is grown first.
+--- @param headZ number Way ahead along grid Z.
+--- @return integer? x0 Lower bound along grid X, in samples from the tile's corner; nil where the position is blocked or has another code.
+--- @return integer x1 Upper bound along grid X.
+--- @return integer z0 Lower bound along grid Z.
+--- @return integer z1 Upper bound along grid Z.
+--- @return integer code Triangle code of the region.
+--- @return integer shape Part of its cell the region is also bounded to, an index in SURFACE.SHAPE_BOUNDS, or 0.
+function Surface.GetFreeRegion(context, tile, x, z, code, headX, headZ)
+    local cellSide = SURFACE.SAMPLES_PER_CELL
+    local cellX, cellZ = (x - x % cellSide) / cellSide, (z - z % cellSide) / cellSide
+    local oddX, oddZ = cellX % 2, cellZ % 2
+    local offset = (cellZ - oddZ) * TILE_GROUPS_PER_AXIS + cellX - oddX
+    local low, high = byte(tile.cellMap, offset + 1, offset + 2)
+    local value = low + high * 256
+    if value == CELL_MAP_EMPTY then
+        return nil, 0, 0, 0, 0, 0
+    elseif value < CELL_MAP_FINE_BASE then
+        local leafCode = TRIANGLE_WALKABLE + (value - value % SURFACE.CELL_MAP_CLASS_STEP) / SURFACE.CELL_MAP_CLASS_STEP
+        if code and leafCode ~= code then
+            return nil, 0, 0, 0, 0, 0
+        end
+        local aligned, size = ADAPTIVE_LEVEL_ALIGNED[value], ADAPTIVE_LEVEL_SIZES[value] * cellSide
+        local x0, z0 = aligned[cellX] * cellSide, aligned[cellZ] * cellSide
+        return x0, x0 + size, z0, z0 + size, leafCode, 0
+    end
+
+    -- In a cell whose triangles differ, the region is bounded by a diagonal, or by both to the position's own triangle.
+    local record = value - CELL_MAP_FINE_BASE
+    local codes = byte(tile.fineTriangles, record * FINE_RECORD_BYTES + oddZ * 2 + oddX + 1)
+    local low2, low4, low6 = codes % 4, codes % 16, codes % 64
+    local code0, code1, code2, code3 = low2, (low4 - low2) / 4, (low6 - low4) / 16, (codes - low6) / 64
+    local left, top = cellX * cellSide, cellZ * cellSide
+    local localX, localZ = x - left, z - top
+    local shape = 0
+    if not code or code0 ~= code or code1 ~= code or code2 ~= code or code3 ~= code then
+        local offsetX, offsetZ = localX - cellSide / 2, localZ - cellSide / 2
+        local absX, absZ = offsetX < 0 and -offsetX or offsetX, offsetZ < 0 and -offsetZ or offsetZ
+        local triangleType = absX > absZ and (offsetX > 0 and 0 or 2) or (offsetZ > 0 and 1 or 3)
+        local here = triangleType == 0 and code0 or triangleType == 1 and code1 or triangleType == 2 and code2 or code3
+        if here == TRIANGLE_ABSENT or (code and here ~= code) then
+            return nil, 0, 0, 0, 0, 0
+        end
+        code = here
+        local free0, free1, free2, free3 = code0 == code, code1 == code, code2 == code, code3 == code
+        if free0 and free1 and free2 and free3 then
+            shape = 0
+        elseif triangleType == 0 then
+            shape = free1 and (headZ > 0 or not free3) and 1 or free3 and 2 or 5
+        elseif triangleType == 1 then
+            shape = free0 and (headX > 0 or not free2) and 1 or free2 and 3 or 6
+        elseif triangleType == 2 then
+            shape = free1 and (headZ > 0 or not free3) and 3 or free3 and 4 or 7
+        else
+            shape = free0 and (headX > 0 or not free2) and 2 or free2 and 4 or 8
+        end
+    end
+
+    local groupExtras = tile.groupExtras
+    local maskNumber = 0
+    offset = record * SURFACE.GROUP_EXTRA_BYTES
+    if groupExtras and offset < #groupExtras then
+        offset = offset + (oddZ * 2 + oddX) * 2
+        low, high = byte(groupExtras, offset + 1, offset + 2)
+        maskNumber = low + high * 256
+    end
+    if maskNumber == 0 then
+        return left, left + cellSide, top, top + cellSide, code, shape
+    end
+
+    -- In a masked cell, the region is a rectangle of free samples, kept packed as its first and last sample along each axis.
+    local sampleX, sampleZ = localX - localX % 1, localZ - localZ % 1
+    local heading = (headX > 0 and 2 or 0) + (headZ > 0 and 1 or 0)
+    local regions, rows = context.funnel.regions, context.funnel.rows
+    local cell = (tile.tileY * WORLD_TILES_PER_AXIS + tile.tileX) * TILE_TRIANGLES_PER_TYPE + cellZ * TILE_CELLS_PER_AXIS + cellX
+    local key = ((cell * cellSide * cellSide + sampleZ * cellSide + sampleX) * SURFACE.SHAPE_SLOTS + shape) * 4 + heading
+    local packed = regions[key]
+    if packed == -1 then
+        return nil, 0, 0, 0, 0, 0
+    elseif packed then
+        local x0 = packed % cellSide
+        packed = (packed - x0) / cellSide
+        local x1 = packed % cellSide
+        packed = (packed - x1) / cellSide
+        local z0 = packed % cellSide
+        return left + x0, left + x1 + 1, top + z0, top + (packed - z0) / cellSide + 1, code, shape
+    end
+    local masks, base = tile.groundMasks --[[@as string]], (maskNumber - 1) * SURFACE.GROUND_MASK_BYTES + 1
+    local bitValues, lastSample = SURFACE.MASK_BIT_VALUES, SURFACE.LAST_SAMPLE
+    low, high = byte(masks, base + sampleZ * 2, base + sampleZ * 2 + 1)
+    local row = low + high * 256
+    if row % bitValues[sampleX + 1] < bitValues[sampleX] then
+        regions[key] = -1
+        return nil, 0, 0, 0, 0, 0
+    end
+
+    -- Grow it from the position's sample by a row or column on each side in turn, the sides ahead first. Samples outside the shape
+    -- need not be free, as the region ends at the shape's bounds.
+    rows[sampleZ] = row
+    local firsts, lasts = SURFACE.SHAPE_FIRSTS[shape], SURFACE.SHAPE_LASTS[shape]
+    local x0, x1, z0, z1 = sampleX, sampleX, sampleZ, sampleZ
+    local sides = SURFACE.HEADING_SIDES[heading]
+    local openEast, openSouth, openWest, openNorth = true, true, true, true -- Sides 1 +X, 2 +Z, 3 -X and 4 -Z.
+    while openEast or openSouth or openWest or openNorth do
+        for turn = 1, 4 do
+            local side = sides[turn]
+            if side == 1 and openEast or side == 3 and openWest then
+                local column = side == 1 and x1 + 1 or x0 - 1
+                local free = column >= 0 and column <= lastSample
+                if free then
+                    local bit = bitValues[column]
+                    for sampleRow = z0, z1 do
+                        if rows[sampleRow] % (bit + bit) < bit and column >= firsts[sampleRow] and column <= lasts[sampleRow] then
+                            free = false
+                            break
+                        end
+                    end
+                end
+                if side == 1 then
+                    openEast, x1 = free, free and column or x1
+                else
+                    openWest, x0 = free, free and column or x0
+                end
+            elseif side == 2 and openSouth or side == 4 and openNorth then
+                local sampleRow = side == 2 and z1 + 1 or z0 - 1
+                local free = sampleRow >= 0 and sampleRow <= lastSample
+                if free then
+                    low, high = byte(masks, base + sampleRow * 2, base + sampleRow * 2 + 1)
+                    row = low + high * 256
+                    rows[sampleRow] = row
+                    local from, to = firsts[sampleRow], lasts[sampleRow]
+                    from, to = from > x0 and from or x0, to < x1 and to or x1
+                    if from <= to then
+                        local above = bitValues[to + 1]
+                        free = row % above >= above - bitValues[from]
+                    end
+                end
+                if side == 2 then
+                    openSouth, z1 = free, free and sampleRow or z1
+                else
+                    openNorth, z0 = free, free and sampleRow or z0
+                end
+            end
+        end
+    end
+    regions[key] = ((z1 * cellSide + z0) * cellSide + x1) * cellSide + x0
+    return left + x0, left + x1 + 1, top + z0, top + z1 + 1, code, shape
+end
+
+--- Narrow a stretch of a line to a region.
+--- @param worldX number A point of the line on the vertical-on-map axis.
+--- @param worldY number The point on the horizontal-on-map axis.
+--- @param alongX number Direction of the line on the vertical-on-map axis.
+--- @param alongY number Direction of the line on the horizontal-on-map axis.
+--- @param from number Start of the stretch, in directions from the point.
+--- @param to number End of the stretch.
+--- @param lowX number Lower bound of the region on the vertical-on-map axis.
+--- @param highX number Upper bound on that axis.
+--- @param lowY number Lower bound on the horizontal-on-map axis.
+--- @param highY number Upper bound on that axis.
+--- @param shape integer Shape of the region, or 0.
+--- @param centerX number Center of the shape's cell on the vertical-on-map axis.
+--- @param centerY number Center on the horizontal-on-map axis.
+--- @return number from Start of the stretch inside the region.
+--- @return number to End of it, before its start when none of it is inside.
+function Surface.ClipToRegion(worldX, worldY, alongX, alongY, from, to, lowX, highX, lowY, highY, shape, centerX, centerY)
+    if alongY ~= 0 then
+        local low, high = (lowY - worldY) / alongY, (highY - worldY) / alongY
+        if low > high then
+            low, high = high, low
+        end
+        from, to = low > from and low or from, high < to and high or to
+    end
+    if alongX ~= 0 then
+        local low, high = (lowX - worldX) / alongX, (highX - worldX) / alongX
+        if low > high then
+            low, high = high, low
+        end
+        from, to = low > from and low or from, high < to and high or to
+    end
+    if shape > 0 then
+        local bounds = SURFACE.SHAPE_BOUNDS[shape]
+        for index = 1, #bounds, 2 do
+            local rate = bounds[index] * alongY + bounds[index + 1] * alongX
+            if rate > PARALLEL_EPSILON or rate < -PARALLEL_EPSILON then
+                local at = -(bounds[index] * (worldY - centerY) + bounds[index + 1] * (worldX - centerX)) / rate
+                if rate > 0 then
+                    from = at > from and at or from
+                else
+                    to = at < to and at or to
+                end
+            end
+        end
+    end
+    return from, to
+end
+
+--- Walk straight legs over the ground at one pace, and record the opening between each two free regions they cross.
+--- @param context LibNavMesh.SearchContext Query state, whose funnel takes the openings.
+--- @param xs number[] Points on the vertical-on-map axis.
+--- @param ys number[] Points on the horizontal-on-map axis.
+--- @param first integer Index of the first point.
+--- @param last integer Index of the last point.
+--- @param code integer? Triangle code of the ground, or nil for the one at the start.
+--- @return integer? count Number of openings, or nil when a leg is blocked or leaves ground of that code.
+--- @return integer? codeOrLeg Triangle code, or the index of the point where that leg starts.
+--- @return number? share How far along that leg it happens, as a fraction, when it is not at its start.
+function Surface.WalkRegions(context, xs, ys, first, last, code)
+    local step, probe, cellSide, shapeBounds = SURFACE.STEP, PATH_SMOOTH_PROBE_STEP, SURFACE.SAMPLES_PER_CELL, SURFACE.SHAPE_BOUNDS
+    local GetTileSample, GetFreeRegion = Surface.GetTileSample, Surface.GetFreeRegion
+    local funnel = context.funnel
+    local leftX, leftY, rightX, rightY = funnel.leftX, funnel.leftY, funnel.rightX, funnel.rightY
+    local count = 0
+    local lowX, highX, lowY, highY, shape, centerX, centerY -- The region walked in.
+    for leg = first, last - 1 do
+        local fromX, fromY = xs[leg], ys[leg]
+        local wayX, wayY = xs[leg + 1] - fromX, ys[leg + 1] - fromY
+        local length = sqrt(wayX * wayX + wayY * wayY)
+        if length > probe then
+            Surface.YieldWhilePulling(context, fromX, fromY)
+            wayX, wayY = wayX / length, wayY / length
+            local at = 0
+            if not lowX then
+                local tile, x, z = GetTileSample(context, fromX + wayX * probe, fromY + wayY * probe)
+                if not tile then
+                    return nil, leg
+                end
+                local x0, x1, z0, z1, regionCode, regionShape = GetFreeRegion(context, tile, x, z, code, wayY, wayX)
+                if not x0 then
+                    return nil, leg
+                end
+                code, shape = regionCode, regionShape
+                lowX, highX, lowY, highY = tile.originZ + z0 * step, tile.originZ + z1 * step, tile.originX + x0 * step, tile.originX + x1 * step
+                centerX, centerY = tile.originZ + (z - z % cellSide + cellSide / 2) * step, tile.originX + (x - x % cellSide + cellSide / 2) * step
+            end
+            while true do
+                -- Where the leg leaves the region, and through which side: 1 to 4 as links name them, or 4 + the index of a bound of its shape.
+                local exit, side = huge, 0
+                if wayY > 0 then
+                    exit, side = (highY - fromY) / wayY, 1
+                elseif wayY < 0 then
+                    exit, side = (lowY - fromY) / wayY, 3
+                end
+                if wayX ~= 0 then
+                    local other = ((wayX > 0 and highX or lowX) - fromX) / wayX
+                    if other < exit then
+                        exit, side = other, wayX > 0 and 2 or 4
+                    end
+                end
+                if shape > 0 then
+                    local bounds = shapeBounds[shape]
+                    for index = 1, #bounds, 2 do
+                        local rate = bounds[index] * wayY + bounds[index + 1] * wayX
+                        if rate < -PARALLEL_EPSILON then
+                            local other = -(bounds[index] * (fromY - centerY) + bounds[index + 1] * (fromX - centerX)) / rate
+                            if other < exit then
+                                exit, side = other, 4 + index
+                            end
+                        end
+                    end
+                end
+                if exit < at then
+                    exit = at
+                end
+                if exit >= length - probe then
+                    break
+                end
+
+                at = exit + probe
+                local tile, x, z = GetTileSample(context, fromX + wayX * at, fromY + wayY * at)
+                if not tile then
+                    return nil, leg
+                end
+                local x0, x1, z0, z1, _, nextShape = GetFreeRegion(context, tile, x, z, code, wayY, wayX)
+                if not x0 then
+                    return nil, leg, at / length
+                end
+                local originX, originZ = tile.originX, tile.originZ
+                local nextLowX, nextHighX, nextLowY, nextHighY = originZ + z0 * step, originZ + z1 * step, originX + x0 * step, originX + x1 * step
+                local nextCenterX, nextCenterY = originZ + (z - z % cellSide + cellSide / 2) * step, originX + (x - x % cellSide + cellSide / 2) * step
+                count = count + 1
+                if shape == 0 and nextShape == 0 then
+                    -- Two rectangles, as most are: the opening is the part of the side crossed that both have.
+                    if side == 1 or side == 3 then
+                        local line = side == 1 and highY or lowY
+                        local from, to = nextLowX > lowX and nextLowX or lowX, nextHighX < highX and nextHighX or highX
+                        if from > to then
+                            from = to
+                        end
+                        if side == 1 then
+                            from, to = to, from
+                        end
+                        leftX[count], leftY[count], rightX[count], rightY[count] = from, line, to, line
+                    else
+                        local line = side == 2 and highX or lowX
+                        local from, to = nextLowY > lowY and nextLowY or lowY, nextHighY < highY and nextHighY or highY
+                        if from > to then
+                            from = to
+                        end
+                        if side == 4 then
+                            from, to = to, from
+                        end
+                        leftX[count], leftY[count], rightX[count], rightY[count] = line, from, line, to
+                    end
+                else
+                    -- The line crossed, directed to the left of the way out.
+                    local lineX, lineY = fromX + wayX * exit, fromY + wayY * exit
+                    local alongX, alongY = 0, 0
+                    if side == 1 then
+                        lineY, alongX = highY, 1
+                    elseif side == 2 then
+                        lineX, alongY = highX, -1
+                    elseif side == 3 then
+                        lineY, alongX = lowY, -1
+                    elseif side == 4 then
+                        lineX, alongY = lowX, 1
+                    else
+                        local bounds = shapeBounds[shape]
+                        alongX, alongY = -bounds[side - 4] * SURFACE.DIAGONAL, bounds[side - 3] * SURFACE.DIAGONAL
+                    end
+                    local from, to = Surface.ClipToRegion(lineX, lineY, alongX, alongY, -huge, huge, lowX, highX, lowY, highY, shape, centerX, centerY)
+                    from, to = Surface.ClipToRegion(lineX, lineY, alongX, alongY, from, to, nextLowX, nextHighX, nextLowY, nextHighY, nextShape,
+                        nextCenterX, nextCenterY)
+                    if from > to then
+                        from, to = 0, 0 -- The regions only touch, where the leg crosses.
+                    end
+                    leftX[count], leftY[count], rightX[count], rightY[count] = lineX + alongX * to, lineY + alongY * to, lineX + alongX * from, lineY + alongY * from
+                end
+                lowX, highX, lowY, highY, shape, centerX, centerY = nextLowX, nextHighX, nextLowY, nextHighY, nextShape, nextCenterX, nextCenterY
+            end
+        end
+    end
+    return count, code
+end
+
+--- Return an opening narrowed at both ends, so that a corner there keeps clear of what bounds it.
+--- @param funnel LibNavMesh.Funnel Openings.
+--- @param index integer Opening.
+--- @return number leftX Left end on the vertical-on-map axis.
+--- @return number leftY Left end on the horizontal-on-map axis.
+--- @return number rightX Right end on the vertical-on-map axis.
+--- @return number rightY Right end on the horizontal-on-map axis.
+function Surface.GetOpening(funnel, index)
+    local leftX, leftY, rightX, rightY = funnel.leftX[index], funnel.leftY[index], funnel.rightX[index], funnel.rightY[index]
+    local deltaX, deltaY = rightX - leftX, rightY - leftY
+    local width = sqrt(deltaX * deltaX + deltaY * deltaY)
+    local inset = PATH_PULL.INSET
+    if width <= 2 * inset then
+        local middleX, middleY = (leftX + rightX) / 2, (leftY + rightY) / 2
+        return middleX, middleY, middleX, middleY
+    end
+    deltaX, deltaY = deltaX / width * inset, deltaY / width * inset
+    return leftX + deltaX, leftY + deltaY, rightX - deltaX, rightY - deltaY
+end
+
+--- Find the shortest way through the openings recorded, by the simple funnel algorithm: one pass without any segment test.
+--- @param funnel LibNavMesh.Funnel Openings, which also takes the corners.
+--- @param count integer Number of openings.
+--- @param start LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner Where the way starts.
+--- @param goal LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner Where it ends.
+--- @return integer cornerCount Number of corners between the two.
+function Surface.PullFunnel(funnel, count, start, goal)
+    local GetOpening = Surface.GetOpening
+    local bendOpenings, bendLefts, corners = funnel.bendOpenings, funnel.bendLefts, funnel.corners
+    -- The end is one more opening, without any width.
+    funnel.leftX[count + 1], funnel.leftY[count + 1] = goal.worldX, goal.worldY
+    funnel.rightX[count + 1], funnel.rightY[count + 1] = goal.worldX, goal.worldY
+    local bends = 0
+    local apexX, apexY = start.worldX, start.worldY
+    local leftX, leftY, rightX, rightY, leftIndex, rightIndex = apexX, apexY, apexX, apexY, 0, 0
+    local index = 1
+    while index <= count + 1 do
+        local nextLeftX, nextLeftY, nextRightX, nextRightY = GetOpening(funnel, index)
+        local restart = nil --- @type integer?
+        if (rightY - apexY) * (nextRightX - apexX) - (rightX - apexX) * (nextRightY - apexY) >= 0 then
+            if (apexX == rightX and apexY == rightY) or (leftY - apexY) * (nextRightX - apexX) - (leftX - apexX) * (nextRightY - apexY) < 0 then
+                rightX, rightY, rightIndex = nextRightX, nextRightY, index
+            else
+                -- The right side crossed the left one, so the way bends at the left.
+                bends = bends + 1
+                bendOpenings[bends], bendLefts[bends] = leftIndex, true
+                apexX, apexY, restart = leftX, leftY, leftIndex
+            end
+        end
+        if not restart and (leftY - apexY) * (nextLeftX - apexX) - (leftX - apexX) * (nextLeftY - apexY) <= 0 then
+            if (apexX == leftX and apexY == leftY) or (rightY - apexY) * (nextLeftX - apexX) - (rightX - apexX) * (nextLeftY - apexY) > 0 then
+                leftX, leftY, leftIndex = nextLeftX, nextLeftY, index
+            else
+                bends = bends + 1
+                bendOpenings[bends], bendLefts[bends] = rightIndex, false
+                apexX, apexY, restart = rightX, rightY, rightIndex
+            end
+        end
+        if restart then
+            leftX, leftY, rightX, rightY, leftIndex, rightIndex = apexX, apexY, apexX, apexY, restart, restart
+            index = restart
+        end
+        index = index + 1
+    end
+
+    -- Openings that meet at a point each bend the way there; one corner clear of it along all of them replaces those.
+    local cornerCount = 0
+    local previous = nil --- @type LibNavMesh.FunnelCorner?
+    local near = PATH_PULL.INSET * PATH_PULL.INSET / 4
+    for bend = 1, bends do
+        local opening, left = bendOpenings[bend], bendLefts[bend]
+        if opening > count then
+            break
+        end
+        local worldX, worldY, otherX, otherY = GetOpening(funnel, opening)
+        local holdX, holdY = funnel.leftX[opening], funnel.leftY[opening]
+        if not left then
+            worldX, worldY, holdX, holdY = otherX, otherY, funnel.rightX[opening], funnel.rightY[opening]
+        end
+        if previous and (previous.holdX - holdX) * (previous.holdX - holdX) + (previous.holdY - holdY) * (previous.holdY - holdY) < near then
+            local clearX, clearY = previous.worldX - previous.holdX, previous.worldY - previous.holdY
+            if abs(clearX) < abs(worldX - holdX) then
+                previous.worldX = previous.holdX + worldX - holdX
+            end
+            if abs(clearY) < abs(worldY - holdY) then
+                previous.worldY = previous.holdY + worldY - holdY
+            end
+        elseif not previous or previous.worldX ~= worldX or previous.worldY ~= worldY then
+            -- Every field is set here, so that the table is allocated once at its full size.
+            previous = { worldX = worldX, worldY = worldY, holdX = holdX, holdY = holdY, left = left, settled = false, held = false, shot = false,
+                before = false, after = false, moveX = false, moveY = false }
+            cornerCount = cornerCount + 1
+            corners[cornerCount] = previous
+        end
+    end
+    return cornerCount
+end
+
+--- Return what cutting a corner saves: going straight from one neighbor to a place on the corner's other leg.
+--- @param fromX number The neighbor on the vertical-on-map axis.
+--- @param fromY number The neighbor on the horizontal-on-map axis.
+--- @param cornerX number The corner on the vertical-on-map axis.
+--- @param cornerY number The corner on the horizontal-on-map axis.
+--- @param worldX number The place on the vertical-on-map axis.
+--- @param worldY number The place on the horizontal-on-map axis.
+--- @return number yards Yards saved.
+function Surface.GetCutSaving(fromX, fromY, cornerX, cornerY, worldX, worldY)
+    local inX, inY, outX, outY, acrossX, acrossY = cornerX - fromX, cornerY - fromY, worldX - cornerX, worldY - cornerY, worldX - fromX, worldY - fromY
+    return sqrt(inX * inX + inY * inY) + sqrt(outX * outX + outY * outY) - sqrt(acrossX * acrossX + acrossY * acrossY)
+end
+
+--- Cut the loose corners of a run before it is pulled tight. From them a line still passes an obstacle on the side that the tight run
+--- would go around, as a funnel never leaves the side it starts on.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param xs number[] Points on the vertical-on-map axis, changed in place.
+--- @param ys number[] Points on the horizontal-on-map axis, likewise.
+--- @param first integer Index of the first point.
+--- @param last integer Index of the last point.
+--- @param least number Yards a cut must save.
+function Surface.CutLooseCorners(context, xs, ys, first, last, least)
+    local moved = {} --- @type table<integer, boolean>
+    for pass = 1, PATH_PULL.CUT_PASSES do
+        for index = first + 1, last - 1 do
+            -- A later pass looks again only where a corner or a neighbor moved.
+            if pass == 1 or moved[index - 1] or moved[index] or moved[index + 1] then
+                for side = -1, 1, 2 do
+                    local fromX, fromY, toX, toY = xs[index + side], ys[index + side], xs[index - side], ys[index - side]
+                    local cornerX, cornerY = xs[index], ys[index]
+                    local share = PATH_PULL.CUT_SHARE
+                    while true do
+                        local worldX, worldY = cornerX + (toX - cornerX) * share, cornerY + (toY - cornerY) * share
+                        if Surface.GetCutSaving(fromX, fromY, cornerX, cornerY, worldX, worldY) < least then
+                            break
+                        end
+                        Surface.YieldWhilePulling(context, cornerX, cornerY)
+                        if IsSegmentWalkable(context, fromX, fromY, worldX, worldY) then
+                            xs[index], ys[index], moved[index] = worldX, worldY, true
+                            break
+                        end
+                        share = share / 2
+                    end
+                end
+            end
+        end
+    end
+end
+
+--- Look past what holds each corner of a tight run, for a line from one neighbor to a place on the corner's other leg.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param line (LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner)[] The run, with its corners between its ends.
+--- @param least number Yards a cut must save.
+--- @return boolean loose Whether a corner is to be moved to such a place.
+function Surface.ShootPastCorners(context, line, least)
+    local loose, moved = false, false
+    for index = 2, #line - 1 do
+        local corner = line[index]
+        if moved then
+            moved = false -- The leg before it is about to change.
+        elseif not corner.shot then
+            corner.shot = true
+            local cornerX, cornerY = corner.worldX, corner.worldY
+            for side = -1, 1, 2 do
+                local from, to = line[index + side], line[index - side]
+                local share = side < 0 and 1 or 0.5 -- The whole leg is the same line both ways.
+                while not moved do
+                    local worldX, worldY = cornerX + (to.worldX - cornerX) * share, cornerY + (to.worldY - cornerY) * share
+                    if Surface.GetCutSaving(from.worldX, from.worldY, cornerX, cornerY, worldX, worldY) < least then
+                        break
+                    end
+                    Surface.YieldWhilePulling(context, cornerX, cornerY)
+                    if IsSegmentWalkable(context, from.worldX, from.worldY, worldX, worldY) then
+                        corner.moveX, corner.moveY = worldX, worldY
+                        loose, moved = true, true
+                    end
+                    share = share / 2
+                end
+            end
+        end
+    end
+    return loose
+end
+
+--- Find the corners of a run that nothing holds, and where to move them: just past the end of their opening.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param line (LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner)[] The run, with its corners between its ends.
+--- @param code integer Triangle code of its ground.
+--- @return boolean loose Whether there are any.
+function Surface.FindLooseCorners(context, line, code)
+    local inset, past = PATH_PULL.INSET, PATH_PULL.INSET * PATH_PULL.MOVE_PAST
+    local loose = false
+    for index = 2, #line - 1 do
+        local corner, before, after = line[index], line[index - 1], line[index + 1]
+        if corner.before ~= before or corner.after ~= after then
+            corner.before, corner.after, corner.held, corner.shot = before, after, false, false
+            local turn = (corner.worldY - before.worldY) * (after.worldX - corner.worldX) - (corner.worldX - before.worldX) * (after.worldY - corner.worldY)
+            if (corner.left and turn < 0) or (not corner.left and turn > 0) then
+                -- The run now bends away from what held it.
+                corner.moveX, corner.moveY, loose = corner.worldX, corner.worldY, true
+            elseif not corner.settled then
+                local holdX, holdY = corner.holdX, corner.holdY
+                local inX, inY, outX, outY = before.worldX - holdX, before.worldY - holdY, after.worldX - holdX, after.worldY - holdY
+                local inLength, outLength = sqrt(inX * inX + inY * inY), sqrt(outX * outX + outY * outY)
+                if inLength > inset * 4 and outLength > inset * 4 then
+                    inX, inY, outX, outY = inX / inLength, inY / inLength, outX / outLength, outY / outLength
+                    local insideX, insideY = inX + outX, inY + outY
+                    local length = sqrt(insideX * insideX + insideY * insideY)
+                    if length > PARALLEL_EPSILON then
+                        insideX, insideY = insideX / length * past, insideY / length * past
+                        -- It is held when the inside of the bend is blocked at the opening's end: halfway between its legs, or beside either.
+                        local free = true
+                        for probe = 1, 3 do
+                            local probeX = probe == 1 and insideX or (probe == 2 and inX or outX) * inset
+                            local probeY = probe == 1 and insideY or (probe == 2 and inY or outY) * inset
+                            local tile, x, z = Surface.GetTileSample(context, holdX + probeX, holdY + probeY)
+                            if not tile or not Surface.GetFreeRegion(context, tile, x, z, code, insideY, insideX) then
+                                free = false
+                                break
+                            end
+                        end
+                        if free then
+                            corner.moveX, corner.moveY, loose = holdX + insideX, holdY + insideY, true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return loose
+end
+
+--- Move a group of loose corners and pull the legs through them straight, between the points around the group.
+--- @param context LibNavMesh.SearchContext Query state, whose funnel takes the new corners.
+--- @param line (LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner)[] The run, with its corners between its ends.
+--- @param first integer Index of the point before the group.
+--- @param last integer Index of the point after it.
+--- @param code integer Triangle code of its ground.
+--- @return integer? count Number of corners that replace the group, or nil when that saves nothing.
+--- @return number saved Yards saved.
+function Surface.PullGroup(context, line, first, last, code)
+    local funnel = context.funnel
+    local xs, ys = funnel.pointX, funnel.pointY
+    local start, goal = line[first], line[last]
+    local length = 0
+    xs[first], ys[first], xs[last], ys[last] = start.worldX, start.worldY, goal.worldX, goal.worldY
+    for index = first + 1, last do
+        local point, previous = line[index], line[index - 1]
+        if index < last then
+            xs[index], ys[index] = point.moveX, point.moveY
+        end
+        local deltaX, deltaY = point.worldX - previous.worldX, point.worldY - previous.worldY
+        length = length + sqrt(deltaX * deltaX + deltaY * deltaY)
+    end
+
+    local openings, leg, share = Surface.WalkRegions(context, xs, ys, first, last, code)
+    while not openings do --- @cast leg integer
+        -- Something holds a corner after all: put back the one nearer to where the leg is blocked, else the one at its other end.
+        local near = share and share > 0.5 and leg + 1 or leg
+        local undone = false
+        for index = near, 2 * leg + 1 - near, near == leg and 1 or -1 do
+            local point = line[index]
+            if not undone and index > first and index < last and (xs[index] ~= point.worldX or ys[index] ~= point.worldY) then
+                xs[index], ys[index], point.held, undone = point.worldX, point.worldY, true, true
+            end
+        end
+        if not undone then
+            return nil, 0
+        end
+        openings, leg, share = Surface.WalkRegions(context, xs, ys, first, last, code)
+    end
+
+    local count = Surface.PullFunnel(funnel, openings, start, goal)
+    local pulledLength, previous = 0, start
+    for index = 1, count + 1 do
+        local point = index > count and goal or funnel.corners[index]
+        local deltaX, deltaY = point.worldX - previous.worldX, point.worldY - previous.worldY
+        pulledLength = pulledLength + sqrt(deltaX * deltaX + deltaY * deltaY)
+        previous = point
+    end
+    if pulledLength >= length then
+        return nil, 0
+    end
+    return count, length - pulledLength
+end
+
+--- Straighten a run of legs that stays on the ground at one pace. A funnel finds the shortest way through the openings its legs cross.
+--- That way may bend at the end of an opening with free ground beyond, so such corners are moved past it and the legs around them pulled
+--- straight again, until something holds every corner.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param route LibNavMesh.RoutePoint[] Route points.
+--- @param xs number[] The route's points on the vertical-on-map axis.
+--- @param ys number[] The route's points on the horizontal-on-map axis.
+--- @param first integer Index of the run's first point.
+--- @param last integer Index of its last point.
+--- @param code integer Triangle code of its ground.
+--- @return (LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner)[]? line The run's ends with the corners between them, or nil when it cannot be walked.
+function Surface.StraightenRun(context, route, xs, ys, first, last, code)
+    local pace, funnel = context.paces[code], context.funnel
+    local leastCut, leastMove = PATH_PULL.SPLIT_GAIN / pace, PATH_PULL.LEAST_GAIN / pace
+    local cutX, cutY = funnel.pointX, funnel.pointY
+    for index = first, last do
+        cutX[index], cutY[index] = xs[index], ys[index]
+    end
+    Surface.CutLooseCorners(context, cutX, cutY, first, last, leastCut)
+    local openings = Surface.WalkRegions(context, cutX, cutY, first, last, code)
+        or Surface.WalkRegions(context, xs, ys, first, last, code) -- A cut may cross ground of another pace.
+    if not openings then
+        return nil
+    end
+    local line = { route[first] } --- @type (LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner)[]
+    for index = 1, Surface.PullFunnel(funnel, openings, route[first], route[last]) do
+        line[index + 1] = funnel.corners[index]
+    end
+    line[#line + 1] = route[last]
+
+    for _ = 2, PATH_PULL.MAX_ROUNDS do
+        if not Surface.FindLooseCorners(context, line, code) and not Surface.ShootPastCorners(context, line, leastCut) then
+            break
+        end
+        local pulled = { line[1] }
+        local index = 2
+        while index <= #line do
+            if not line[index].moveX then
+                pulled[#pulled + 1] = line[index]
+                index = index + 1
+            else
+                local groupStart = index - 1
+                while line[index].moveX do
+                    index = index + 1
+                end
+                local count, saved = Surface.PullGroup(context, line, groupStart, index, code)
+                if count then
+                    for corner = 1, count do
+                        pulled[#pulled + 1] = funnel.corners[corner]
+                        funnel.corners[corner].settled = saved < leastMove
+                    end
+                else
+                    for kept = groupStart + 1, index - 1 do
+                        local corner = line[kept]
+                        corner.settled, corner.moveX, corner.moveY = true, false, false
+                        pulled[#pulled + 1] = corner
+                    end
+                end
+            end
+        end
+        line = pulled
+    end
+    return line
+end
+
+--- Turn a straightened run into route points, each clear of what holds it along both axes, and drop or merge those that save less than
+--- an added waypoint must.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param line (LibNavMesh.RoutePoint|LibNavMesh.FunnelCorner)[] The run's ends with the corners between them.
+--- @param least number Yards a corner must save.
+--- @return LibNavMesh.RoutePoint[] points Points of the run, with its ends.
+function Surface.TidyRun(context, line, least)
+    local inset, share = PATH_PULL.INSET, PATH_PULL.CLEAR_SHARE
+    local points = { line[1] }
+    for index = 2, #line - 1 do
+        local corner, before, after = line[index], line[index - 1], line[index + 1]
+        local worldX, worldY = corner.worldX, corner.worldY
+        local inX, inY, outX, outY = worldX - before.worldX, worldY - before.worldY, worldX - after.worldX, worldY - after.worldY
+        local inLength, outLength = sqrt(inX * inX + inY * inY), sqrt(outX * outX + outY * outY)
+        if inLength > 0 and outLength > 0 then
+            -- Out of the bend, away from what holds the corner.
+            local awayX, awayY = inX / inLength + outX / outLength, inY / inLength + outY / outLength
+            local length = sqrt(awayX * awayX + awayY * awayY)
+            if length > PARALLEL_EPSILON then
+                awayX, awayY = awayX / length, awayY / length
+                worldX = corner.holdX + (awayX > share and inset or awayX < -share and -inset or 0)
+                worldY = corner.holdY + (awayY > share and inset or awayY < -share and -inset or 0)
+            end
+        end
+        points[index] = { worldX = worldX, worldY = worldY, inSurface = 0, outSurface = 0 }
+    end
+    points[#line] = line[#line]
+
+    local added = {} --- @type table<LibNavMesh.RoutePoint, number> Yards that merging into a point added so far.
+    local index = 2
+    while index < #points do
+        local before, corner, after, beyond = points[index - 1], points[index], points[index + 1], points[index + 2]
+        local spanX, spanY = after.worldX - before.worldX, after.worldY - before.worldY
+        local span = sqrt(spanX * spanX + spanY * spanY)
+        local off = span > 0 and ((corner.worldY - before.worldY) * spanX - (corner.worldX - before.worldX) * spanY) / span or 0
+        Surface.YieldWhilePulling(context, corner.worldX, corner.worldY)
+        if off < 2 * inset and off > -2 * inset and IsSegmentWalkable(context, before.worldX, before.worldY, after.worldX, after.worldY) then
+            tremove(points, index)
+            index = index > 2 and index - 1 or index
+        else
+            local merged = nil --- @type LibNavMesh.RoutePoint?
+            if beyond then
+                -- Where the leg before the two corners and the leg after them meet, when both corners turn the same way.
+                local inX, inY = corner.worldX - before.worldX, corner.worldY - before.worldY
+                local outX, outY = after.worldX - beyond.worldX, after.worldY - beyond.worldY
+                local betweenX, betweenY = after.worldX - corner.worldX, after.worldY - corner.worldY
+                local cross = inY * outX - inX * outY
+                if cross > PARALLEL_EPSILON or cross < -PARALLEL_EPSILON then
+                    local past = (betweenY * outX - betweenX * outY) / cross -- In lengths of the leg before.
+                    if past > 0 and (betweenY * inX - betweenX * inY) / cross > 0 then
+                        local worldX, worldY = corner.worldX + inX * past, corner.worldY + inY * past
+                        local extra = Surface.GetCutSaving(corner.worldX, corner.worldY, worldX, worldY, after.worldX, after.worldY)
+                            + (added[corner] or 0) + (added[after] or 0)
+                        -- Both legs only grow, so only what they grow by is tested.
+                        if extra < least and IsSegmentWalkable(context, corner.worldX, corner.worldY, worldX, worldY)
+                            and IsSegmentWalkable(context, worldX, worldY, after.worldX, after.worldY) then
+                            merged = { worldX = worldX, worldY = worldY, inSurface = 0, outSurface = 0 }
+                            added[merged] = extra
+                        end
+                    end
+                end
+            end
+            if merged then
+                points[index] = merged
+                tremove(points, index + 1)
+            else
+                index = index + 1
+            end
+        end
+    end
+    return points
+end
+
+--- Whether points can replace a run: every leg passes the segment test, and they are not slower.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param points LibNavMesh.RoutePoint[] Points of the run, with its ends.
+--- @param limit number Cost of the run now, in seconds.
+--- @return boolean better Whether they can.
+function Surface.IsRunBetter(context, points, limit)
+    local total = 0
+    for index = 1, #points - 1 do
+        Surface.YieldWhilePulling(context, points[index].worldX, points[index].worldY)
+        local walkable, cost = Surface.IsRouteSegmentWalkable(context, points[index], points[index + 1])
+        if not walkable then
+            return false
+        end
+        total = total + cost
+    end
+    return total <= limit
+end
+
+--- Pull a route tight. Smoothing can only keep or drop the points the search passed, which lie in the middle of portals, so its corners
+--- stand off what they go around. Runs of legs on the ground at one pace are straightened with a funnel, which costs far fewer segment
+--- tests than moving each corner by trial; Surface.PullCorners does that for the corners left, at layer pieces, slides and water.
+--- @param route LibNavMesh.RoutePoint[] Route points.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @return LibNavMesh.RoutePoint[] tight Route points.
+function Surface.PullTight(route, context)
+    local xs, ys = {}, {}
+    for index = 1, #route do
+        xs[index], ys[index] = route[index].worldX, route[index].worldY
+    end
+    local codes = {} --- @type table<integer, integer|false> Triangle code of each leg that stays on ground of one code, by its first point.
+    for index = 1, #route - 1 do
+        local from, to = route[index], route[index + 1]
+        local onGround = from.slideTo ~= to and (from.outSurface == 0 or from.otherOutSurface == 0) and (to.inSurface == 0 or to.otherInSurface == 0)
+        local openings, code
+        if onGround then
+            openings, code = Surface.WalkRegions(context, xs, ys, index, index + 1)
+        end
+        codes[index] = openings and code or false
+    end
+
+    local tight = { route[1] }
+    local settledFrom, settledTo = {}, {}
+    local first = 1
+    while first < #route do
+        local code, last = codes[first], first + 1
+        while code and codes[last] == code and not route[last].slideTo do
+            last = last + 1
+        end
+        local points = nil --- @type LibNavMesh.RoutePoint[]?
+        if code and last - first > 1 then
+            local line = Surface.StraightenRun(context, route, xs, ys, first, last, code)
+            if line then
+                local cost = 0
+                for index = first, last - 1 do
+                    local _, legCost = Surface.IsRouteSegmentWalkable(context, route[index], route[index + 1])
+                    cost = cost + (legCost or 0)
+                end
+                points = Surface.TidyRun(context, line, PATH_PULL.SPLIT_GAIN / context.paces[code])
+                if not Surface.IsRunBetter(context, points, cost) then
+                    -- Take the corners as the funnel left them.
+                    points = { line[1] }
+                    for index = 2, #line - 1 do
+                        points[index] = { worldX = line[index].worldX, worldY = line[index].worldY, inSurface = 0, outSurface = 0 }
+                    end
+                    points[#line] = line[#line]
+                    if not Surface.IsRunBetter(context, points, cost) then
+                        points = nil
+                    end
+                end
+            end
+        end
+        if points then
+            for index = 2, #points do
+                local point = points[index]
+                tight[#tight + 1] = point
+                if index < #points then
+                    settledFrom[point], settledTo[point] = points[index - 1], points[index + 1]
+                end
+            end
+        else
+            for index = first + 1, last do
+                tight[#tight + 1] = route[index]
+            end
+        end
+        first = last
+    end
+    return Surface.PullCorners(tight, context, settledFrom, settledTo)
 end
 
 --- Drop waypoints that a straight, walkable segment makes unnecessary, then move those left to where the route is shortest.
@@ -5683,6 +6610,7 @@ function Surface.CreateContext(destination, paces, maxFallHeight, fallTier, slic
         destination = destination,
         paces = paces,
         fastestPace = min(paces[1], paces[2]),
+        funnel = { leftX = {}, leftY = {}, rightX = {}, rightY = {}, pointX = {}, pointY = {}, bendOpenings = {}, bendLefts = {}, corners = {}, regions = {}, rows = {} },
         expanded = 0,
         sliced = sliced,
         reportProgress = reportProgress,

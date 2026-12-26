@@ -718,3 +718,37 @@ With every flight point of both factions, in game:
 - **The increases are within the noise:** 1 ms on no-route on the desktop, where the clock counts whole milliseconds, and 1 to 2 ms on two routes with flights.
 - **Allocation, footprint and disk are unchanged.**
 - **Routes barely change.** Over the 12,770 queries of `quality.lua`, none is lost or gained, and six differ, each by less than 1 ms of travel time.
+
+## Funnel for Ground Runs (2026-12-26)
+
+[Pulling tight](PATH_SEARCH.md#smoothing-and-verification) straightens the runs of a route that stay on the ground at one pace with a funnel, instead of moving each corner by trial segment tests. Corners at layer pieces, slides and water are still moved by trial. A sliced search may now yield every 125 segment tests instead of 500. The data is unchanged. The figures before are those of [Mask Rows in Segment Tests](#mask-rows-in-segment-tests-2026-12-26), not measured again. Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds. In game, each time is the median of 12 synchronous calls.
+
+| Axis | Before | Funnel | Before in game | Funnel in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 83 to 79 points | 114 ms, 3.60 MiB | 100 ms, 3.88 MiB | 207 ms | 186 ms |
+| stratholme-thandol, 162 to 151 points | 154 ms, 4.45 MiB | 141 ms, 4.77 MiB | 281 ms | 260 ms |
+| plaguelands-stranglethorn, 425 to 385 points | 450 ms, 11.56 MiB | 407 ms, 12.28 MiB | 821 ms | 755 ms |
+| goldshire-westfall, 25 to 23 points | 68 ms, 3.61 MiB | 68 ms, 3.67 MiB | 122 ms | 122 ms |
+| no-route | 13 ms, 1.50 MiB | 13 ms, 1.50 MiB | 23 ms | 23 ms |
+| stormwind-diremaul, walking and transports | 294 ms, 8.10 MiB | 272 ms, 8.59 MiB | 546 ms | 514 ms |
+| undercity-gromgol, walking and transports | 75 ms, 4.23 MiB | 73 ms, 4.26 MiB | 142 ms | 137 ms |
+| Initial footprint, all three maps | | | 198 MiB | 198 MiB |
+| Disk, all data | 84.66 MiB | 84.66 MiB | | |
+
+With every flight point of both factions, in game:
+
+| Route | Flights before | Flights |
+| --- | --- | --- |
+| stormwind-blackrock | 146 ms | 148 ms |
+| stratholme-thandol | 133 ms | 127 ms |
+| plaguelands-stranglethorn | 221 ms | 217 ms |
+| goldshire-westfall | 122 ms | 125 ms |
+| no-route | 28 ms | 28 ms |
+| stormwind-diremaul | 310 ms | 309 ms |
+| undercity-gromgol | 145 ms | 140 ms |
+
+- **The long walking routes are 8 to 12% faster on the desktop and 8 to 10% in game,** and stormwind-diremaul 7 and 6%. No route is slower on the desktop. Instructions fall by 13, 8 and 8% on the three long walking routes, in the order of the table, and rise by 2% on goldshire-westfall, whose time stays the same. With flights, two routes take 2 to 3 ms more and four take less.
+- **Allocation is 2 to 8% higher on the walking routes, 6% on stormwind-diremaul and 1% on undercity-gromgol:** the funnel makes a table per corner it finds and remembers the free regions of masked cells. Footprint and disk are unchanged.
+- **Total travel time is slightly lower on every query set of `quality.lua`,** by 0.003 to 0.02%, and none of the 12,770 queries is lost or gained. Routes have 5 to 7% fewer waypoints and 5 to 28% fewer small kinks.
+- **30 routes are over 1% slower and 45 over 1% faster.** On 26 of the 30, blocked ground lies between the old and the new route: the run now passes an obstacle on its other side. The worst goes from 2.2 to 3.9 s. The other four lose less than 0.1 s each.
+- **Asynchronous searches yield more evenly:** the longest stretch of pulling tight between two yields has 54 to 70% fewer instructions on the walking routes.
