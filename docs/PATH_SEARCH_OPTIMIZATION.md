@@ -96,6 +96,7 @@ Figures for stormwind-blackrock from the macro in [In-Game Reference](BENCHMARKS
 | Reading 4 or 8 landmark bounds per entrance instead of 6 | 4 make plaguelands-stranglethorn's cluster search take a third more instructions; 8 save hardly any expansions and read more |
 | Allocating less per query to cut garbage collection in game: packed leaves, reused heap arrays, fewer slide tables | Not built: with the collector stopped, stratholme-thandol takes as long in game (279 ms against 277 ms), so collection is not what makes queries slower there than on the desktop |
 | Packing each cluster search parent with its cluster in one number, instead of a `parentCluster` table | Allocates 2 to 9% less per query, but takes no fewer instructions: packing and unpacking cost what the table write saves |
+| Walking a run on the ground only from where an earlier walk was blocked, and adding up the costs | Loses 7 routes over the query sets: the shorter walk can pass where verification, which walks the whole run, is refused |
 
 ## Ideas
 

@@ -685,3 +685,36 @@ With every flight point of both factions, in game:
 - **Six routes are gained and none lost** over the queries of `quality.lua`, three on Azeroth and three on Kalimdor, one of them the route the previous change lost. The total travel time falls by 1.9% and 1.1% over the random sets of Azeroth and Kalimdor, and by 0.1 to 0.2% over the others.
 - **Some routes are slower:** the largest losses are 7.8 s of 3,686 s between flight points and 7.2 s of 19.9 s in a random query. In six queries checked where dropping pieces made a route slower, every leg of the faster route can still be walked, but the search picks another.
 - **Kinks other than at slides grow** by 22% over all sets, from 6,223 to 7,615, most of them at a few places that many routes between flight points share.
+
+## Mask Rows in Segment Tests (2026-12-26)
+
+Segment tests do the same work with less reading. In a partly blocked cell, the walk over the ground tests all the samples it passes in a row of the mask with one read and one comparison, instead of one of each per sample. The walk over the ground and layer pieces no longer walks its last run on the ground a second time for its cost, which the first walk already gave. The data is unchanged. The figures before are those of [Cut-Off Ground as Layer Pieces](#cut-off-ground-as-layer-pieces-2026-12-26), not measured again. Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds. In game, each time is the median of 12 synchronous calls.
+
+| Axis | Before | Mask rows | Before in game | Mask rows in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 83 points | 122 ms, 3.60 MiB | 114 ms, 3.60 MiB | 220 ms | 207 ms |
+| stratholme-thandol, 162 points | 157 ms, 4.45 MiB | 154 ms, 4.45 MiB | 283 ms | 281 ms |
+| plaguelands-stranglethorn, 425 points | 456 ms, 11.56 MiB | 450 ms, 11.56 MiB | 827 ms | 821 ms |
+| goldshire-westfall, 25 points | 70 ms, 3.61 MiB | 68 ms, 3.61 MiB | 133 ms | 122 ms |
+| no-route | 12 ms, 1.50 MiB | 13 ms, 1.50 MiB | 23 ms | 23 ms |
+| stormwind-diremaul, walking and transports | 298 ms, 8.10 MiB | 294 ms, 8.10 MiB | 555 ms | 546 ms |
+| undercity-gromgol, walking and transports | 76 ms, 4.23 MiB | 75 ms, 4.23 MiB | 142 ms | 142 ms |
+| Initial footprint, all three maps | | | 198 MiB | 198 MiB |
+| Disk, all data | 84.66 MiB | 84.66 MiB | | |
+
+With every flight point of both factions, in game:
+
+| Route | Flights before | Flights |
+| --- | --- | --- |
+| stormwind-blackrock | 149 ms | 146 ms |
+| stratholme-thandol | 134 ms | 133 ms |
+| plaguelands-stranglethorn | 223 ms | 221 ms |
+| goldshire-westfall | 125 ms | 122 ms |
+| no-route | 28 ms | 28 ms |
+| stormwind-diremaul | 308 ms | 310 ms |
+| undercity-gromgol | 144 ms | 145 ms |
+
+- **The walking routes are up to 7% faster on the desktop and 8% in game,** most on stormwind-blackrock and goldshire-westfall. Instructions fall by 6.9, 0.8, 0.8 and 3.7% on the four walking routes, in the order of the table. A row saves the most where a segment runs along the rows; one that runs across them passes one or two samples in each.
+- **The increases are within the noise:** 1 ms on no-route on the desktop, where the clock counts whole milliseconds, and 1 to 2 ms on two routes with flights.
+- **Allocation, footprint and disk are unchanged.**
+- **Routes barely change.** Over the 12,770 queries of `quality.lua`, none is lost or gained, and six differ, each by less than 1 ms of travel time.

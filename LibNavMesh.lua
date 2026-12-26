@@ -154,7 +154,7 @@ local SURFACE = {
     LINK_PORTAL_TILE_SLOTS = 262144, -- 2^18: link portal keys per tile, one per link record.
     LINK_PORTAL_SIDE = 4, -- Side under which a leaf lists its link portals; no triangle side has it.
     LINK_ENTERED_SIDE = 5, -- Side through which a leaf is entered from a link or a slide, so that none of its portals is skipped.
-    MASK_BIT_VALUES = { [0] = 1, 2, 4, 8, 16, 32, 64, 128 }, -- Value of each bit of a mask byte.
+    MASK_BIT_VALUES = { [0] = 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536 }, -- Value of each bit of a mask row, and of the one past it.
     -- Cell offset of each link direction (1 +X, 2 +Z, 3 -X, 4 -Z), and the reverse of each direction; 0 stays in the cell.
     LINK_DELTA_X = { 1, 0, -1, 0 },
     LINK_DELTA_Z = { 0, 1, 0, -1 },
@@ -4314,22 +4314,35 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                 elseif runSlopeZ < 0 then
                     nextZ, stepZ, spanZ = from + (sampleZ - z) / runSlopeZ, -1, -1 / runSlopeZ
                 end
+                -- Each row's samples are tested together, since a read and a test per sample cost several times as much.
                 while true do
-                    local value = byte(groundMasks --[[@as string]], maskOffset + sampleZ * 2 + (sampleX - sampleX % 8) / 8 + 1)
-                    local bit = bitValues[sampleX % 8]
-                    if value % (bit + bit) < bit then
+                    local rowLow, rowHigh = byte(groundMasks --[[@as string]], maskOffset + sampleZ * 2 + 1, maskOffset + sampleZ * 2 + 2)
+                    local left, right, isLast = sampleX, sampleX, nextZ >= to
+                    local rowEnd = isLast and to or nextZ
+                    if nextX <= rowEnd and nextX < to then
+                        local steps = (rowEnd - nextX) / spanX
+                        steps = steps - steps % 1 + 1
+                        sampleX, nextX = sampleX + steps * stepX, nextX + steps * spanX
+                        if sampleX < 0 then
+                            sampleX, isLast = 0, true
+                        elseif sampleX > lastSample then
+                            sampleX, isLast = lastSample, true
+                        end
+                        if stepX > 0 then
+                            right = sampleX
+                        else
+                            left = sampleX
+                        end
+                    end
+
+                    -- Bits left to right are all set when the bits up to right are worth at least theirs.
+                    local above = bitValues[right + 1]
+                    if (rowLow + rowHigh * 256) % above < above - bitValues[left] then
                         context.blockedAt = progress
                         return false
                     end
-                    if nextX >= to and nextZ >= to then
-                        break
-                    end
-                    if nextX <= nextZ then
-                        sampleX, nextX = sampleX + stepX, nextX + spanX
-                    else
-                        sampleZ, nextZ = sampleZ + stepZ, nextZ + spanZ
-                    end
-                    if sampleX < 0 or sampleX > lastSample or sampleZ < 0 or sampleZ > lastSample then
+                    sampleZ, nextZ = sampleZ + stepZ, nextZ + spanZ
+                    if isLast or sampleZ < 0 or sampleZ > lastSample then
                         break
                     end
                 end
@@ -4347,12 +4360,16 @@ end
 --- @param startY number Segment start on the horizontal-on-map axis.
 --- @param endX number Segment end on the vertical-on-map axis.
 --- @param endY number Segment end on the horizontal-on-map axis.
+--- @param knownCost number? Cost of the segment when IsSegmentInteriorWalkable already allowed it, so only its sides are checked.
 --- @return boolean walkable Whether the whole segment is allowed.
 --- @return number? cost Cost of walking it, in seconds, when it is allowed.
-local function IsSegmentWalkable(context, startX, startY, endX, endY)
-    local walkable, cost = IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
-    if not walkable then
-        return false
+local function IsSegmentWalkable(context, startX, startY, endX, endY, knownCost)
+    local walkable, cost = true, knownCost
+    if not cost then
+        walkable, cost = IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
+        if not walkable then
+            return false
+        end
     end
 
     local tile = GetTileAtWorldPosition(context.tiles, startX, startY)
@@ -4620,6 +4637,7 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
     local pieceMask, layerMasks = false, nil --- @type integer|false|nil, string? Byte offset of the walked piece's mask, or false when it fills its cell, and the tile's masks.
 
     local groundStart = not node and 0 or nil --- @type number?
+    local lastRunCost = nil --- @type number? Cost of the last run on the ground, when it was walked to the segment's end.
     if node then
         local pieceCellX, pieceCellZ, pieceTile = cellX, cellZ, tileIndex
         sampleX, sampleZ, nextX, nextZ = Surface.SeekSample(first, originX, originZ, slopeX, slopeZ)
@@ -4640,16 +4658,17 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
     while true do
         if groundStart then
             -- Follow the ground to where it ends, then sample by sample from a little before, to see whether a piece goes on there.
-            local reached = false
+            local reached, reachedCost = false, nil
             if blockedAt then
                 context.blockedAt, blockedAt = blockedAt, nil
             else
                 context.travel = nil
-                reached = IsSegmentInteriorWalkable(context, startX + groundStart * deltaX, startY + groundStart * deltaY, endX, endY)
+                reached, reachedCost = IsSegmentInteriorWalkable(context, startX + groundStart * deltaX, startY + groundStart * deltaY, endX, endY)
                 context.travel = travel
             end
             if reached then
                 runs[runCount + 1], runs[runCount + 2], runCount = groundStart, 1, runCount + 2
+                lastRunCost = reachedCost
                 break
             end
             -- Only a cell with layers has links, so the ground must end in one or right after one.
@@ -4798,7 +4817,9 @@ function Surface.IsMixedSegmentWalkable(context, startX, startY, endX, endY, sta
             reached = stop
         end
         reached = to
-        local walkable, runCost = IsSegmentWalkable(context, startX + from * deltaX, startY + from * deltaY, startX + to * deltaX, startY + to * deltaY)
+        -- The run that reached the end was walked to get there; walking it again is only needed to measure it.
+        local knownCost = not travel and index == runCount - 1 and lastRunCost or nil
+        local walkable, runCost = IsSegmentWalkable(context, startX + from * deltaX, startY + from * deltaY, startX + to * deltaX, startY + to * deltaY, knownCost)
         if not walkable then
             return false
         end
