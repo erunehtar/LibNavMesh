@@ -52,6 +52,18 @@ Work held for later, one section per item, written so it can be picked up withou
 - **Before starting:** explain the slower routes before changing code. Count pulling tight's tests on corners at entrance crossings against the rest, with `profile.lua`-style counts, to size what this could save.
 - **Done when:** no random set has routes over 1% slower that are not explained, the routes are judged in game, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
 
+### Choose the faster of nearly equal ways
+
+- **Area:** runtime, `SearchClusterGraph` and the steps after it in [LibNavMesh.lua](../LibNavMesh.lua); possibly the compiler's cluster edges.
+- **Goal:** the fastest route when several ways take nearly the same time, and routes that do not switch ways when the data changes slightly.
+- **Current behavior:** the search picks a way by its cost through fixed crossing points: the representative portal of each entrance, and portal midpoints within the endpoint clusters. The cluster edges are straightened, but only between those points. Only the way it picked is then straightened as a whole, so a way that would be faster once straightened can lose. A shift of a few hundredths of a second in the costs can change the pick.
+- **Size:** on short queries, searching the whole map's portals beats the cluster search by over 1% on 9 to 12% of them, and by 0.18 to 0.27% in total. Most losses are small, but single short routes can take 15 to 20% longer.
+- **Example:** Stormwind to Blackrock has two ways between about worldY −500 and −1600, up to 85 yd apart. The southern one is about 0.5 s faster over 246 s, and small changes to the data have made the search pick either.
+- **Idea:** not settled. One option is to keep the few cheapest ways that differ, straighten each and return the fastest. Another is costs closer to the straightened length, such as better crossing points during the search; [moving the crossings](#move-entrance-crossings-to-the-best-point-of-the-entrance) only after it does not change the pick.
+- **Risks:** straightening is already more than half of a query's instructions, so each extra way costs much of a query again. Costs that depend on the way taken so far break the assumption that the search keeps one best cost per entrance.
+- **Before starting:** measure over the sets of `quality.lua` how far each way's search cost is from its straightened time, and how often the fastest way is among the 2 or 3 cheapest, to size the gain against the search time.
+- **Done when:** Stormwind to Blackrock takes the southern way because it is faster, `quality.lua` shows no route over 1% slower that is not explained, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
+
 ### Move where routes enter and leave water
 
 - **Area:** runtime smoothing and pulling tight in [LibNavMesh.lua](../LibNavMesh.lua); possibly the compiler's straightening.
