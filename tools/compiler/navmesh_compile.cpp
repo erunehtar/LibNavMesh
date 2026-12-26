@@ -109,7 +109,7 @@ constexpr double kWalkableSlopeDegrees = 50.0; // A player walks up slopes under
 
 // Walkable surfaces (docs/WORLD_FEATURES.md#step-1-walkable-surfaces): a column heightfield on the collision raster.
 constexpr int kSurfaceFloorBuckets = 5; // Columns are counted by walkable floors: none, one, two, three, and more.
-constexpr std::uint8_t kSpanWalkableTop = 1; // The top surface is terrain or slopes under kWalkableSlopeDegrees.
+constexpr std::uint8_t kSpanWalkableTop = 1; // Terrain or a slope under kWalkableSlopeDegrees lies within step height of the top.
 constexpr std::uint8_t kSpanBlockedTop = 2; // Collision within the player's radius reaches the band above the top.
 constexpr std::uint8_t kSpanMarginTop = 4; // Collision within the clearance, or a ledge, lies beside the top.
 constexpr std::uint8_t kSpanSwimTop = 8; // The top is the swim floor of WMO water over a floor of placed collision.
@@ -2169,11 +2169,72 @@ ClippedPolygon ClipTriangleAlongX(const Vec3& a, const Vec3& b, const Vec3& c, d
     return polygon;
 }
 
-// Height range of the part of a triangle over an axis-aligned square; false when they do not overlap.
-bool ClippedHeightRange(const Vec3& a, const Vec3& b, const Vec3& c, double minX, double maxX, double minZ, double maxZ,
-    double& low, double& high)
+// Height range of the part of a triangle within a horizontal distance of a point; false when there is none. The height is linear
+// over that part, so its extremes lie at corners within the distance, where edges cross the circle, or at the circle's own
+// lowest and highest points on the triangle's plane.
+bool CylinderHeightRange(const Vec3& a, const Vec3& b, const Vec3& c, double x, double z, double distance, double& low, double& high)
 {
-    return ClippedHeightRange(ClipTriangleAlongX(a, b, c, minX, maxX), minZ, maxZ, low, high);
+    low = std::numeric_limits<double>::infinity();
+    high = -std::numeric_limits<double>::infinity();
+    const auto add = [&](double height)
+    {
+        low = std::min(low, height);
+        high = std::max(high, height);
+    };
+    const double squared = distance * distance;
+    const std::array<const Vec3*, 3> corners = {&a, &b, &c};
+    for (int side = 0; side < 3; ++side)
+    {
+        const Vec3& from = *corners[side];
+        const Vec3& to = *corners[(side + 1) % 3];
+        const double fromX = from.x - x;
+        const double fromZ = from.z - z;
+        const double deltaX = to.x - from.x;
+        const double deltaZ = to.z - from.z;
+        const double excess = fromX * fromX + fromZ * fromZ - squared;
+        if (excess <= 0.0)
+        {
+            add(from.y);
+        }
+        const double lengthSquared = deltaX * deltaX + deltaZ * deltaZ;
+        const double half = fromX * deltaX + fromZ * deltaZ;
+        const double discriminant = half * half - lengthSquared * excess;
+        if (lengthSquared <= 0.0 || discriminant < 0.0)
+        {
+            continue;
+        }
+        const double root = std::sqrt(discriminant);
+        for (const double t : {(-half - root) / lengthSquared, (-half + root) / lengthSquared})
+        {
+            if (t >= 0.0 && t <= 1.0)
+            {
+                add(from.y + (to.y - from.y) * t);
+            }
+        }
+    }
+    const double abX = b.x - a.x;
+    const double abZ = b.z - a.z;
+    const double acX = c.x - a.x;
+    const double acZ = c.z - a.z;
+    const double area = abX * acZ - acX * abZ;
+    if (area != 0.0)
+    {
+        const double slopeX = ((b.y - a.y) * acZ - (c.y - a.y) * abZ) / area;
+        const double slopeZ = ((c.y - a.y) * abX - (b.y - a.y) * acX) / area;
+        const double slope = std::sqrt(slopeX * slopeX + slopeZ * slopeZ);
+        for (const double reach : {-distance, distance})
+        {
+            const double offsetX = x + (slope > 0.0 ? slopeX / slope * reach : 0.0) - a.x;
+            const double offsetZ = z + (slope > 0.0 ? slopeZ / slope * reach : 0.0) - a.z;
+            const double weightB = (offsetX * acZ - acX * offsetZ) / area;
+            const double weightC = (abX * offsetZ - offsetX * abZ) / area;
+            if (weightB >= 0.0 && weightC >= 0.0 && weightB + weightC <= 1.0)
+            {
+                add(a.y + slopeX * offsetX + slopeZ * offsetZ);
+            }
+        }
+    }
+    return low <= high;
 }
 
 /// Where a raster sample lies in its cell: the fine triangle holding it, and the weights of that triangle's second and third vertex.
@@ -2283,7 +2344,8 @@ void WriteRasterBitmap(const fs::path& path, double originX, double originZ, con
 struct SurfaceSpan
 {
     float bottom = 0.0f;
-    float top = 0.0f;
+    float top = 0.0f; // Of everything merged into the span, steep parts too.
+    float floor = 0.0f; // The highest walkable surface merged into the span, or minus infinity: where a player stands.
     std::int32_t next = -1; // The next span up the column, or -1.
     std::uint8_t flags = 0;
 };
@@ -2776,9 +2838,9 @@ struct SurfaceState
         {
             const SurfaceSpan& span = spans[index];
             if ((span.flags & kSpanWalkableTop) != 0 && (span.flags & kSpanBlockedTop) == 0
-                && (span.next == -1 || spans[span.next].bottom - span.top >= headroom) && !IsSubmerged(column, span.top))
+                && (span.next == -1 || spans[span.next].bottom - span.floor >= headroom) && !IsSubmerged(column, span.floor))
             {
-                floors.push_back({span.top, static_cast<std::int32_t>(columnCount + index)});
+                floors.push_back({span.floor, static_cast<std::int32_t>(columnCount + index)});
             }
         }
     }
@@ -3247,16 +3309,17 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         touchedCells[cellOf(column)] = 1;
         if (!std::isnan(base[column]))
         {
-            spans.push_back({base[column], base[column], -1, kSpanWalkableTop});
+            spans.push_back({base[column], base[column], base[column], -1, kSpanWalkableTop});
             head[column] = static_cast<std::int32_t>(spans.size() - 1);
         }
     };
 
-    // Insert a span into a column, merging the spans it overlaps. The merged top keeps the flags of the highest surface,
-    // or of every surface within step height of it, so that a steep edge does not hide a floor it borders.
+    // Insert a span into a column, merging the spans it overlaps. A steep edge does not hide a floor it borders, but the floor
+    // keeps its own height: at the edge's top, a player could climb the edge from column to column.
     const auto addSpan = [&](std::size_t column, float bottom, float top, std::uint8_t flags)
     {
         touch(column);
+        float floor = (flags & kSpanWalkableTop) != 0 ? top : -std::numeric_limits<float>::infinity();
         std::int32_t previous = -1;
         std::int32_t current = head[column];
         while (current != -1 && spans[current].bottom <= top)
@@ -3268,13 +3331,10 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                 current = other.next;
                 continue;
             }
-            if (other.top > top + step)
+            if (other.floor >= floor)
             {
-                flags = other.flags;
-            }
-            else if (other.top >= top - step)
-            {
-                flags |= other.flags;
+                flags = other.floor > floor ? other.flags : static_cast<std::uint8_t>(flags | other.flags);
+                floor = other.floor;
             }
             bottom = std::min(bottom, other.bottom);
             top = std::max(top, other.top);
@@ -3289,6 +3349,8 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             }
             current = other.next;
         }
+        // Collision rising more than a step above the walkable surface covers it.
+        flags = static_cast<std::uint8_t>(floor >= top - step ? flags | kSpanWalkableTop : flags & ~kSpanWalkableTop);
         std::int32_t index = 0;
         if (freeSpans.empty())
         {
@@ -3300,7 +3362,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             index = freeSpans.back();
             freeSpans.pop_back();
         }
-        spans[index] = {bottom, top, current, flags};
+        spans[index] = {bottom, top, floor, current, flags};
         if (previous == -1)
         {
             head[column] = index;
@@ -3328,7 +3390,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         const double highest = std::max({a.y, b.y, c.y});
         const auto canBlock = [&](const SurfaceSpan& span, double height)
         {
-            const double floor = span.top;
+            const double floor = span.floor;
             return (span.flags & kSpanWalkableTop) != 0 && (span.flags & (kSpanBlockedTop | flag)) == 0
                 && !(terrain && !std::isnan(height) && std::abs(floor - height) <= step)
                 && highest > floor + step && lowest <= floor + headroom;
@@ -3377,7 +3439,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                 for (std::int32_t index = head[column]; index != -1; index = spans[index].next)
                 {
                     SurfaceSpan& span = spans[index];
-                    const double floor = span.top;
+                    const double floor = span.floor;
                     if (!canBlock(span, height))
                     {
                         continue;
@@ -3388,7 +3450,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                         if (!clipped)
                         {
                             clipped = true;
-                            overlaps = ClippedHeightRange(a, b, c, x - distance, x + distance, z - distance, z + distance, low, high);
+                            overlaps = CylinderHeightRange(a, b, c, x, z, distance, low, high);
                         }
                         if (!overlaps || high <= floor + step || low > floor + headroom)
                         {
@@ -3462,7 +3524,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
             }
             for (std::int32_t span = touched[column] ? head[column] : -1; span != -1 && spans[span].top <= surface.height; span = spans[span].next)
             {
-                bed = (spans[span].flags & kSpanWalkableTop) != 0 ? spans[span].top : bed;
+                bed = (spans[span].flags & kSpanWalkableTop) != 0 ? spans[span].floor : bed;
             }
             if (std::isnan(bed))
             {
@@ -4130,7 +4192,7 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
         std::array<SurfaceFloor, 4> sides{};
         for (int side = 0; side < 4; ++side)
         {
-            sides[side] = connected(sampleX + kSideX[side], sampleZ + kSideZ[side], spans[floor.span].top);
+            sides[side] = connected(sampleX + kSideX[side], sampleZ + kSideZ[side], spans[floor.span].floor);
             if (sides[side].id == kNoFloor)
             {
                 floor.around[side] = kNoFloor;
@@ -4243,7 +4305,7 @@ TileSurfaces CullSurfaces(SurfaceState& state, TileSurfaces result, const Obstac
         for (const MarginFloor& floor : margin)
         {
             const bool blocked = drop && !floor.kept;
-            const bool level = atTerrainLevel(floor.column, spans[floor.span].top);
+            const bool level = atTerrainLevel(floor.column, spans[floor.span].floor);
             spans[floor.span].flags = static_cast<std::uint8_t>(blocked ? spans[floor.span].flags | kSpanBlockedTop
                 : spans[floor.span].flags & ~kSpanBlockedTop);
             keptStart[floor.column] = kFloorsUnknown; // Its floors changed.

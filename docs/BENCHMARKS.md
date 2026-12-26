@@ -577,3 +577,41 @@ With every flight point of both factions, in game:
 - **Data and footprint grow** by 0.2% and 0.5%.
 - **No route is lost or gained** over the 11,933 routed queries of `quality.lua`, and the total travel time of each set changes by 0.01% or less.
 - **Near ties can go to the slower route.** The search compares routes through portal midpoints, before they are straightened, so a shift of a few hundredths of a second can change its choice. The largest losses are 10.8 to 12.4 s on Azeroth and 11.8 to 14.3 s on Kalimdor, where the faster route can still be walked but its cost in the search is within about 0.03 s of the slower one's. On Azeroth, a slide's mouth moved by one raster sample, as the middle of its edge is equally far from two.
+
+## True Wall Distance and Floor Heights (2026-12-26)
+
+Two correctness fixes to the compiler, measured together. Collision blocked a floor when it came within the player's radius along each axis, a square that reaches 41% too far at its corners; it now blocks within a circle. A floor merged with a steep edge was lifted to the edge's top, so routes could climb steep sides sample by sample; it now keeps the height of its highest walkable surface. The square hid much of the second fault, so the first fix alone routes over tree roots. The in-game figures before are those of [Exact Tile Origins](#exact-tile-origins-2026-12-25). Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds that alternate the two versions. In game, each time is the median of 12 synchronous calls.
+
+| Axis | Before | Both fixes | Before in game | Both fixes in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 68 points before and 64 now | 113 ms, 3.83 MiB | 98 ms, 3.47 MiB | 211 ms | 175 ms |
+| stratholme-thandol, 163 and 171 points | 154 ms, 4.38 MiB | 151 ms, 4.38 MiB | 282 ms | 269 ms |
+| plaguelands-stranglethorn, 392 and 408 points | 512 ms, 14.91 MiB | 444 ms, 11.26 MiB | 948 ms | 777 ms |
+| goldshire-westfall, 25 and 24 points | 70 ms, 3.64 MiB | 66 ms, 3.62 MiB | 128 ms | 116 ms |
+| no-route | 13 ms, 1.51 MiB | 13 ms, 1.49 MiB | 24 ms | 23 ms |
+| stormwind-diremaul, walking and transports | 290 ms, 8.14 MiB | 307 ms, 8.14 MiB | 548 ms | 556 ms |
+| undercity-gromgol, walking and transports | 75 ms, 4.23 MiB | 78 ms, 4.22 MiB | 143 ms | 144 ms |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 88.2 / 97.6 / 5.0 MiB | 84.9 / 94.0 / 4.8 MiB | 190 MiB, all three | 183 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 38.0 / 42.3 / 1.9 MiB | 36.6 / 40.9 / 1.8 MiB | | |
+| Disk, all data | 82.21 MiB | 79.34 MiB | | |
+
+With every flight point of both factions, in game:
+
+| Route | Flights before | Flights |
+| --- | --- | --- |
+| stormwind-blackrock | 148 ms | 149 ms |
+| stratholme-thandol | 139 ms | 127 ms |
+| plaguelands-stranglethorn | 217 ms | 220 ms |
+| goldshire-westfall | 129 ms | 116 ms |
+| no-route | 29 ms | 28 ms |
+| stormwind-diremaul | 315 ms | 335 ms |
+| undercity-gromgol | 146 ms | 145 ms |
+
+- **stormwind-diremaul is slower:** 6% on the desktop, though only 1% in two of the three rounds, 1% in game, and 6% in game with flights. undercity-gromgol is 4% slower on the desktop and level in game. The cause was not looked into; neither allocates more.
+- **The walking routes on Azeroth are faster:** the search expands 10% fewer nodes on stormwind-blackrock, 2% fewer on stratholme-thandol and 45% fewer on plaguelands-stranglethorn.
+- **Data and footprint shrink** by 3.5% and 3.7%.
+- **Compiling takes longer:** 171 s instead of 150 s on Azeroth and 212 s instead of 191 s on Kalimdor, but 25 s instead of 27 s on map 2991, in one run each.
+- **Two routes are lost and two gained** over the 11,933 routed queries of `quality.lua`, and the total travel time of each set changes by -0.08% to 0.02%. The one lost on Kalimdor climbed about 2.5 yd up an edge, and may come back once steep triangles that floors only partly cover are handled. The one lost on map 2991 is a known fault at a cave wall.
+- **Routes are straighter:** kinks other than at slides fall by 33% over all sets, from 8,565 to 5,764.
+- **Some routes are slower:** the largest losses are 44.9 s and 26.6 s on Azeroth, 15.8 s on map 2991 and 10.6 s on Kalimdor. The one on map 2991 used to climb a steep side; the cause of the 26.6 s is unknown.
+- **stormwind-blackrock takes another way,** up to 85 yd from the old one and 0.3 s faster.

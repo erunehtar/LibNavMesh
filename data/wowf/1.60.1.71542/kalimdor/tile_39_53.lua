@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNrN0DFLw0AYBuDvuySXxCmhJaWlEC8JaciviH8iezN0yOjqJE6unfoTOvUviHS9SUMUUVEpIiG4uvoad2cPHo7vfY87uIKIbpiogRbu4QEe4Rle4A0O8A4f0EEPn3B0zNSmTLcLprvFnptsr+AElk12cY79Gl6bjC+Xp0xnV8p5+orhv80u8Xoi1hOjSsw+sjolV8reKKeP3CpxiVCWyqhjU4dWOZfB1G7HjvZd7Q0lo9SeqX1rO5JpYO9mjg5dHCeqEq5jgTI3LfxcxDoU2jcwDUGnuJyL7Qi1HIKV4mAq0gC1XUgEG8XtWOxmspDOEPzc4QsdonZz8/cJ7Yk6dnIMf61vodWGrg==",
+    clusterGraph = "eNrN0LFKw0AYB/DvuySXxCmhJaWlEC8JachTxJfI3gwdMro6ifgCnfoInfoKIl1v0hBFVFSKSAiurv6Nu7MHP47v/z/u4AoiumGiBlq4hwd4hGd4gTc4wDt8QAc9fMLRMVObMt0umO4We26yvYITWDbZxTn2a3htMr5cnjKdXSnn6SuG/za7xOuJWE+MKjH7yOqUXCl7o5w+cqvEJUJZKqOOTR1a5VwGU7sdO9p3tTeUjFJ7pvat7Uimgb2bOTp0cZyoSriOBcrctPBzEetQaN/ANASd4nIutiPUcghWioOpSAPUdiERbBS3Y7GbyUI6Q/Bzhy90iNrNzd8ntCfq2Mkx/LW+AXBNhoY=",
     clusterPaths = "eNpzYGBgeEABzgDiKiDuAeJ5QLwMiDcA8S4gPgLE54D4BsPAAQCgkxPn",
-    landmarkTimes = "eNrjYJjB4MLAwNDCSD7ebN1m82ZB8YIL0cnRLyt06nqa1nV+z3HLjXSJdHkdkR9jbcJnWjzz94zwkDfBBYVbykSqzZrqUs+lLvZZ7FMc+D1ksn26w5klIUs2xLvGn6zhbcppm9B7vUCj8IT7CffTMQEJey0nWn2dVzfvZmR+5Ocyi5ppDbvaGbKDsjf6bvT9GlYVFWCpYtU5T3BebiRTZFvZ6WrNBt/2KVlPs7j9uP06w/ii5Cw/WYbPuzfXOvJ8REjZjOrv9VLtSVmbsjb5bfILD7sduddiouW3ubVzb0XkRXwuNa+eVr+zjTErMGuy/2T/b6FVkaEWWpZ9c8XnFkWwR3SXXqjSqw9qm5n5KlMrQCugL1Q4UtD8pbnXnGuz9cKPh7mXTKh8VSvUGpqxKmNRwKIAr5DL4adMF5kxze6b9Sy0PvR/kUfFoppTzbzpSemqgaqBTMHdYQCLJJpd",
+    landmarkTimes = "eNrjYKhmcGFgYGhhJB/fO+ZzTK5of+HnNOl0j4XSq5Kmvpi9y/Ok1+o26Xaj+t7mxXsF9z7KaM3YHvswlnfGgwXqPWsn1Tn0OxbUPqj9XhpcteK0+OkXZd1le7KfZwste7ZOZ9bmBc1+U/1Lu591/2mO7Cg68vDwxvzQ/LaUjSl35m1Y/nVS7Uxf93gPu5YNLUdrlBvfHI4+rJ1/Lo8hRSslbJ7m8vxJ32ccd7vhvqNZq8W+Zk7DusMyh9/mTcg7lPw6WWLe62VGk3bM6HSb5V7V/LqZsSa2wezwkkOleRJ5XsnFyQvmFi/bNdFhhqCbkjtTc3FzZ/Wz+q2HVA99zZ2Zeyrpa5L83C9LLScenD7RdbFbU9OXJs7q9HrVgzMPpOTw5lgmZiT2z85YsrLfdBqDi7jrx4aMxsrK27UT9rPsP59VkbUk/nL8r5mXF4n0LZiS7dToHFN/uf5xuWsNAH+9rNs=",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNq1zTGKwkAUxvHvTZIxslUgEJPKIX3OoJ3IIrIuw7KIiHgRyQ1SDTlEym2XvcRcQHEraytxPxTb7Rz4Fe//HswIwESAKb3SjOb0Ru9k6YM+aUkrWtOGttQbCo6ZYD8Q/A5qOeT1mHb0c8glfln05fw1Vt8nwfXy7FlDmkw1WdCWoTORM7otNcBmTeBM2BWRT3WV3JqwVUno06grNJdAW4ozis3GEeCMdIXyacDpEXyquoJrbeP7fZUofmRj/Pv+AKelURI=",
+    clusterGraph = "eNq1zTEKwkAQheE3m2SNZTAQTeWSPmfQTkREVBYREREvIt7AaskhcgTFS+QCit5AS30otnYufMX8M7AdAD0B+jSgIY1oTFOyNKM5LWhJK1rThmptwTURnJuCW3Mnl9auS1s6XVoSNiZ1edy7cjwIno9/zxqyT9Q+8YrMdyZwRheZBtis8ZzxyzSoYp1H7yZseeRXcVCmmkugyMQZxWbDAHBGylRVscfpG6pYlSnX2oaf+zxS/MiG+PleFixRkA==",
     clusterPaths = "eNpzYGBgWEIBjgHiDCAuAeIGIO4A4klAPIeBegAAR54NSw==",
-    landmarkTimes = "eNrjYEhgcGFgYFBhJB8npfmn8Z3dcML70O1DzD3MPaaPU+71N7gsyrtVek39VfkzrRizmGuHpu0T2XFwx+PGl43/bnhfiSjTnmF2IfrMh/txd9ITohKEj+86FLDn6Z781sWtVnfzb0yp8ptTfKX+gs6TxgcG4crht/c275TcvG6zTk1cDfMVi/OxhRKTrU97HP96y/v6mZD9IRW75bdv3eC18UolR9X8i1fO/MzbPOHGiSdHJt54dmVN8MzgiF2/tk5dr7LBt9K3sv7CutM3c/v6dxzfd7jw+sHLM4OWBrnuZN3atM5gfVBFREXO+Z2njuXM7Ft67NShuGtnLgEAimeCew==",
+    landmarkTimes = "eNrjYMhlcGFgYFBhJB8/iXoXdfu11Eu5E28Payb5J5VGbp52uLume9u+hD0f1x5eGx+UFXT7kekD+f0cux0jsyJLA871Hmma3rR9a/XmT0vuLZEMVQ6d9uzW41uH1u6Li9kdYxBSPLG+zbataKfC9rUrWlZ89PnpU3Fv7+09uyZsMwuZGCLkE9aZWCdfF7KRaX3/grQFD7xeecXeWXRz4Y7SLapBzUHfPa3b3WpYaizXP19TMs97XqZXsVfC7fk3Fm8v2rwu8ErgLw+LNs9qxmqbdU9Xl831mPvJ849n3q0T1zdum7XpcsCfAA6PxNawKq0qz7W8q1vmFM4BAMwgeqY=",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

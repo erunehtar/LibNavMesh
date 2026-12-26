@@ -21,7 +21,7 @@ Rules:
 - **A floor is walkable** when its surface slopes under 50°, it has the player's height of headroom up to the next surface, and no collision within the player's radius reaches into the band from step height to player height above it. The radius test is exact per sample rather than an erosion of the raster, which would move walls by up to a sample. A player can stand at a ledge, so drops block nothing. The values are in [PLAYER_MOVEMENT.md](PLAYER_MOVEMENT.md).
 - **Routes keep clear where there is room.** Floors within twice the player's radius of collision, or at a ledge of a placed object, are dropped unless the floors around them need them to connect (see [Clearance](#clearance)).
 - **Terrain is a surface, not a solid,** so a cave or a buried interior under it keeps its headroom. Overlapping collision merges, so a rock embedded in the ground replaces the ground with its own top. Terrain counts as collision only for floors away from terrain level, such as a deck against a hillside.
-- **Merged tops keep the flags of every surface within step height of the highest,** as in Recast, so a steep edge does not hide the deck or tread it borders.
+- **A merged floor lies at its highest walkable surface,** and is hidden only when the collision merged with it rises more than step height above that. So a steep edge does not hide the deck or tread it borders, and does not lift it either. Recast puts the floor at the merged top instead, which let routes climb steep sides sample by sample, each within step height of the last.
 - **Floors join within step height.** A floor within step height of the terrain is ground, and the terrain triangles' codes govern its slopes. Every other floor belongs to a layer piece, the part of a floor inside one cell, which is walkable by its own slope.
 - **Walls are exact.** A cell that objects only partly block stores which of its 256 samples a player can stand on. Coarser masks were rejected: on Azeroth, 8×8 masks would have blocked 26% more samples and 4×4 masks 76% more.
 - **The graph is conservative.** A ground triangle is one node, reached only through its largest walkable piece, so every path in the graph is a real path. Smaller pieces can be walked on, but a route cannot start there: such an endpoint snaps.
@@ -80,10 +80,10 @@ Endpoints once took an optional height and tiles stored each layer piece's. It w
 Stairs and ramps often cover a cliff in the terrain. Where the cliff comes within step height of their floor, the floor counts as ground and takes the code of the terrain triangle below it, so a steep code there closes the floor. Found in game at the gateway before Zul'Gurub's stairs (worldX −11908 to −11924, worldY −1066). A steep triangle is coded walkable when the floor of placed objects covers it, under three conditions:
 
 - **Covered:** the floor lies above the terrain at every walkable sample of the triangle, none of them swum.
-- **Gentle:** the plane fitted to the floor's heights is under the slope limit. The heightfield's flags cannot tell, since the terrain's floor is always flagged walkable and merged floors share their flags.
+- **Gentle:** the plane fitted to the floor's heights is under the slope limit.
 - **Even:** no sample's floor is more than step height from a walkable neighboring sample's, within the tile.
 
-This recodes 1,788 triangles on Azeroth, 2,197 on Kalimdor and 46 on map 2991. Not solved: a triangle that is only partly covered, such as at the side of a staircase, stays steep over its whole area, so a floor may still be closed there (41,946 on Azeroth).
+This recodes 766 triangles on Azeroth, 597 on Kalimdor and 26 on map 2991. Not solved: a triangle that is only partly covered, such as at the side of a staircase, stays steep over its whole area, so a floor may still be closed there (5,921 on Azeroth).
 
 ### Known Places
 

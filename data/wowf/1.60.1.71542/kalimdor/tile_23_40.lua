@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNrNzL2KwkAUhuFzdPIzVgmB0UAghkAKr0JvYnrblLZWll6FLtukWhYRERH/EZFzCxZ7FbZ+ZHtrBx6Yj5eZPhH9MNEvLGAJK1jDBrawgwOc4AJXuMEdWl2mWZvpu33meeecwQCGMIEvOMLfvMPT4YhpvM/8xzOHT9ua2GaNMm9KqmzimNgtjFdFvoRaAk2EKEFTQlVFTmFcE3s28SXVeEFU5ozYU4pIUpawgWu9bMJVhODUy8RcGAS3XoVhEyN49aoitgmC//9LyJIi6J7C9xJwmSPQ2/MC0wh1jA==",
+    clusterGraph = "eNrNzL2KwkAUhuFzdPIzVgmB0UAghkAKr0JvYnrblLZWFl6HLtukWhYRERH/EZFzCxZ7FbZ+ZHtrBx6Yj5eZPhH9MNEvLGAJK1jDBrawgwOc4AJXuMEdWl2mWZvpu33meeecwQCGMIEvOMLfvMPT4YhpvM/8xzOHT9ua2GaNMm9KqmzimNgtjFdFvoRaAk2EKEFTQlVFTmFcE3s28SXVeEFU5ozYU4pIUpawgWu9bMJVhODUy8RcGAS3XoVhEyN49aoitgmC//9LyJIi6J7C9xJwmSPQ2/MCpyB1ZA==",
     clusterPaths = "eNpzYGBgOEEBzgDiKiDuAeJJQDwLiBcB8Sog3gTEu4D4EAPtAQClZhIN",
-    landmarkTimes = "eNrjYJjB4MLAwNDCSD7u9jzh1tls2FgiXiLunqaR9jhLKJ/dMcXhRN7n3AjfYL88r2Xut1vam3zlfeVnptemm+ZkFEQ67XR8lSeRZ+O30n+py11Hofp9NXMk50heSNySmJM2P2uCzQdrwUynjGKPB546LsmOM+pcargkuSTDEq0TP6WqZonZlFsvz7ia/tM9zdPOpdZxVp1fzQcJLsmIRNfEr6n6WRI2jdanMj6nc3sUeF524XYSqd9fs0dit8SlxG2JeWkLsibZfLKuyFyXscDjoaeJS72jdx1rzWvxN+KciX8SlqU+yzxlbWFtkpmeweih7mnl0uUYWCdc81H8nzh/ImfimtQvmeetXa2tMosy2D1MPdNdljim1vHWhIpHiCsnsiQeSH2X+djawbo5c0eGqYe+p5JLoqNC3anqFrFOsXsJBxOqU1dnzrP+axWf2Zvxwf2NBwApEopm",
+    landmarkTimes = "eNrjYKhmcGFgYGhhJB+fWTRr/hSN0xoXU0ozGFvMOuPrLOruR1WFxwVM9Z+Uszsnd4ntwg9qauovU7syF7Xe7GJouF3/I7o/4n+gRaBxXlye+1yxWZwKTgqH41KSqus2N9+q2FpxMSQz8IaXkBdvukX6hjkNMyfKv5LXjTuX+LRWttmlQr7COuRygJNXtWdZ2sK0zXN6Zl6S51Zwinub+KJWs9mtQrsiIORTgKtXh2dl2to0z7nSs/YqfFP4FTcnqa5ue/Pdip0VHKELA297iXnxp9ukB84xnamiWK1oEfc+sa32UtPT8ivlbiFfAh57GniKp4WlRc5xm6mj2KJoH/c3sbf2cdOb8qflviFMga88HT3l09LTiuY4zLyhqK9UHiedtKz2ThNrxb3y1hCFQGYva0+LtMQ0mTlvZ1xX5FdSjDuRGFjb2bShvLtcP+RswDrPFx6PUvnSACwQlgs=",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))
