@@ -27,17 +27,9 @@ Work held for later, one section per item, written so it can be picked up withou
 
 ## Path search
 
-### Funnel instead of the smoothing passes
+### Funnel instead of the smoothing passes: tried, not worth it
 
-- **Area:** runtime, `SmoothPath`, `SmoothPass` and `Surface.PullTight` in [LibNavMesh.lua](../LibNavMesh.lua).
-- **Goal:** cut search time. The second smoothing pass takes 22 to 28% of a query's instructions on the benchmark routes, almost all of it segment tests (see `profile.lua`).
-- **Current behavior:** two smoothing passes drop points of the assembled route by trial segment tests, then [pulling tight](PATH_SEARCH.md#smoothing-and-verification) straightens the runs on the ground at one pace with a funnel, whose corridor it takes from the smoothed route at runtime.
-- **Idea:** run the funnel over the assembled route, then one pass of shortcuts over its corners.
-- **Risks:**
-  - The funnel never leaves its corridor, and the second smoothing pass does: dropping that pass made 97 random routes on Azeroth over 1% slower, the worst 60%.
-  - Corners at layer pieces, slides and changes between ground and water still need the smoothing passes, as the funnel stops there. Moving them by trial is also the largest part of pulling tight that is left.
-- **Before starting:** prototype it in a copy of the library and compare routes with `quality.lua` on all five sets.
-- **Done when:** routes match the current quality on `quality.lua` and in game, and every axis of [BENCHMARKS.md](BENCHMARKS.md) is reported before and after.
+Running the funnel over the assembled route, or after the first smoothing pass, and then one pass of shortcuts over its corners changes a query's instructions by only -2 to +6% on the benchmark routes. The shortcut tests cost nearly as much on the funnel's corners as on the smoothed route, and each shortcut unsettles the corners beside it, which are then moved by trial. With the first smoothing pass kept, 83 of the 12,770 queries of `quality.lua` were over 1% slower and 35 over 1% faster. Leaving out the shortcuts saves 14 to 26% but makes 292 routes over 1% slower, as the funnel cannot move a route to the other side of an obstacle.
 
 ### Move entrance crossings to the best point of the entrance
 

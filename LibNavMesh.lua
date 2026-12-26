@@ -173,6 +173,7 @@ local SURFACE = {
     SHAPE_SLOTS = 9, -- Shapes, with 0.
     HEADING_SIDES = { [0] = { 3, 4, 1, 2 }, { 3, 2, 1, 4 }, { 1, 4, 3, 2 }, { 1, 2, 3, 4 } }, -- Sides (1 +X, 2 +Z, 3 -X, 4 -Z), those ahead first, by 2 toward +X and 1 toward +Z.
     DIAGONAL = sqrt(0.5), -- Share of a diagonal step along each axis.
+    BLOCKED_PLACES = 4, -- Blocked places a query remembers; more reject few further segments and take longer to look through.
     -- Cluster paths: the compiler's straightened path of every edge (see docs/NAVMESH_COMPILER.md#cluster-paths).
     PATH_UNITS_PER_SAMPLE = 64, -- A stored path position is in these fractions of a raster sample from its cluster's corner.
     PATH_FLAG = 32768, -- Bit 15 of a path header (surfaces follow), of a point's X (a slide's mouth) or of its Z (surfaces follow).
@@ -2628,6 +2629,8 @@ end
 --- @field portalB table<integer, integer> Other leaf key * PORTAL_SIDE_SLOTS + its side, set only for registered portals, so test this, not portalX, for registration; the owner and its side are the portal key.
 --- @field majorPieces table<integer, table<integer, boolean>|false> Samples of each masked triangle's largest piece, or false when unmasked, by leaf key.
 --- @field blockedAt number? Fraction of the last ground segment tested that its test got to when it failed.
+--- @field blockedPlaces LibNavMesh.BlockedPlace[]? Last places that blocked a segment on the ground, each reused once it is the oldest.
+--- @field blockedPlaceLast integer? Index of the newest of them.
 --- @field pullTests integer? Tests made while pulling the route tight, each of a corner place, a line or a leg.
 --- @field funnel LibNavMesh.Funnel Scratch of pulling the route tight with a funnel.
 --- @field segmentEnds table<LibNavMesh.RoutePoint, LibNavMesh.RoutePoint>? End of the last walkable segment tested from each route point.
@@ -4078,6 +4081,152 @@ local function GetTileAtWorldPosition(tiles, worldX, worldY)
     return tiles[tileY * WORLD_TILES_PER_AXIS + tileX]
 end
 
+--- A convex place that blocks every segment through it: nothing there can be walked on, and its cells have no layer pieces.
+--- @class LibNavMesh.BlockedPlace
+--- @field lowX number Lower bound on the vertical-on-map axis.
+--- @field highX number Upper bound on that axis.
+--- @field lowY number Lower bound on the horizontal-on-map axis.
+--- @field highY number Upper bound on that axis.
+--- @field shape integer Part of its cell the place is also bounded to, an index in SURFACE.SHAPE_BOUNDS, or 0.
+--- @field centerX number Center of the shape's cell on the vertical-on-map axis.
+--- @field centerY number Center on the horizontal-on-map axis.
+
+--- Remember a blocked place, in place of the oldest one.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param tile LibNavMesh.CompiledTile Tile of the place.
+--- @param x0 integer Lower bound along grid X, in samples from the tile's corner.
+--- @param x1 integer Upper bound along grid X.
+--- @param z0 integer Lower bound along grid Z.
+--- @param z1 integer Upper bound along grid Z.
+--- @param shape integer Part of its cell the place is also bounded to, an index in SURFACE.SHAPE_BOUNDS, or 0.
+function Surface.RememberBlocked(context, tile, x0, x1, z0, z1, shape)
+    local places = context.blockedPlaces
+    if not places then
+        places = {}
+        context.blockedPlaces = places
+    end
+    local index = (context.blockedPlaceLast or 0) % SURFACE.BLOCKED_PLACES + 1
+    context.blockedPlaceLast = index
+    local step, originX, originZ = SURFACE.STEP, tile.originX, tile.originZ
+    local lowX, highX, lowY, highY = originZ + z0 * step, originZ + z1 * step, originX + x0 * step, originX + x1 * step
+    local centerX, centerY = (lowX + highX) / 2, (lowY + highY) / 2 -- Used only with a shape, whose bounds are its whole cell.
+    local place = places[index]
+    if place then
+        place.lowX, place.highX, place.lowY, place.highY, place.shape, place.centerX, place.centerY = lowX, highX, lowY, highY, shape, centerX, centerY
+    else
+        places[index] = { lowX = lowX, highX = highX, lowY = lowY, highY = highY, shape = shape, centerX = centerX, centerY = centerY }
+    end
+end
+
+--- Remember the triangle that blocked a segment, or its whole cell where no triangle can be walked on. A cell with layer pieces is
+--- left out, as a segment may pass it on one of them.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param tile LibNavMesh.CompiledTile Tile of the cell.
+--- @param cellX integer Fine cell X.
+--- @param cellZ integer Fine cell Z.
+--- @param triangle integer? Type of the triangle, or nil for the whole cell.
+function Surface.RememberBlockedCell(context, tile, cellX, cellZ, triangle)
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    if layerNumber == 0 then
+        local side = SURFACE.SAMPLES_PER_CELL
+        Surface.RememberBlocked(context, tile, cellX * side, (cellX + 1) * side, cellZ * side, (cellZ + 1) * side, triangle and 5 + triangle or 0)
+    end
+end
+
+--- Remember the blocked samples around the first one that blocked a segment in a masked cell, grown to a rectangle: along the row, then
+--- by whole rows. A cell with layer pieces is left out, likewise.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param tile LibNavMesh.CompiledTile Tile of the cell.
+--- @param cellX integer Fine cell X.
+--- @param cellZ integer Fine cell Z.
+--- @param maskOffset integer Zero-based byte offset of the cell's ground mask.
+--- @param sampleZ integer Row of the mask that blocked the segment.
+--- @param sampleX integer First sample the segment passes in that row; one from here on is blocked.
+function Surface.RememberBlockedSamples(context, tile, cellX, cellZ, maskOffset, sampleZ, sampleX)
+    local _, layerNumber = Surface.GetCellSurface(tile, cellX, cellZ)
+    if layerNumber > 0 then
+        return
+    end
+    local masks, bitValues, lastSample = tile.groundMasks --[[@as string]], SURFACE.MASK_BIT_VALUES, SURFACE.LAST_SAMPLE
+    local low, high = byte(masks, maskOffset + sampleZ * 2 + 1, maskOffset + sampleZ * 2 + 2)
+    local row = low + high * 256
+    while row % bitValues[sampleX + 1] >= bitValues[sampleX] do
+        sampleX = sampleX + 1
+    end
+
+    local x0, x1, z0, z1 = sampleX, sampleX, sampleZ, sampleZ
+    while x1 < lastSample and row % bitValues[x1 + 2] < bitValues[x1 + 1] do
+        x1 = x1 + 1
+    end
+    while x0 > 0 and row % bitValues[x0] < bitValues[x0 - 1] do
+        x0 = x0 - 1
+    end
+
+    -- A row is blocked from x0 to x1 when its bits up to x1 are worth less than x0's.
+    local above, least = bitValues[x1 + 1], bitValues[x0]
+    while z1 < lastSample do
+        low, high = byte(masks, maskOffset + z1 * 2 + 3, maskOffset + z1 * 2 + 4)
+        if (low + high * 256) % above >= least then
+            break
+        end
+        z1 = z1 + 1
+    end
+    while z0 > 0 do
+        low, high = byte(masks, maskOffset + z0 * 2 - 1, maskOffset + z0 * 2)
+        if (low + high * 256) % above >= least then
+            break
+        end
+        z0 = z0 - 1
+    end
+
+    local left, top = cellX * SURFACE.SAMPLES_PER_CELL, cellZ * SURFACE.SAMPLES_PER_CELL
+    Surface.RememberBlocked(context, tile, left + x0, left + x1 + 1, top + z0, top + z1 + 1, 0)
+end
+
+--- Whether a segment passes through a place that blocked an earlier one, so it need not be walked to know that it is blocked.
+--- @param context LibNavMesh.SearchContext Query state.
+--- @param startX number Segment start on the vertical-on-map axis.
+--- @param startY number Segment start on the horizontal-on-map axis.
+--- @param endX number Segment end on the vertical-on-map axis.
+--- @param endY number Segment end on the horizontal-on-map axis.
+--- @return boolean blocked Whether it does; false says nothing about the segment.
+function Surface.IsKnownBlocked(context, startX, startY, endX, endY)
+    local places = context.blockedPlaces
+    if not places then
+        return false
+    end
+    local deltaX, deltaY = endX - startX, endY - startY
+    for index = 1, #places do
+        local place = places[index]
+        local lowX, highX, lowY, highY = place.lowX, place.highX, place.lowY, place.highY
+        -- Most places lie wholly to one side of the segment's ends, so that is tested first.
+        if (startX < highX or endX < highX) and (startX > lowX or endX > lowX) and (startY < highY or endY < highY) and (startY > lowY or endY > lowY) then
+            local shape, centerX, centerY = place.shape, place.centerX, place.centerY
+            local from, to = Surface.ClipToRegion(startX, startY, deltaX, deltaY, 0, 1, lowX, highX, lowY, highY, shape, centerX, centerY)
+            -- The walk may step over a piece as short as its probe step or pass along a bound, so only a clear crossing counts.
+            local clear = PATH_SMOOTH_PROBE_STEP
+            local stretch = to - from
+            if stretch > 0 and stretch * stretch * (deltaX * deltaX + deltaY * deltaY) > 4 * clear * clear then
+                local middle = (from + to) / 2
+                local worldX, worldY = startX + middle * deltaX, startY + middle * deltaY
+                local inside = worldX > lowX + clear and worldX < highX - clear and worldY > lowY + clear and worldY < highY - clear
+                if inside and shape > 0 then
+                    local bounds = SURFACE.SHAPE_BOUNDS[shape]
+                    for bound = 1, #bounds, 2 do
+                        if bounds[bound] * (worldY - centerY) + bounds[bound + 1] * (worldX - centerX) <= clear / SURFACE.DIAGONAL then
+                            inside = false
+                        end
+                    end
+                end
+                if inside then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 --- Test whether walking a straight segment stays on present terrain that is not steep.
 --- The walk visits each leaf the segment crosses and splits it at the leaf's diagonals, so the cost follows the mesh resolution.
 --- @param context LibNavMesh.SearchContext Query state, whose leaves cache the triangles checked.
@@ -4205,6 +4354,9 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             code0, code1, code2, code3 = low2, (low4 - low2) / 4, (low6 - low4) / 16, (codes - low6) / 64
         elseif level == CELL_MAP_EMPTY then
             context.blockedAt = progress
+            -- An empty group of two by two cells.
+            local groupX, groupZ, groupSide = leafX - leafX % 2, leafZ - leafZ % 2, SURFACE.SAMPLES_PER_CELL
+            Surface.RememberBlocked(context, tile, groupX * groupSide, (groupX + 2) * groupSide, groupZ * groupSide, (groupZ + 2) * groupSide, 0)
             return false
         else
             size = ADAPTIVE_LEVEL_SIZES[level]
@@ -4309,6 +4461,15 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
             end
             if not pace then
                 context.blockedAt = progress
+                if record >= 0 then
+                    if not (paces[code0] or paces[code1] or paces[code2] or paces[code3]) then
+                        Surface.RememberBlockedCell(context, tile, leafX, leafZ)
+                    elseif difference > PATH_SMOOTH_DIAGONAL_BAND then
+                        Surface.RememberBlockedCell(context, tile, leafX, leafZ, x > 0 and 0 or 2)
+                    elseif difference < -PATH_SMOOTH_DIAGONAL_BAND then
+                        Surface.RememberBlockedCell(context, tile, leafX, leafZ, z > 0 and 1 or 3)
+                    end
+                end
                 return false
             end
             cost = cost + fraction * pace
@@ -4368,6 +4529,7 @@ local function IsSegmentInteriorWalkable(context, startX, startY, endX, endY)
                     local above = bitValues[right + 1]
                     if (rowLow + rowHigh * 256) % above < above - bitValues[left] then
                         context.blockedAt = progress
+                        Surface.RememberBlockedSamples(context, tile, leafX, leafZ, maskOffset, sampleZ, left)
                         return false
                     end
                     sampleZ, nextZ = sampleZ + stepZ, nextZ + spanZ
@@ -4963,6 +5125,10 @@ function Surface.IsRouteSegmentWalkable(context, from, to)
         end
     end
     local fromX, fromY, toX, toY = from.worldX, from.worldY, to.worldX, to.worldY
+    -- Neighboring segments are often blocked by the same thing, so half of the blocked ones are rejected here without a walk.
+    if not travel and Surface.IsKnownBlocked(context, fromX, fromY, toX, toY) then
+        return false
+    end
     local startSurface, endSurface = from.outSurface, to.inSurface
     local otherStart, otherEnd = from.otherOutSurface, to.otherInSurface
     -- A test that fails may have measured part of the segment, so the lengths measured before it are put back.
@@ -5385,13 +5551,12 @@ end
 --- @param corners LibNavMesh.RoutePoint[] List to fill from its start; entries past the count are left over from before.
 --- @return integer count Number of corners; none where nothing can be walked on.
 function Surface.ListCorners(context, worldX, worldY, corners)
-    local tile = GetTileAtWorldPosition(context.tiles, worldX, worldY)
-    if not tile then
+    local baseTile = GetTileAtWorldPosition(context.tiles, worldX, worldY)
+    if not baseTile then
         return 0
     end
-    local x, z = (worldY - tile.originX) / SURFACE.STEP, (worldX - tile.originZ) / SURFACE.STEP
-    local tileIndex, cellX, cellZ, sample
-    tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(context.tiles, tile.tileY, tile.tileX, x - x % 1, z - z % 1)
+    local x, z = (worldY - baseTile.originX) / SURFACE.STEP, (worldX - baseTile.originZ) / SURFACE.STEP
+    local tile, tileIndex, cellX, cellZ, sample = Surface.LocateSample(context.tiles, baseTile.tileY, baseTile.tileX, x - x % 1, z - z % 1)
     if not tile then
         return 0
     end

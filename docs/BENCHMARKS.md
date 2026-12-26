@@ -752,3 +752,37 @@ With every flight point of both factions, in game:
 - **Total travel time is slightly lower on every query set of `quality.lua`,** by 0.003 to 0.02%, and none of the 12,770 queries is lost or gained. Routes have 5 to 7% fewer waypoints and 5 to 28% fewer small kinks.
 - **30 routes are over 1% slower and 45 over 1% faster.** On 26 of the 30, blocked ground lies between the old and the new route: the run now passes an obstacle on its other side. The worst goes from 2.2 to 3.9 s. The other four lose less than 0.1 s each.
 - **Asynchronous searches yield more evenly:** the longest stretch of pulling tight between two yields has 54 to 70% fewer instructions on the walking routes.
+
+## Remembered Blocked Places (2026-12-26)
+
+A query remembers the last 4 places that blocked a segment on the ground, and rejects later segments through them without walking them (see [Smoothing and Verification](PATH_SEARCH.md#smoothing-and-verification)). The data is unchanged. The figures before are those of [Funnel for Ground Runs](#funnel-for-ground-runs-2026-12-26), not measured again, except the instructions. Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds. In game, each time is the median of 12 synchronous calls.
+
+| Axis | Before | Remembered | Instructions | Before in game | Remembered in game |
+| --- | --- | --- | --- | --- | --- |
+| stormwind-blackrock, 79 points | 100 ms, 3.88 MiB | 96 ms, 3.88 MiB | 22.3 to 20.9 M | 186 ms | 177 ms |
+| stratholme-thandol, 151 points | 141 ms, 4.77 MiB | 134 ms, 4.77 MiB | 31.8 to 29.6 M | 260 ms | 246 ms |
+| plaguelands-stranglethorn, 385 points | 407 ms, 12.28 MiB | 387 ms, 12.28 MiB | 92.9 to 85.9 M | 755 ms | 710 ms |
+| goldshire-westfall, 23 points | 68 ms, 3.67 MiB | 66 ms, 3.67 MiB | 14.1 to 13.5 M | 122 ms | 120 ms |
+| no-route | 13 ms, 1.50 MiB | 13 ms, 1.50 MiB | 2.1 to 2.1 M | 23 ms | 23 ms |
+| stormwind-diremaul, walking and transports | 272 ms, 8.59 MiB | 265 ms, 8.59 MiB | 61.9 to 59.3 M | 514 ms | 503 ms |
+| undercity-gromgol, walking and transports | 73 ms, 4.26 MiB | 74 ms, 4.26 MiB | 14.3 to 14.4 M | 137 ms | 140 ms |
+| Initial footprint, all three maps | | | | 198 MiB | 198 MiB |
+| Disk, all data | 84.66 MiB | 84.66 MiB | | | |
+
+With every flight point of both factions, in game:
+
+| Route | Flights before | Flights |
+| --- | --- | --- |
+| stormwind-blackrock | 148 ms | 147 ms |
+| stratholme-thandol | 127 ms | 126 ms |
+| plaguelands-stranglethorn | 217 ms | 217 ms |
+| goldshire-westfall | 125 ms | 120 ms |
+| no-route | 28 ms | 28 ms |
+| stormwind-diremaul | 309 ms | 303 ms |
+| undercity-gromgol | 140 ms | 143 ms |
+
+- **The long walking routes are 4 to 5% faster on the desktop and 5 to 6% in game,** goldshire-westfall and stormwind-diremaul 2 to 3%. Instructions fall by 7 to 8% on the long walking routes and by 4% on the other two.
+- **undercity-gromgol is 1 ms slower on the desktop and 3 ms in game.** It takes 0.6% more instructions, as remembering places there costs slightly more than the rejected segments save; that explains under 1 ms, and the rest is likely noise.
+- **About half of the failed tests of the second smoothing pass are rejected:** 55, 44 and 49% on stormwind-blackrock, stratholme-thandol and plaguelands-stranglethorn.
+- **Allocation, footprint and disk are unchanged,** as the four places are reused.
+- **Routes are identical** on all 12,770 queries of `quality.lua`, and walking every rejected segment anyway found none that was walkable.

@@ -102,6 +102,8 @@ The other corners, at layer pieces, slides and changes between ground and water,
 
 A query remembers the last walkable segment tested from each route point, with its cost, so smoothing and pulling tight do not walk the same segment twice in a row.
 
+It also remembers the last 4 places that blocked a segment on the ground: an empty group of cells, a cell or triangle, or in a masked cell the rectangle of blocked samples grown around the first one hit. A later segment that passes through one is rejected without being walked, which settles about half of the failed tests of the second smoothing pass. Cells with layer pieces are not remembered, as a segment may pass over them on a piece. A segment that only touches a place, within 0.0001 yd, is walked, so the outcome of a test never changes.
+
 **Verification.** Every segment of the finished route is checked again with the same test, which measures it as it walks; if any fails, the query returns `NO_PATH` instead of a route that could break the rules.
 
 ## Debug Commands
