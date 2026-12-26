@@ -33,9 +33,7 @@ assert(type(addonName) == "string" and addonName ~= "", MAJOR .. " requires the 
 --- @class LibNavMesh
 --- @field RegisterTile fun(tile: LibNavMesh.CompiledTile): boolean?, LibNavMesh.RegisterTileErrorCode?, string? Register compiled tile data for navigation.
 local LibNavMesh = LibStub:NewLibrary(MAJOR, MINOR)
-if not LibNavMesh then
-    return -- no upgrade needed
-end
+if not LibNavMesh then return end -- no upgrade needed
 
 ------------------------------------------------------------------------------------------------------------------------
 -- Aliases
