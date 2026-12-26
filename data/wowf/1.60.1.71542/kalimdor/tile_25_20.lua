@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNpzYGBgmAbEM4B4FhDPAeJ5QLwAiBcB8RIgXgbEK4B4FRCvAeJ1QLwBiDcBMbMCI4O/JCNDMBAHSTK2JhYxMlTvV+S4+10ZiAnxmRgYwxSZJokzMTDA6EnijJPEGfACAMgNIpA=",
+    clusterGraph = "eNpzYGBgmAbEM4B4FhDPAeJ5QLwAiBcB8RIgXgbEK4B4FRCvAeJ1QLwBiDcBMbMCI4O/JCNDMBAHSTK2LixiZKjer8hx97syEBPiMzEwhikyTRJnYmCA0ZPEGSeJM+AFAAccI1A=",
     clusterPaths = "eNpzYGBgiKAA+wBxABCHMKACAEnHBlk=",
-    landmarkTimes = "eNrjYKhmcGFgYFhCAc7PfpDFNL9m0a6lCcsV27uWvZh5ad6FtVdW1ZS1lJV0sfa9rYyrDJmVNZdvof8ireaKhR+nHpipsvLQ0tM5z3Nq2750rMuXzz88xXZG9WzFuY9qvOas7J80ZeLiqQtsc1xzTBuONQMAJEM9sA==",
+    landmarkTimes = "eNrjYKhmcGFgYFhCAc7PfpBlsfbA+gdrz6/a3T6rTba9bdnxpcnLa8paymq6JPreVsZVdq9Yu8p45Z6lIHm15pKFUgsDFp3OeZ7T1sbauS5fPv/HosalCxdPWFBTG11zt8Z9Tsdslbm2Oa45tg03mwFKqj1Z",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

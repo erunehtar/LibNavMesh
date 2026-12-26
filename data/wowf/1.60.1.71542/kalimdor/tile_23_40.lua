@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNrNzL2KwkAUhuFzdPIzVgmB0UAghkAKr0JvYnrblLZWFl6HLtukWhYRERH/EZFzCxZ7FbZ+ZHtrBx6Yj5eZPhH9MNEvLGAJK1jDBrawgwOc4AJXuMEdWl2mWZvpu33meeecwQCGMIEvOMLfvMPT4YhpvM/8xzOHT9ua2GaNMm9KqmzimNgtjFdFvoRaAk2EKEFTQlVFTmFcE3s28SXVeEFU5ozYU4pIUpawgWu9bMJVhODUy8RcGAS3XoVhEyN49aoitgmC//9LyJIi6J7C9xJwmSPQ2/MCpyB1ZA==",
+    clusterGraph = "eNrNzL2KwkAUhuFzdPIzVgmBMYFANgRSeBV6E9PbprS12mKvYxWbVCKyiIj4j4icW7DwKrb1I/Zb78AD8/Ey0yeiORMtYAk/sII1bGALOzjACS5whRvcofPB9N1lmnXPPInPOQxgCJ8whSM8JzF/TUdM433uP34L+G9bE9u8VRVtyZRNHZO4pfHqyJdQS6CJECVoS6jqyCmNaxLPpr5kGi+IqoIRe0oRScYStnBtlk25jhCcZpmES4PgNqs0bBIEr1l1xDZF8N+/hCwZgu4pfC8BVwUC/XleY0135A==",
     clusterPaths = "eNpzYGBgOEEBzgDiKiDuAeJJQDwLiBcB8Sog3gTEu4D4EAPtAQClZhIN",
-    landmarkTimes = "eNrjYKhmcGFgYGhhJB+fWTRr/hSN0xoXU0ozGFvMOuPrLOruR1WFxwVM9Z+Uszsnd4ntwg9qauovU7syF7Xe7GJouF3/I7o/4n+gRaBxXlye+1yxWZwKTgqH41KSqus2N9+q2FpxMSQz8IaXkBdvukX6hjkNMyfKv5LXjTuX+LRWttmlQr7COuRygJNXtWdZ2sK0zXN6Zl6S51Zwinub+KJWs9mtQrsiIORTgKtXh2dl2to0z7nSs/YqfFP4FTcnqa5ue/Pdip0VHKELA297iXnxp9ukB84xnamiWK1oEfc+sa32UtPT8ivlbiFfAh57GniKp4WlRc5xm6mj2KJoH/c3sbf2cdOb8qflviFMga88HT3l09LTiuY4zLyhqK9UHiedtKz2ThNrxb3y1hCFQGYva0+LtMQ0mTlvZ1xX5FdSjDuRGFjb2bShvLtcP+RswDrPFx6PUvnSACwQlgs=",
+    landmarkTimes = "eNrjYKhmcGFgYGhhJB9fWrRh/n5HJcfnUXXhP9r2V/C1uHdeTanIiAuY6j8t50BO8ZLQhe8dgxz/RvdGzOhIrlrf+rrrVWp75v9Aq0DzvJQ837n6s7ZayVpdD0kPLGq0Le6sO9p8JC4x6aaXiJdgul36tjkzZhpZTbN0CLkQcKdhedGnWv1mvbjTic5etZ7VacvTds5ZOjPWapdlZMingPsNm4u+1lo3u8W9TXTz6vKsTduS5j/XcJaJ9SIrodBFgaWN9sXddceb/8fNSbrjJeYlku6QHjHHeeYtK18rv5BvAXUNQUVTam822cR9SHziqeEpkxaUFj8nZOZDq2irsBDmwNaG5KLZta+anOP+Jr7xtPRUSUtOq5gTNtPZeqNVb4hK4NyG1KIttW+aquPkkli8rD1t0lLTlOawzBSwLrWyCLkY4NEgVBRXO6tJFej+9Z4vPJ6nCqcBAPGVmNA=",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))

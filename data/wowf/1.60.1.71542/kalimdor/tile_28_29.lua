@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrt0csVQwAAAMHVBYLEp/8aNeHFZaaBPezY1NzQp/9bWtviHd9+7S/2j84uGwAAAAAAAAAecgMTDwGI",
     fineTriangles = "eNoNyLEJADEMALEzxBv8QHHhPoa//VdJOqEwJNM5zkcTzWn38PO61DaXUlDWfuIC8ToJWg==",
-    clusterGraph = "eNqVzcEJwkAQheF/dj1EVEIQ0eCKhDSQEmzFFmQhBz3kki7sJEgqsQ5PEp+5qzjDx/CYwzsAndykl6nBTBaSSiZLWclactnKTvYyaTLqAPFq4t+3BT0oEijl3wx+XJs7d3F+4/gynsFiGNIYnlYHa48n49wXyf1Rys+Mqxjbq48NL1i1JMc=",
+    clusterGraph = "eNqVzTEKwkAQheF/di0iKiGIaHBFQi6QI3gmWUihhU1ukcZzBMlJPIeVxGd6FWf4GB5TvAPQyU16mRrMZCGpZLKUlawll63sZC+TS0YdILYm/n0b0IMigVL+zeDHtblzZ+c3ji/jGSyGIY3haXWw5no0Tn2R3B+l/My4irG9+tjwAoo1JYc=",
     clusterPaths = "eNpzYGBgyELCVSTiADT9TAwM/AysDBIMbFCWHAMbI5hVBpStgGIQAAD87gqu",
-    landmarkTimes = "eNrjYKhmcGFgYDiChFUYScP//y8q+/9/vc3//xNC/v+3T/j/f074//96Qf//Fxn8/3/BDSgOlJ8LlK8DyusA5buA8jJA+QSg/F6gfBdQfipQvgworwaUbwHKiwDlI4Hy24Hyk4Hy84Dy9UB5faB8L1BeFiifCJQ/4La3clVluP1re4PYppjsuIMFp1Jfpf+IU4hKUIhQ+BucG7atcmVlgD2fg0bs0piUuCcFh1N5Mz7GOUdFAuW/BfeHHahcWxlt/97eOLYtJj/uSMG51Lfpf+JUopIVohUYQgrCAEoGh9M=",
+    landmarkTimes = "eNrjYKhmcGFgYDiChFUYScP//+8s+///qef//zpB//87ArF/wv//E0P+/y8y+P//i9v//8uB8peB8lJAOX0gtgXK1wPlE4Dyj4DyC4Dyp4HyQkA5TSA2A8qXA+UjgPK3gfIrgfJXgPLSQDkjILaH6k8Eyj9x2125qbLCV8n3c5xs1LGsoqS8uEsF5rFNMQkKEQqsIUVhW4Dyhb6uvm/iHKL2Z01JSo/7UmAQuzQmEij/L3hq2P7KbZU1vqq+3+IUo05mlSYVxl0tsI5ti0lWiFbgCCkLAwBUk4bf",
     slides = "eNpjYGADQy4csJxBgmG/bDPbCentugl8e379Yu2WEBF9ququoMD0mVVebwf3X87z/Coc/1lvqz9h/8u6X7CQ7SfnccVElu+cAK0iFmk=",
 })
 if not success then

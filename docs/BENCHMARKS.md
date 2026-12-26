@@ -615,3 +615,38 @@ With every flight point of both factions, in game:
 - **Routes are straighter:** kinks other than at slides fall by 33% over all sets, from 8,565 to 5,764.
 - **Some routes are slower:** the largest losses are 44.9 s and 26.6 s on Azeroth, 15.8 s on map 2991 and 10.6 s on Kalimdor. The one on map 2991 used to climb a steep side; the cause of the 26.6 s is unknown.
 - **stormwind-blackrock takes another way,** up to 85 yd from the old one and 0.3 s faster.
+
+## Clearance from the Foot of Steep Collision (2026-12-26)
+
+A correctness fix to the compiler. The clearance counted only collision more than step height above the floor, so a route could pass at the player's radius from the foot of a sloping tree root, where a player catches. A steep triangle that rises past step height now counts from its foot. The in-game figures before are those of [True Wall Distance and Floor Heights](#true-wall-distance-and-floor-heights-2026-12-26). Desktop Lua 5.1, with all three maps loaded; each time is the median of the medians of three rounds that alternate the two versions. In game, each time is the median of 12 synchronous calls.
+
+| Axis | Before | From the foot | Before in game | From the foot in game |
+| --- | --- | --- | --- | --- |
+| stormwind-blackrock, 64 points | 95 ms, 3.47 MiB | 102 ms, 3.49 MiB | 175 ms | 188 ms |
+| stratholme-thandol, 171 points before and 163 now | 147 ms, 4.38 MiB | 146 ms, 4.40 MiB | 269 ms | 271 ms |
+| plaguelands-stranglethorn, 408 and 419 points | 424 ms, 11.26 MiB | 434 ms, 11.48 MiB | 777 ms | 809 ms |
+| goldshire-westfall, 24 and 25 points | 64 ms, 3.62 MiB | 64 ms, 3.62 MiB | 116 ms | 118 ms |
+| no-route | 12 ms, 1.49 MiB | 12 ms, 1.49 MiB | 23 ms | 22 ms |
+| stormwind-diremaul, walking and transports | 293 ms, 8.14 MiB | 293 ms, 8.17 MiB | 556 ms | 556 ms |
+| undercity-gromgol, walking and transports | 75 ms, 4.22 MiB | 75 ms, 4.23 MiB | 144 ms | 143 ms |
+| Initial footprint, Azeroth / Kalimdor / 2991 | 84.9 / 94.0 / 4.8 MiB | 85.9 / 95.4 / 4.8 MiB | 183 MiB, all three | 186 MiB, all three |
+| Disk, Azeroth / Kalimdor / 2991 | 36.6 / 40.9 / 1.8 MiB | 37.0 / 41.5 / 1.8 MiB | | |
+| Disk, all data | 79.34 MiB | 80.36 MiB | | |
+
+With every flight point of both factions, in game:
+
+| Route | Flights before | Flights |
+| --- | --- | --- |
+| stormwind-blackrock | 149 ms | 148 ms |
+| stratholme-thandol | 127 ms | 134 ms |
+| plaguelands-stranglethorn | 220 ms | 219 ms |
+| goldshire-westfall | 116 ms | 118 ms |
+| no-route | 28 ms | 27 ms |
+| stormwind-diremaul | 335 ms | 331 ms |
+| undercity-gromgol | 145 ms | 145 ms |
+
+- **Two walking routes are slower:** stormwind-blackrock by 7% on the desktop and in game, and plaguelands-stranglethorn by 2% on the desktop and 4% in game. Both expand slightly fewer nodes than before; the cause was not looked into. With flights, stratholme-thandol is 5% slower in game.
+- **Data and footprint grow** by 1.3%: the clearance drops 18% more floors on Azeroth, which leaves more cells partly blocked.
+- **Routes keep farther from collision, so they are longer:** the total travel time of each set of `quality.lua` grows by 0.04 to 0.07%.
+- **One route is lost and none gained** over the 11,933 routed queries. The one lost, on Kalimdor, ends beside an obstacle, where a single sample left at the corner of a cell now counts as a place to stand but connects to nothing, and the destination snaps to it. The ground around it is still reached.
+- **31 routes are slower by more than 2% and 0.5 s.** For 23 the ends are the same: of the 16 checked, 15 can still walk the old route within 0.5 s of its old time, but the search, which compares routes before they are straightened, picks another. For the other 8 an end snaps elsewhere; the largest loss, 20.1 s on map 2991, is a destination that now snaps to the other side of an obstacle.

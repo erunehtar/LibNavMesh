@@ -3374,8 +3374,9 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
     };
 
     // Flag the floors with part of a triangle within a distance in the band above them: the player's radius for the floors it
-    // blocks, the clearance for those in its margin. Terrain triangles are tested only against touched columns and floors away
-    // from the ground.
+    // blocks, the clearance for those in its margin. A steep triangle that rises past step height counts from its foot for the
+    // margin, since a player bumps into the foot. Terrain triangles are tested only against touched columns and floors away from
+    // the ground.
     const auto flagFloors = [&](const Vec3& a, const Vec3& b, const Vec3& c, bool terrain, double distance, std::uint8_t flag)
     {
         const double minX = std::min({a.x, b.x, c.x});
@@ -3388,6 +3389,16 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
         const int lastZ = std::min(kRasterSide - 1, static_cast<int>(std::floor((maxZ + distance - originZ) / kRasterStep - 0.5)));
         const double lowest = std::min({a.y, b.y, c.y});
         const double highest = std::max({a.y, b.y, c.y});
+        const bool fromFoot = flag == kSpanMarginTop && !terrain && !isWalkableTriangle(a, b, c);
+        double lean = 0.0; // How far over the ground a steep triangle leans while it rises by step height.
+        if (fromFoot)
+        {
+            const double normalX = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+            const double normalY = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+            const double normalZ = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            const double horizontal = std::sqrt(normalX * normalX + normalZ * normalZ);
+            lean = horizontal > 0.0 ? step * std::abs(normalY) / horizontal : 0.0;
+        }
         const auto canBlock = [&](const SurfaceSpan& span, double height)
         {
             const double floor = span.floor;
@@ -3435,6 +3446,7 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                 bool clipped = false;
                 double low = 0.0;
                 double high = 0.0;
+                double reach = 0.0; // The highest the triangle rises from its part near the sample, within its lean.
                 bool overlaps = true;
                 for (std::int32_t index = head[column]; index != -1; index = spans[index].next)
                 {
@@ -3451,8 +3463,14 @@ TileSurfaces BuildSurfaces(const ObstacleSet& obstacles, int tileY, int tileX, d
                         {
                             clipped = true;
                             overlaps = CylinderHeightRange(a, b, c, x, z, distance, low, high);
+                            reach = high;
+                            double unused = 0.0;
+                            if (fromFoot && overlaps)
+                            {
+                                CylinderHeightRange(a, b, c, x, z, distance + lean, unused, reach);
+                            }
                         }
-                        if (!overlaps || high <= floor + step || low > floor + headroom)
+                        if (!overlaps || high <= floor || reach <= floor + step || low > floor + headroom)
                         {
                             continue;
                         }

@@ -12,9 +12,9 @@ local success, errorCode, errorMessage = LibNavMesh.RegisterTile({
     encoding = "zlib-base64",
     cellMap = "eNrtwgEJAAAAAqBe9P9pOwLRpgAAAAAAAADAuQHpHnAQ",
     fineTriangles = "eNoDAAAAAAE=",
-    clusterGraph = "eNrFzr1Kw1AUB/Bzbu6XkAzNUpIM+bhODn2GPoVI6aJjR1eXWPAFOoWOmTqUvIIfBBEpVqqIiPoEHQNCJ/99AVcv/Ib7/x8OZ0hEd0zUwj08wCOs4AmeYQOv8Abv8AGf8A0HGdMm5RJugNYZ8zq7hFtgetn3GV+dnjNdXOf268fBf/81cel7Iye7RLWRqUM7LixR6Ytj63WJbHpqF+ilb5rYVrkhRnwSyUGgpkYvpKlyO3eaaOS4SwSa0jfYUIeGqEu46YlB4JW+Gur9aBMjbiPeBWJq5FDrI2m2hV2linjpi4VUCM4O7cThhjrkJhZV7o0LWeVqW2g0sz6accFVLubOq0PZxGqV6okzsz79+X4B9tp8mA==",
+    clusterGraph = "eNrFzr1Kw1AUB/Bzbu6XkAzNUpIM+bhODn2GPoVI6eTY0dUlFnyBTqGbmTqUvIIfBBEpVqqIiPoEHQNCJ/99AVcv/Ib7/x8OZ0hEd0zUwj08wCOs4AmeYQOv8Abv8AGf8A0HGdMm5RJugNYZ8zq7gFtgetn3GV9enTGdX+f268fBf/81cel7Iye7RLWRqUM7LixR6Ytj63WJbHpqF+ilb5rYVrkhRnwSyUGgpkYvpKlyO3eaaOS4SwSa0jfYUIeGqEu46YlB4JW+Gur9aBMjbiPeBWJq5FDrI2m2hV2linjpi4VUCE4P7cThhjrkJhZV7o0LWeVqW2g0sz6accFVLubOq0PZxGqV6okzsz79+X4BtQd+2A==",
     clusterPaths = "eNpzYGBgeEABTgHiAiBuAOI+IJ4FxCuAeBsQHwDiCwwDCwAQqxLL",
-    landmarkTimes = "eNrjYKhmcGFgYEhhJB/rXUm71BH6IuxX2bmygI3ndmYunb36YGRN1IHGxCbLfofJj89/PmsTWBa0ubChkHNN/RalBb7LqkL0Qktr39d+6vzU235m26mHvhb+wnkPcjNXPNjQPGftolsBfYGSVRurgtuCutyvbL70OdQ0PLoko2TjuvTtpxeZrlQKF4vQaVrXNKvn1oQN55+fFQjMDDqSvzVfatXWTSbzmpZ0ByUHe9Q+qmXuUO9JPzvh9AE/oYDHuUdyLVcc2RA8Z+KiVQHFgT+ruquV28y6Xp0WPuXiO9XvR86hHL/lB9dnzO5beMC/IKCmkq/KotWkU+l2wM2amMux62qqa1i2V+2XXe2xsTReM2FLh0/n2ylvZ1jeTr45OeZpbGy1X/XmrX77zq6U3qAS9yfudEdc59zJB6YDAPN5nLw=",
+    landmarkTimes = "eNrjYKhmcGFgYEhhJB+bXKm+xGX62fR4ZFUU8zrVZT4br+z8VXax7GBjQpNDv9/kl+c5zu0zaDBsCNEJ3bPi+gLWNW1bNhc2F5bWvq392fm/t/fM6VPJuk56DwJ6AmWWms9NXfFsg3De41ypqg1VkW0JXdZXTlwqNbU30wgXjkhZvX/x2nV526NLskp0mtY0Lex5PmHJ+T9nJxkUG04MSgw+u4xnvtiq3ZuO5O/I96x9WMvVYdqTe3bpaSc9Gf0NAQWBb5ZIzzVdcWrD49zjuT+ruqo121y6PpzWOHVMZ77uMf/cAMYlknO8lx9f/yPnSE5tJW+VXatjp8bt1Jv/rO/aVMerJWzbfGk1w/bG/etq6mq2dnh1fpnya4bt7YqbojbvbbTifsWlbVq6av3WkH2x1YHVZzpiOhdPPjcdAMB5m4E=",
 })
 if not success then
     error("LibNavMesh tile registration failed: " .. tostring(errorCode) .. ": " .. tostring(errorMessage))
